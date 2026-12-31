@@ -19,14 +19,74 @@ import os
 # -----------------------------------------------------------------------------
 # Automatisch in das YPlayer-Venv wechseln (nur wenn nicht als AppImage/Frozen gebaut)
 # -----------------------------------------------------------------------------
-if not getattr(sys, "frozen", False):
-    VENV_DIR = os.path.expanduser("~/.local/share/yplayer/venv")
-    VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python3")
-    if sys.prefix != VENV_DIR and os.path.exists(VENV_PYTHON):
-        os.execv(VENV_PYTHON, [VENV_PYTHON] + sys.argv)
+VENV_DIR = os.path.expanduser("~/.local/share/yplayer/venv")
+VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python3")
+# Markiert einen bereits erfolgten Neustart, damit niemals eine Exec-Schleife entsteht.
+_VENV_REEXEC_GUARD = "YPLAYER_VENV_REEXEC"
+_ENTRY_POINT_NAMES = ("YPlayer", "YPlayer.py", "YPlayer.pyw")
+
+
+def _is_app_entry_point():
+    """True, wenn YPlayer.py selbst oder einer der Starter das Hauptskript ist.
+
+    Wird YPlayer nur importiert (z.B. von pytest oder `python -c`), darf der
+    fremde Prozess nicht durch einen Neustart im Venv ersetzt werden.
+    """
+    if __name__ == "__main__":
+        return True
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if not main_file:
+        return False
+    try:
+        main_file = os.path.realpath(main_file)
+        here = os.path.dirname(os.path.realpath(__file__))
+    except (OSError, ValueError):
+        return False
+    return os.path.dirname(main_file) == here and os.path.basename(main_file) in _ENTRY_POINT_NAMES
+
+
+def _venv_python_for_reexec(venv_dir=None, prefix=None, environ=None, entry_point=None):
+    """Liefert den Venv-Interpreter, in den gewechselt werden soll, sonst None."""
+    venv_dir = VENV_DIR if venv_dir is None else venv_dir
+    prefix = sys.prefix if prefix is None else prefix
+    environ = os.environ if environ is None else environ
+    if getattr(sys, "frozen", False) or os.name != "posix":
+        return None
+    # Wurde bereits neu gestartet, niemals erneut wechseln (verhindert Endlosschleifen,
+    # falls sys.prefix und VENV_DIR z.B. wegen Symlinks nie übereinstimmen).
+    if environ.pop(_VENV_REEXEC_GUARD, None):
+        return None
+    if not (_is_app_entry_point() if entry_point is None else entry_point):
+        return None
+    venv_python = os.path.join(venv_dir, "bin", "python3")
+    try:
+        if os.path.realpath(prefix) == os.path.realpath(venv_dir):
+            return None
+    except (OSError, ValueError):
+        return None
+    if not (os.path.isfile(venv_python) and os.access(venv_python, os.X_OK)):
+        return None
+    return venv_python
+
+
+def _reexec_in_venv():
+    venv_python = _venv_python_for_reexec()
+    if not venv_python:
+        return
+    os.environ[_VENV_REEXEC_GUARD] = "1"
+    try:
+        os.execv(venv_python, [venv_python] + sys.argv)
+    except OSError as e:
+        # Defektes Venv: mit dem aktuellen Interpreter weitermachen
+        os.environ.pop(_VENV_REEXEC_GUARD, None)
+        print(f"[YPlayer] Wechsel in das Venv fehlgeschlagen: {e}", file=sys.stderr)
+
+
+_reexec_in_venv()
 
 import json
 import re
+import tempfile
 import datetime
 import time
 import socket
@@ -63,8 +123,9 @@ from ytmusicapi import YTMusic
 # Pfade & Verzeichnisse (Plattformübergreifend Linux & Windows)
 # -----------------------------------------------------------------------------
 if sys.platform == "win32":
-    DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / "YPlayer"
-    CACHE_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "YPlayer" / "cache"
+    # `or`: eine leer gesetzte Variable würde sonst einen relativen Pfad ergeben
+    DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "YPlayer"
+    CACHE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "YPlayer" / "cache"
 else:
     DATA_DIR = Path.home() / ".local" / "share" / "yplayer"
     CACHE_DIR = Path.home() / ".cache" / "yplayer"
@@ -72,16 +133,48 @@ else:
 CACHE_THUMBS = CACHE_DIR / "thumbs"
 CACHE_AUDIO = CACHE_DIR / "audio"
 
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-CACHE_THUMBS.mkdir(parents=True, exist_ok=True)
-CACHE_AUDIO.mkdir(parents=True, exist_ok=True)
-
 FAVORITES_FILE = DATA_DIR / "favorites.json"
 HISTORY_FILE = DATA_DIR / "history.json"
 SESSION_FILE = DATA_DIR / "google_session.json"
 GOOGLE_ACCOUNT_FILE = DATA_DIR / "google_account.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DISCORD_SESSION_FILE = DATA_DIR / "discord_session.json"
+
+# Dateien mit Sitzungs- bzw. Kontodaten: nur für den eigenen Benutzer lesbar
+PRIVATE_FILES = (SESSION_FILE, GOOGLE_ACCOUNT_FILE, DISCORD_SESSION_FILE)
+
+# Probleme beim Start (z.B. nicht beschreibbares Datenverzeichnis); main() zeigt sie an
+STARTUP_WARNINGS = []
+
+
+def _restrict_permissions(path, mode):
+    """Setzt Dateirechte auf POSIX-Systemen; unter Windows und bei Fehlern wirkungslos."""
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def ensure_app_dirs():
+    """Legt Daten- und Cache-Verzeichnisse an, ohne bei Fehlern den Start abzubrechen."""
+    for directory in (DATA_DIR, CACHE_THUMBS, CACHE_AUDIO):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            msg = f"Verzeichnis {directory} konnte nicht angelegt werden: {e}"
+            print(f"[YPlayer] {msg}", file=sys.stderr)
+            STARTUP_WARNINGS.append(msg)
+    # Das Datenverzeichnis enthält Google-Sitzungscookies -> für andere Benutzer sperren.
+    # Auch Dateien nachziehen, die ältere Versionen mit Standardrechten angelegt haben.
+    _restrict_permissions(DATA_DIR, 0o700)
+    for private_file in PRIVATE_FILES:
+        if private_file.is_file():
+            _restrict_permissions(private_file, 0o600)
+
+
+ensure_app_dirs()
 
 DISCORD_CLIENT_ID = "1474703271959465994"
 
@@ -101,42 +194,93 @@ PAGE_HISTORY = 9
 PAGE_DISCORD_LOGIN = 10
 
 
+def _quarantine_corrupt_file(filepath, reason):
+    """Verschiebt eine unlesbare Datei nach `<name>.corrupt`, statt sie stillschweigend zu überschreiben."""
+    backup = filepath.with_name(filepath.name + ".corrupt")
+    try:
+        os.replace(filepath, backup)
+        _restrict_permissions(backup, 0o600)
+        print(f"[YPlayer] {filepath.name} ist beschädigt ({reason}); Sicherung unter {backup}", file=sys.stderr)
+    except OSError as e:
+        print(f"[YPlayer] {filepath.name} ist beschädigt ({reason}); Sicherung fehlgeschlagen: {e}", file=sys.stderr)
+
+
 def load_json(filepath, default_value):
-    if filepath.exists():
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return default_value
+    """Lädt JSON; bei fehlender, beschädigter oder typfremder Datei wird default_value geliefert."""
+    filepath = Path(filepath)
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return default_value
+    except ValueError as e:
+        # JSONDecodeError und UnicodeDecodeError: Dateiinhalt ist defekt
+        _quarantine_corrupt_file(filepath, str(e))
+        return default_value
+    except Exception as e:
+        print(f"[YPlayer] Fehler beim Laden von {filepath.name}: {e}", file=sys.stderr)
+        return default_value
+    # Aufrufer verlassen sich darauf, dass der Typ zum Standardwert passt (Liste bzw. Dict)
+    if default_value is not None and not isinstance(data, type(default_value)):
+        _quarantine_corrupt_file(filepath, f"unerwarteter Typ {type(data).__name__}")
+        return default_value
+    return data
 
 
 def save_json(filepath, data):
+    """Schreibt JSON atomar (Temp-Datei + os.replace) und nur für den Benutzer lesbar (0600).
+
+    Ein Absturz während des Schreibens lässt die bisherige Datei unversehrt.
+    Liefert True bei Erfolg, sonst False.
+    """
+    tmp_path = None
     try:
-        with open(filepath, "w", encoding="utf-8") as f:
+        # Symlinks auflösen, damit os.replace das Ziel und nicht den Link ersetzt
+        target = Path(os.path.realpath(filepath))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp legt die Datei mit Modus 0600 an
+        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+        return True
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Speichern: {e}")
+        print(f"[YPlayer] Fehler beim Speichern von {Path(filepath).name}: {e}", file=sys.stderr)
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
+
+
+# Discord-IDs (Snowflakes) und Avatar-Hashes landen in URLs und Dateinamen -> strikt prüfen
+_DISCORD_ID_RE = re.compile(r"[0-9]{1,20}")
+_DISCORD_AVATAR_HASH_RE = re.compile(r"(?:a_)?[0-9a-fA-F]{32}")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+
+
+def is_valid_discord_id(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return False
+    return _DISCORD_ID_RE.fullmatch(str(value)) is not None
 
 
 def load_discord_session():
-    if DISCORD_SESSION_FILE.exists():
-        try:
-            with open(DISCORD_SESSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if data and "id" in data and "username" in data:
-                    return data
-        except Exception:
-            pass
+    data = load_json(DISCORD_SESSION_FILE, {})
+    # Die ID wird später in Dateinamen eingesetzt, daher nur gültige Snowflakes akzeptieren
+    if data and is_valid_discord_id(data.get("id")) and data.get("username"):
+        return data
     return None
 
 
 def save_discord_session(user_data):
-    try:
-        with open(DISCORD_SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(user_data, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        print(f"[YPlayer] Fehler beim Speichern der Discord-Sitzung: {e}")
+    if not isinstance(user_data, dict):
+        return False
+    return save_json(DISCORD_SESSION_FILE, user_data)
 
 
 def clear_discord_session():
@@ -148,7 +292,7 @@ def clear_discord_session():
 
 
 def make_circular_pixmap(pixmap, size=36):
-    if not pixmap or pixmap.isNull():
+    if not pixmap or pixmap.isNull() or size <= 0:
         return None
     rounded = QPixmap(size, size)
     rounded.fill(Qt.GlobalColor.transparent)
@@ -166,26 +310,39 @@ def make_circular_pixmap(pixmap, size=36):
 
 
 def download_discord_avatar(user_id, avatar_hash):
-    if not user_id:
+    # user_id/avatar_hash stammen aus der lokalen Discord-IPC bzw. der Sitzungsdatei und
+    # werden in URL und Dateipfad eingesetzt -> niemals ungeprüft übernehmen.
+    if not is_valid_discord_id(user_id):
         return None
+    user_id = str(user_id)
     cache_path = CACHE_THUMBS / f"discord_avatar_{user_id}.png"
-    if avatar_hash:
+    if isinstance(avatar_hash, str) and _DISCORD_AVATAR_HASH_RE.fullmatch(avatar_hash):
         url = f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.png?size=128"
     else:
-        try:
-            disc = int(user_id) % 5
-        except Exception:
-            disc = 0
-        url = f"https://cdn.discordapp.com/embed/avatars/{disc}.png"
+        url = f"https://cdn.discordapp.com/embed/avatars/{int(user_id) % 5}.png"
 
+    tmp_path = None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=4) as resp:
-            data = resp.read()
-            cache_path.write_bytes(data)
-            return str(cache_path)
+            data = resp.read(MAX_AVATAR_BYTES + 1)
+        if len(data) > MAX_AVATAR_BYTES:
+            raise ValueError("Avatar ist zu groß")
+        if not data.startswith(_PNG_MAGIC):
+            raise ValueError("Antwort ist kein PNG-Bild")
+        # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
+        fd, tmp_path = tempfile.mkstemp(dir=str(CACHE_THUMBS), prefix=cache_path.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, cache_path)
+        return str(cache_path)
     except Exception as e:
         print(f"[YPlayer] Discord-Avatar Download fehlgeschlagen: {e}")
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         if cache_path.exists():
             return str(cache_path)
         return None
@@ -195,16 +352,36 @@ def format_duration(seconds):
     if not seconds:
         return "--:--"
     try:
-        s = int(seconds)
-        m = s // 60
-        sec = s % 60
-        if m >= 60:
-            h = m // 60
-            m = m % 60
-            return f"{h}:{m:02d}:{sec:02d}"
-        return f"{m}:{sec:02d}"
+        # float() akzeptiert auch Zeichenketten wie "125.7"; NaN/Inf lösen eine Ausnahme aus
+        s = int(float(seconds))
     except Exception:
         return "--:--"
+    if s < 0:
+        return "--:--"
+    m, sec = divmod(s, 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{sec:02d}"
+    return f"{m}:{sec:02d}"
+
+
+def find_app_icon():
+    """Sucht das Programmsymbol neben dem Skript bzw. in einem PyInstaller-/AppImage-Build."""
+    candidates = [os.path.dirname(os.path.abspath(__file__))]
+    if getattr(sys, "frozen", False):
+        # --onedir: Module liegen in _internal (sys._MEIPASS), der Windows-Installer
+        # kopiert yplayer.ico aber neben die EXE; im AppImage liegt yplayer.png in $APPDIR.
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+        candidates.append(getattr(sys, "_MEIPASS", None))
+        candidates.append(os.environ.get("APPDIR"))
+    for base_dir in candidates:
+        if not base_dir:
+            continue
+        for icon_name in ("yplayer.ico", "yplayer.png"):
+            icon_path = os.path.join(base_dir, icon_name)
+            if os.path.isfile(icon_path):
+                return icon_path
+    return None
 
 
 # -----------------------------------------------------------------------------
@@ -389,15 +566,37 @@ class ClickableCard(QFrame):
 # -----------------------------------------------------------------------------
 # Google / YouTube Music Authentifizierung
 # -----------------------------------------------------------------------------
+def _is_youtube_domain(domain):
+    """True nur für youtube.com und dessen Subdomains (kein loser Teilstring-Vergleich)."""
+    domain = (domain or "").lower().lstrip(".")
+    return domain == "youtube.com" or domain.endswith(".youtube.com")
+
+
+def _is_safe_cookie(cookie):
+    """Abgelaufene Cookies und solche mit Steuer-/Trennzeichen (Header-Injection) verwerfen."""
+    name, value = cookie.name or "", cookie.value or ""
+    if not name or cookie.is_expired():
+        return False
+    return not any(ch in ";\r\n\x00" for ch in name + value)
+
+
+def _sapisid_or_none(cookie_str):
+    # Je nach ytmusicapi-Version wird bei fehlendem Cookie eine Ausnahme geworfen
+    try:
+        return sapisid_from_cookie(cookie_str) or None
+    except Exception:
+        return None
+
+
 def build_ytmusic_from_cookies():
     try:
         jar = extract_cookies_from_browser("firefox")
-        yt_cookies = [c for c in jar if "youtube" in c.domain]
+        yt_cookies = [c for c in jar if _is_youtube_domain(c.domain) and _is_safe_cookie(c)]
         if not yt_cookies:
             return None, "Keine YouTube-Cookies in Firefox gefunden."
 
         cookie_str = "; ".join([f"{c.name}={c.value}" for c in yt_cookies])
-        sapisid = sapisid_from_cookie(cookie_str)
+        sapisid = _sapisid_or_none(cookie_str)
         if not sapisid:
             return None, "Kein gültiger Google-Sitzungsschlüssel gefunden."
 
@@ -407,8 +606,11 @@ def build_ytmusic_from_cookies():
         headers["x-goog-authuser"] = "0"
 
         headers_dict = dict(headers)
-        save_json(SESSION_FILE, headers_dict)
-        return YTMusic(headers_dict), None
+        # Erst prüfen, ob sich die Sitzung aufbauen lässt, dann speichern
+        yt = YTMusic(headers_dict)
+        if not save_json(SESSION_FILE, headers_dict):
+            return None, "Google-Sitzung konnte nicht gespeichert werden."
+        return yt, None
     except Exception as e:
         return None, str(e)
 
@@ -418,15 +620,17 @@ def build_ytmusic_from_saved():
         return None
     try:
         headers = load_json(SESSION_FILE, {})
-        if headers:
-            cookie_str = headers.get("cookie", "")
-            if cookie_str:
-                sapisid = sapisid_from_cookie(cookie_str)
-                if sapisid:
-                    headers["authorization"] = get_authorization(f"{sapisid} {YTM_DOMAIN}")
-            return YTMusic(headers)
-    except Exception:
-        pass
+        # Ohne Cookie samt Sitzungsschlüssel ist die gespeicherte Sitzung wertlos
+        cookie_str = headers.get("cookie")
+        if not isinstance(cookie_str, str) or not cookie_str:
+            return None
+        sapisid = _sapisid_or_none(cookie_str)
+        if not sapisid:
+            return None
+        headers["authorization"] = get_authorization(f"{sapisid} {YTM_DOMAIN}")
+        return YTMusic(headers)
+    except Exception as e:
+        print(f"[YPlayer] Gespeicherte Google-Sitzung konnte nicht geladen werden: {e}", file=sys.stderr)
     return None
 
 
@@ -3573,18 +3777,21 @@ def main():
     app.setApplicationName("YPlayer")
 
     # Set Window Icon
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    for icon_name in ("yplayer.ico", "yplayer.png"):
-        icon_path = os.path.join(base_dir, icon_name)
-        if os.path.exists(icon_path):
-            app.setWindowIcon(QIcon(icon_path))
-            break
+    icon_path = find_app_icon()
+    if icon_path:
+        app.setWindowIcon(QIcon(icon_path))
 
     font = QFont("Plus Jakarta Sans", 10)
     app.setFont(font)
 
     window = YPlayerWindow()
     window.show()
+    if STARTUP_WARNINGS:
+        QMessageBox.warning(
+            window,
+            "YPlayer",
+            "Einige Daten können nicht gespeichert werden:\n\n" + "\n".join(STARTUP_WARNINGS)
+        )
     sys.exit(app.exec())
 
 
