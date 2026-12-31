@@ -108,6 +108,33 @@ def _venv_python_for_reexec(venv_dir=None, prefix=None, environ=None, entry_poin
     return venv_python
 
 
+def _interpreter_flags(flags=None):
+    """Schalter des laufenden Interpreters, die beim Neustart im Venv erhalten bleiben.
+
+    Ohne sie verlöre `python3 -I YPlayer.py` beim Wechsel stillschweigend seine
+    Abschottung (PYTHON*-Variablen, Benutzer-site-packages, Skriptordner im Suchpfad).
+    Weitergereicht werden nur Schalter, die einschränken oder nichts am Verhalten der
+    App ändern: -I, -E, -s, -P, -B, -O. Alles andere (-X, -W, -u, -v …) entfällt.
+    """
+    flags = sys.flags if flags is None else flags
+    result = []
+    if getattr(flags, "isolated", 0):
+        result.append("-I")
+    else:
+        if getattr(flags, "ignore_environment", 0):
+            result.append("-E")
+        if getattr(flags, "no_user_site", 0):
+            result.append("-s")
+        if getattr(flags, "safe_path", False):
+            result.append("-P")
+    if getattr(flags, "dont_write_bytecode", 0):
+        result.append("-B")
+    optimize = getattr(flags, "optimize", 0)
+    if isinstance(optimize, int) and optimize > 0:
+        result.append("-" + "O" * min(optimize, 2))
+    return result
+
+
 def _reexec_in_venv():
     after_reexec = bool(os.environ.get(_VENV_REEXEC_GUARD))
     venv_python = _venv_python_for_reexec()
@@ -117,11 +144,14 @@ def _reexec_in_venv():
         return
     os.environ[_VENV_REEXEC_GUARD] = "1"
     try:
-        os.execv(venv_python, [venv_python] + sys.argv)
+        os.execv(venv_python, [venv_python] + _interpreter_flags() + sys.argv)
     except OSError as e:
         # Defektes Venv: mit dem aktuellen Interpreter weitermachen
         os.environ.pop(_VENV_REEXEC_GUARD, None)
-        print(f"[YPlayer] Wechsel in das Venv fehlgeschlagen: {e}", file=sys.stderr)
+        # Die Schwärzung ist hier noch nicht geladen: nur Typ und Fehlernummer, kein Pfad
+        if sys.stderr is not None:
+            print("[YPlayer] Wechsel in das Venv fehlgeschlagen: %s (errno %s)" % (type(e).__name__, e.errno),
+                  file=sys.stderr)
         log.warning("Start: Wechsel in das Venv %s fehlgeschlagen: %s", venv_python, e)
 
 
