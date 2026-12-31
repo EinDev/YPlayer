@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from PyQt6.QtCore import QThread
+
 from conftest import close_window
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -563,3 +565,225 @@ def test_failed_login_dialog_shows_library_error_as_plain_short_text(yp, qapp, w
     assert box["label_format"] == Qt.TextFormat.PlainText
     assert box["text"].startswith(f"Konnte nicht anmelden: {HTML_PAYLOAD}")
     assert "Tipp:" in box["text"]
+
+
+# -----------------------------------------------------------------------------
+# Befund 4: Fehlertexte dürfen die gespeicherte Google-Sitzung nicht löschen
+# -----------------------------------------------------------------------------
+def pump(qapp, condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if condition():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def settle(qapp, window, *attrs):
+    """Wartet auf das Ende der genannten Worker und stellt ihre Signale zu."""
+    for attr in attrs:
+        worker = getattr(window, attr, None)
+        if isinstance(worker, QThread):
+            assert worker.wait(5000)
+    for _ in range(5):
+        qapp.processEvents()
+
+
+@pytest.fixture
+def dialog_log(yp, monkeypatch):
+    calls = []
+    for kind in ("information", "warning", "question"):
+        monkeypatch.setattr(yp, f"message_{kind}",
+                            lambda parent, title, text, *a, _k=kind: calls.append((_k, title, text))
+                            or yp.QMessageBox.StandardButton.Ok)
+    return calls
+
+
+@pytest.fixture
+def stored_session(yp, data_files):
+    yp.SESSION_FILE.write_text(json.dumps({"cookie": "SAPISID=abc/def; __Secure-3PAPISID=abc/def"}), encoding="utf-8")
+    yp.GOOGLE_ACCOUNT_FILE.write_text(json.dumps({"accountName": "Max"}), encoding="utf-8")
+    return yp.SESSION_FILE
+
+
+class FakeYT:
+    """YTMusic-Attrappe: jede Methode löst die hinterlegte Ausnahme aus oder liefert den Wert."""
+
+    def __init__(self, **behaviour):
+        self.behaviour = behaviour
+        self.calls = []
+
+    def __getattr__(self, name):
+        if name.startswith("_") or name not in self.behaviour:
+            raise AttributeError(name)
+
+        def call(*args, **kwargs):
+            self.calls.append(name)
+            outcome = self.behaviour[name]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        return call
+
+
+SIGN_IN_PARSE_ERROR = KeyError(
+    "Unable to find 'runs' using path ['title'] on {'title': {'text': 'Please sign in to my channel "
+    "- HTTP 401 unauthorized unauthenticated'}}, exception: 'runs'")
+
+
+@pytest.mark.parametrize("opener,method,label", [
+    ("open_playlists_view", "get_library_playlists", "lbl_playlists_title"),
+    ("open_albums_view", "get_library_albums", "lbl_albums_title"),
+    ("open_liked_songs_view", "get_liked_songs", "lbl_liked_title"),
+])
+def test_sign_in_text_in_a_library_error_does_not_log_out(yp, qapp, window, stored_session, dialog_log,
+                                                          opener, method, label):
+    yt = FakeYT(**{method: SIGN_IN_PARSE_ERROR})
+    window.yt_instance = yt
+    getattr(window, opener)()
+    assert pump(qapp, lambda: getattr(window, label).text().startswith("Fehler"))
+    assert window.yt_instance is yt
+    assert stored_session.exists() and yp.GOOGLE_ACCOUNT_FILE.exists()
+    assert dialog_log == []
+    assert getattr(window, "google_check_worker", None) is None
+
+
+@pytest.mark.parametrize("exc", [
+    SIGN_IN_PARSE_ERROR,
+    Exception("Server returned HTTP 401: Unauthorized."),
+    RuntimeError("unauthorized - please provide authentication - sign in"),
+])
+def test_workers_flag_only_typed_401_errors(yp, exc):
+    yt = FakeYT(get_library_playlists=exc, get_account_info=exc)
+    for worker in (yp.PlaylistsWorker(yt), yp.GoogleAccountWorker(yt)):
+        events = []
+        worker.error.connect(lambda *a, _events=events: _events.append(a))
+        worker.run()
+        assert len(events) == 1 and events[0][1] is False
+
+    rejected = yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\nRequest is missing credentials")
+    worker = yp.PlaylistsWorker(FakeYT(get_library_playlists=rejected))
+    events = []
+    worker.error.connect(lambda *a: events.append(a))
+    worker.run()
+    assert events == [("Server returned HTTP 401: Unauthorized.", True)]
+
+
+def test_ytm_http_status_reads_only_the_library_prefix(yp):
+    assert yp.ytm_http_status(yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\nx")) == 401
+    assert yp.ytm_http_status(yp.YTMusicServerError("Server returned HTTP 503: Unavailable.\n401")) == 503
+    assert yp.ytm_http_status(yp.YTMusicServerError("x Server returned HTTP 401: Unauthorized.")) is None
+    assert yp.ytm_http_status(ValueError("Server returned HTTP 401: Unauthorized.")) is None
+    assert not hasattr(yp.YPlayerWindow, "_is_google_auth_error")
+
+
+def test_single_401_drops_the_session_in_memory_but_keeps_the_stored_one(yp, qapp, window, stored_session, dialog_log):
+    rejected = yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\nRequest is missing credentials")
+    # Die Gegenprobe (get_account_info) gelingt: das 401 war ein Ausreißer
+    yt = FakeYT(get_library_playlists=rejected, get_account_info={"accountName": "Max"})
+    window.yt_instance = yt
+    window.update_google_status_ui()
+    window.open_playlists_view()
+    assert pump(qapp, lambda: window.yt_instance is None)
+    settle(qapp, window, "google_check_worker")
+
+    assert yt.calls == ["get_library_playlists", "get_account_info"]
+    assert stored_session.exists() and yp.GOOGLE_ACCOUNT_FILE.exists()
+    assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
+    assert window.content_stack.currentIndex() == yp.PAGE_HOME
+    assert [(kind, title) for kind, title, _text in dialog_log] == [("warning", "Google-Sitzung abgelaufen")]
+    assert "erneut an" in dialog_log[0][2]
+
+
+@pytest.mark.parametrize("check_outcome", [
+    SIGN_IN_PARSE_ERROR,
+    Exception("Server returned HTTP 401: Unauthorized."),
+    TimeoutError("timed out"),
+])
+def test_unconfirmed_check_keeps_the_stored_session(yp, qapp, window, stored_session, dialog_log, check_outcome):
+    rejected = yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\n")
+    window.yt_instance = FakeYT(get_liked_songs=rejected, get_account_info=check_outcome)
+    window.open_liked_songs_view()
+    assert pump(qapp, lambda: window.yt_instance is None)
+    settle(qapp, window, "google_check_worker")
+    assert stored_session.exists()
+
+
+def test_confirmed_401_clears_the_stored_session(yp, qapp, window, stored_session, dialog_log):
+    rejected = yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\nRequest is missing credentials")
+    yt = FakeYT(get_library_albums=rejected, get_account_info=rejected)
+    window.yt_instance = yt
+    window.open_albums_view()
+    assert pump(qapp, lambda: window.yt_instance is None)
+    assert pump(qapp, lambda: not stored_session.exists())
+    settle(qapp, window, "google_check_worker")
+    assert yt.calls == ["get_library_albums", "get_account_info"]
+    assert not yp.GOOGLE_ACCOUNT_FILE.exists()
+    assert len(dialog_log) == 1     # kein zweiter Dialog
+
+
+def test_after_a_rejection_the_next_login_reads_fresh_browser_cookies(yp, qapp, window, stored_session,
+                                                                      dialog_log, monkeypatch):
+    started = []
+
+    class FakeLoginWorker(QThread):
+        from PyQt6.QtCore import pyqtSignal
+        finished = pyqtSignal(bool, str)
+
+        def __init__(self, *args):
+            super().__init__()
+            started.append(args)
+
+        def run(self):
+            self.finished.emit(False, "abgebrochen")
+
+    monkeypatch.setattr(yp, "GoogleLoginWorker", FakeLoginWorker)
+    saved = []
+    monkeypatch.setattr(yp, "build_ytmusic_from_saved", lambda: saved.append(1) or object())
+    window.yt_instance = FakeYT(get_account_info={"accountName": "Max"})
+    window._suspend_google_session()
+    settle(qapp, window, "google_check_worker")
+
+    window.handle_google_auth()
+    assert saved == [] and len(started) == 1      # nicht dieselbe abgelehnte Sitzung erneut laden
+    settle(qapp, window, "google_worker")
+    assert window.yt_instance is None and stored_session.exists()
+
+    # Nach einer erfolgreichen Anmeldung gilt der Verdacht nicht mehr
+    window.on_google_login_finished(True, "ok")
+    assert window.yt_instance is not None
+    assert window._google_relogin_needed is False
+
+
+def test_late_check_result_never_touches_a_new_session(yp, qapp, window, stored_session, dialog_log):
+    window.yt_instance = FakeYT(get_account_info={"accountName": "Max"})
+    window._suspend_google_session()
+    settle(qapp, window, "google_check_worker")
+    # Inzwischen neu angemeldet: ein verspätetes "abgelehnt" der alten Sitzung zählt nicht
+    window.yt_instance = object()
+    window._google_relogin_needed = False
+    window._on_google_session_checked(True)
+    assert stored_session.exists() and window.yt_instance is not None
+    # Und ohne vorangegangenen Verdacht löscht die Rückmeldung ebenfalls nichts
+    window.yt_instance = None
+    window._on_google_session_checked(True)
+    assert stored_session.exists()
+
+
+def test_account_worker_401_is_handled_like_a_view_error(yp, qapp, window, stored_session, dialog_log):
+    rejected = yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\n")
+    calls = {"n": 0}
+
+    class FlakyYT:
+        def get_account_info(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise rejected
+            return {"accountName": "Max"}
+
+    window.yt_instance = FlakyYT()
+    window.fetch_google_account_info()
+    assert pump(qapp, lambda: window.yt_instance is None)
+    settle(qapp, window, "google_check_worker")
+    assert calls["n"] == 2 and stored_session.exists()

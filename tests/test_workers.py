@@ -396,20 +396,20 @@ def test_google_login_exception_still_emits(yp, monkeypatch):
 # GoogleAccountWorker
 # ---------------------------------------------------------------------------
 def test_account_without_session(yp):
-    assert run_worker(yp.GoogleAccountWorker(None)) == [("error", "Keine aktive Google-Sitzung")]
+    assert run_worker(yp.GoogleAccountWorker(None)) == [("error", "Keine aktive Google-Sitzung", False)]
 
 
 @pytest.mark.parametrize("info", [None, {}, [], "text"])
 def test_account_empty_info_is_error(yp, info):
     yt = MagicMock()
     yt.get_account_info.return_value = info
-    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "Keine Kontoinformationen erhalten")]
+    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "Keine Kontoinformationen erhalten", False)]
 
 
 def test_account_api_error(yp):
     yt = MagicMock()
     yt.get_account_info.side_effect = Exception("401 Unauthorized\nlanger Body")
-    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "401 Unauthorized")]
+    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "401 Unauthorized", False)]
 
 
 def test_account_downloads_avatar_atomically(yp, thumbs, urlopen, png):
@@ -580,7 +580,7 @@ def test_album_tracks_are_cleaned(yp):
 def test_detail_workers_reject_missing_id(yp, cls, method, bad_id, msg):
     yt = MagicMock()
     events = run_worker(getattr(yp, cls)(yt, bad_id))
-    assert events == [("error", msg)]
+    assert events == [("error", msg, False)]
     getattr(yt, method).assert_not_called()
 
 
@@ -660,13 +660,13 @@ def test_library_workers_api_error_emits_exactly_one_error(yp, cls, method, args
     yt = MagicMock()
     getattr(yt, method).side_effect = Exception("Server returned HTTP 401: Unauthorized.\n{...}")
     events = run_worker(getattr(yp, cls)(yt, *args))
-    assert events == [("error", "Server returned HTTP 401: Unauthorized.")]
+    assert events == [("error", "Server returned HTTP 401: Unauthorized.", False)]
 
 
 @pytest.mark.parametrize("cls,method,args", LIBRARY_WORKERS)
 def test_library_workers_without_session(yp, cls, method, args):
     events = run_worker(getattr(yp, cls)(None, *args))
-    assert events == [("error", "Keine aktive Google-Sitzung")]
+    assert events == [("error", "Keine aktive Google-Sitzung", False)]
 
 
 def test_yt_calls_are_serialised(yp):

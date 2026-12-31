@@ -195,6 +195,11 @@ import yt_dlp
 from yt_dlp.cookies import extract_cookies_from_browser
 from ytmusicapi.auth.browser import sapisid_from_cookie, get_authorization, YTM_DOMAIN, initialize_headers
 from ytmusicapi import YTMusic
+try:
+    from ytmusicapi.exceptions import YTMusicServerError
+except ImportError:      # sehr alte ytmusicapi-Versionen kennen die Ausnahmeklassen nicht
+    class YTMusicServerError(Exception):    # type: ignore[no-redef]
+        """Platzhalter: von alten ytmusicapi-Versionen wird diese Klasse nie ausgelöst."""
 
 
 
@@ -3008,6 +3013,30 @@ def _extract_youtube_video_id(query):
     return None
 
 
+# ytmusicapi meldet HTTP-Fehler als YTMusicServerError, dessen Text es selbst mit
+# "Server returned HTTP <Status>: <Grund>." beginnt (ytmusic.py: _send_request); erst
+# danach folgt Text vom Server. Einen Statuscode als Attribut gibt es nicht.
+_YTM_HTTP_STATUS_RE = re.compile(r"\AServer returned HTTP ([0-9]{3}):")
+
+
+def ytm_http_status(exc):
+    """HTTP-Status eines ytmusicapi-Serverfehlers; None bei jeder anderen Ausnahme."""
+    if not isinstance(exc, YTMusicServerError):
+        return None
+    match = _YTM_HTTP_STATUS_RE.match(str(exc))
+    return int(match.group(1)) if match else None
+
+
+def is_google_auth_rejection(exc):
+    """True nur, wenn Google die Anfrage mit HTTP 401 abgelehnt hat.
+
+    Entschieden wird am Typ der Ausnahme und am Statuscode - nie daran, ob irgendwo
+    im Fehlertext "sign in" oder "unauthorized" vorkommt: Fehlertexte enthalten
+    Fremddaten (z. B. den Titel einer Playlist in einem Parser-Fehler).
+    """
+    return ytm_http_status(exc) == 401
+
+
 class _WorkerThread(QThread):
     """Basis für die Worker: hält laufende Threads am Leben und sorgt dafür,
     dass keine Ausnahme aus run() entweicht (PyQt würde sonst abbrechen)."""
@@ -3029,6 +3058,11 @@ class _WorkerThread(QThread):
             raise RuntimeError("Keine aktive Google-Sitzung")
         with _YT_API_LOCK:
             return getattr(yt, method_name)(*args, **kwargs)
+
+    def _emit_google_error(self, exc):
+        """Fehler eines Google-Workers: Kurztext plus das Merkmal "Sitzung abgelehnt (HTTP 401)"."""
+        self._log_failure(exc)
+        self.error.emit(_short_error(exc), is_google_auth_rejection(exc))    # type: ignore[attr-defined]
 
     def _log_failure(self, exc, hide=()):
         """Protokolliert einen Worker-Fehler; mit --debug samt Traceback."""
@@ -3154,7 +3188,8 @@ def _clean_account_value(key, value):
 
 class GoogleAccountWorker(_WorkerThread):
     finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3198,23 +3233,23 @@ class GoogleAccountWorker(_WorkerThread):
 
     def run(self):
         if not self.yt:
-            self.error.emit("Keine aktive Google-Sitzung")
+            self.error.emit("Keine aktive Google-Sitzung", False)
             return
         try:
             info = self._fetch()
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         if info:
             self.finished.emit(info)
         else:
-            self.error.emit("Keine Kontoinformationen erhalten")
+            self.error.emit("Keine Kontoinformationen erhalten", False)
 
 
 class PlaylistsWorker(_WorkerThread):
     finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3226,15 +3261,15 @@ class PlaylistsWorker(_WorkerThread):
             raw = self._call_yt("get_library_playlists", limit=None)
             playlists = _clean_ytm_collection(raw, "playlistId", "Unbenannte Playlist")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(playlists)
 
 
 class PlaylistTracksWorker(_WorkerThread):
     finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance, playlist_id):
         super().__init__()
@@ -3243,21 +3278,21 @@ class PlaylistTracksWorker(_WorkerThread):
 
     def run(self):
         if not isinstance(self.playlist_id, str) or not self.playlist_id.strip():
-            self.error.emit("Ungültige Playlist-ID")
+            self.error.emit("Ungültige Playlist-ID", False)
             return
         try:
             raw = self._call_yt("get_playlist", self.playlist_id, limit=LIBRARY_TRACK_LIMIT)
             data = _clean_ytm_detail(raw, "Playlist")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(data)
 
 
 class AlbumsWorker(_WorkerThread):
     finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3269,15 +3304,15 @@ class AlbumsWorker(_WorkerThread):
             raw = self._call_yt("get_library_albums", limit=None)
             albums = _clean_ytm_collection(raw, "browseId", "Unbekanntes Album")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(albums)
 
 
 class AlbumTracksWorker(_WorkerThread):
     finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance, browse_id):
         super().__init__()
@@ -3286,21 +3321,21 @@ class AlbumTracksWorker(_WorkerThread):
 
     def run(self):
         if not isinstance(self.browse_id, str) or not self.browse_id.strip():
-            self.error.emit("Ungültige Album-ID")
+            self.error.emit("Ungültige Album-ID", False)
             return
         try:
             raw = self._call_yt("get_album", self.browse_id)
             data = _clean_ytm_detail(raw, "Album")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(data)
 
 
 class LikedSongsWorker(_WorkerThread):
     finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3313,10 +3348,31 @@ class LikedSongsWorker(_WorkerThread):
                 raise ValueError("Unerwartete Antwort von YouTube Music")
             tracks = _clean_ytm_tracks(raw.get("tracks"))
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(tracks)
+
+
+class GoogleSessionCheckWorker(_WorkerThread):
+    """Fragt Google mit einem einzelnen, leichten Aufruf, ob die Sitzung noch gilt.
+
+    Läuft nur, nachdem ein anderer Aufruf mit HTTP 401 gescheitert ist. Erst wenn auch
+    diese Gegenprobe ein 401 ergibt, darf die gespeicherte Sitzung gelöscht werden.
+    """
+    finished = pyqtSignal(bool)     # True = Google lehnt die Sitzung ab
+
+    def __init__(self, yt_instance):
+        super().__init__()
+        self.yt = yt_instance
+
+    def run(self):
+        rejected = False
+        try:
+            self._call_yt("get_account_info")
+        except Exception as e:
+            rejected = is_google_auth_rejection(e)
+            log.info("Prüfung der Google-Sitzung: %s", "abgelehnt (HTTP 401)" if rejected else log_exc(e))
+        self.finished.emit(rejected)
 
 
 class ThumbnailLoader(QRunnable):
@@ -6223,22 +6279,14 @@ class YPlayerWindow(QMainWindow):
         save_json(GOOGLE_ACCOUNT_FILE, info)
         self.update_google_status_ui()
 
-    def _on_google_account_error(self, message):
-        if self._is_google_auth_error(message):
-            self._expire_google_session()
-
-    @staticmethod
-    def _is_google_auth_error(message):
-        """Erkennt Fehlermeldungen, die auf eine abgelaufene/ungültige Google-Sitzung hindeuten."""
-        text = str(message or "").lower()
-        markers = ("http 401", "unauthorized", "unauthenticated", "please provide authentication", "sign in")
-        return any(m in text for m in markers)
+    def _on_google_account_error(self, message, auth_rejected=False):
+        if auth_rejected:
+            self._suspend_google_session()
 
     def _clear_google_session(self):
         """Entfernt die Google-Sitzung vollständig: Speicher, Dateien, Avatar und geladene Listen."""
-        for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
-                     "albums_worker", "adetail_worker", "liked_worker"):
-            self._invalidate_worker(attr)
+        self._invalidate_worker("google_check_worker")
+        self._drop_google_session()
 
         # Sitzung aus allen Ablagen entfernen (Datei samt Kopien, DPAPI-Datei, Schlüsselbund)
         clear_google_session_storage()
@@ -6261,6 +6309,12 @@ class YPlayerWindow(QMainWindow):
                 print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}")
 
         log.info("Google-Konto abgemeldet, lokale Kontodaten entfernt")
+
+    def _drop_google_session(self):
+        """Vergisst die Google-Sitzung im Arbeitsspeicher; gespeicherte Daten bleiben unberührt."""
+        for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
+                     "albums_worker", "adetail_worker", "liked_worker"):
+            self._invalidate_worker(attr)
         self.yt_instance = None
         self.google_account_info = None
         self.playlists_data = []
@@ -6272,18 +6326,36 @@ class YPlayerWindow(QMainWindow):
             self._clear_list(list_w)
         self.update_google_status_ui()
 
-    def _expire_google_session(self):
-        """Die gespeicherte Sitzung wird von Google abgelehnt: als abgemeldet darstellen."""
-        if not self.yt_instance:
+    def _suspend_google_session(self):
+        """Google hat eine Anfrage mit HTTP 401 abgelehnt: abmelden, aber nichts löschen.
+
+        Ein einzelnes 401 ist nur ein Verdacht. Die Sitzung wird deshalb lediglich aus
+        dem Arbeitsspeicher genommen und der Benutzer um eine neue Anmeldung gebeten;
+        die gespeicherte Sitzung bleibt liegen. Erst wenn eine eigene Gegenprobe
+        (GoogleSessionCheckWorker) ebenfalls ein 401 liefert, wird sie gelöscht.
+        """
+        yt = self.yt_instance
+        if not yt:
             return
-        log.warning("Google-Sitzung abgelaufen oder abgelehnt; Konto wird abgemeldet")
-        self._clear_google_session()
+        log.warning("Google hat die Sitzung abgelehnt (HTTP 401); neue Anmeldung nötig, gespeicherte Sitzung bleibt")
+        self._drop_google_session()
+        # Die nächste Anmeldung soll frische Cookies aus dem Browser holen, statt
+        # dieselbe abgelehnte Sitzung noch einmal aus der Ablage zu laden.
+        self._google_relogin_needed = True
         if self.content_stack.currentIndex() in (PAGE_PLAYLISTS, PAGE_PLAYLIST_DETAIL, PAGE_ALBUMS, PAGE_ALBUM_DETAIL, PAGE_LIKED):
             self.switch_view(PAGE_HOME)
+        self._start_worker("google_check_worker", GoogleSessionCheckWorker(yt), self._on_google_session_checked)
         message_warning(
             self, "Google-Sitzung abgelaufen",
-            "Deine Google-Sitzung ist abgelaufen oder ungültig.\nBitte melde dich erneut an."
+            "Google hat die Sitzung abgelehnt.\nBitte melde dich erneut an."
         )
+
+    def _on_google_session_checked(self, rejected):
+        """Ergebnis der Gegenprobe: nur ein bestätigtes 401 löscht die gespeicherte Sitzung."""
+        if not rejected or self.yt_instance or not getattr(self, "_google_relogin_needed", False):
+            return
+        log.warning("Google-Sitzung ist bestätigt ungültig; gespeicherte Sitzung wird entfernt")
+        self._clear_google_session()
 
     def handle_google_auth(self):
         if self._google_login_running():
@@ -6306,7 +6378,7 @@ class YPlayerWindow(QMainWindow):
         # Anmelden: Falls bereits Sitzung gespeichert ist (Datei, DPAPI oder
         # Schlüsselbund), sofort wiederverwenden
         self.lbl_google_status.setText("● VERBINDE...")
-        saved_yt = build_ytmusic_from_saved()
+        saved_yt = None if getattr(self, "_google_relogin_needed", False) else build_ytmusic_from_saved()
         if saved_yt:
             self.yt_instance = saved_yt
             self.update_google_status_ui()
@@ -6330,6 +6402,9 @@ class YPlayerWindow(QMainWindow):
             message = "Die gespeicherte Sitzung konnte nicht geladen werden."
         if saved_yt:
             self.yt_instance = saved_yt
+            # Frische Sitzung: ein älterer Verdacht (und dessen Gegenprobe) gilt nicht mehr
+            self._google_relogin_needed = False
+            self._invalidate_worker("google_check_worker")
             # Browser merken, der die Sitzung geliefert hat: "auto" probiert ihn künftig zuerst
             used = sanitize_google_browser(getattr(getattr(self, "google_worker", None), "browser_used", ""))
             source = ""
@@ -6717,10 +6792,10 @@ class YPlayerWindow(QMainWindow):
             return  # Ergebnis einer überholten Anfrage
         handler(*args)
 
-    def _on_google_view_error(self, label, message):
-        """Fehler beim Laden einer Google-Ansicht: abgelaufene Sitzung erkennen, sonst anzeigen."""
-        if self._is_google_auth_error(message):
-            self._expire_google_session()
+    def _on_google_view_error(self, label, message, auth_rejected=False):
+        """Fehler beim Laden einer Google-Ansicht: abgelehnte Sitzung behandeln, sonst anzeigen."""
+        if auth_rejected:
+            self._suspend_google_session()
             return
         label.setText(f"Fehler: {message}")
 
@@ -6792,7 +6867,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "playlists_worker", PlaylistsWorker(self.yt_instance),
             self.on_playlists_loaded,
-            lambda e: self._on_google_view_error(self.lbl_playlists_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_playlists_title, e, rejected)
         )
 
     def on_playlists_loaded(self, playlists):
@@ -6851,7 +6926,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "pdetail_worker", PlaylistTracksWorker(self.yt_instance, pid),
             self.on_playlist_detail_loaded,
-            lambda e: self._on_google_view_error(self.lbl_pdetail_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_pdetail_title, e, rejected)
         )
 
     def on_playlist_detail_loaded(self, data):
@@ -6888,7 +6963,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "albums_worker", AlbumsWorker(self.yt_instance),
             self.on_albums_loaded,
-            lambda e: self._on_google_view_error(self.lbl_albums_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_albums_title, e, rejected)
         )
 
     def on_albums_loaded(self, albums):
@@ -6946,7 +7021,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "adetail_worker", AlbumTracksWorker(self.yt_instance, bid),
             self.on_album_detail_loaded,
-            lambda e: self._on_google_view_error(self.lbl_adetail_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_adetail_title, e, rejected)
         )
 
     def on_album_detail_loaded(self, data):
@@ -6985,7 +7060,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "liked_worker", LikedSongsWorker(self.yt_instance),
             self.on_liked_songs_loaded,
-            lambda e: self._on_google_view_error(self.lbl_liked_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_liked_title, e, rejected)
         )
 
     def on_liked_songs_loaded(self, tracks):

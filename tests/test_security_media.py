@@ -886,7 +886,9 @@ def test_session_expiry_also_removes_copies(yp, qapp, window, monkeypatch):
     try:
         corrupt.write_text("cookie", encoding="utf-8")
         window.yt_instance = object()
-        window._expire_google_session()
+        window._suspend_google_session()
+        assert corrupt.exists()                     # ein Verdacht löscht nichts
+        window._on_google_session_checked(True)     # die Gegenprobe bestätigt das 401
         assert not corrupt.exists()
     finally:
         corrupt.unlink(missing_ok=True)

@@ -794,33 +794,46 @@ def test_view_error_is_shown_but_keeps_session(yp, qapp, window, monkeypatch):
     assert window.yt_instance is marker
 
 
+class FakeRejectedWorker(FakeListWorker):
+    """Wie ein Google-Worker, dessen Aufruf Google mit HTTP 401 abgelehnt hat."""
+    error = pyqtSignal(str, bool)
+
+    def run(self):
+        self.error.emit(self.fail, True)
+
+
 @pytest.mark.parametrize("opener, worker_name", [
     ("open_playlists_view", "PlaylistsWorker"),
     ("open_albums_view", "AlbumsWorker"),
     ("open_liked_songs_view", "LikedSongsWorker"),
 ])
-def test_expired_session_is_reflected_as_logged_out(yp, qapp, window, monkeypatch, dialogs, opener, worker_name):
-    worker = FakeListWorker(fail="Server returned HTTP 401: Unauthorized.\nRequest is missing credentials")
+def test_rejected_session_is_reflected_as_logged_out(yp, qapp, window, monkeypatch, dialogs, opener, worker_name):
+    worker = FakeRejectedWorker(fail="Server returned HTTP 401: Unauthorized.")
     monkeypatch.setattr(yp, worker_name, lambda yt: worker)
     yp.SESSION_FILE.write_text("{}", encoding="utf-8")
     window.yt_instance = object()
     window.update_google_status_ui()
     getattr(window, opener)()
     assert pump(qapp, lambda: window.yt_instance is None)
-    finish_workers(qapp, worker)
-    assert not yp.SESSION_FILE.exists()
+    finish_workers(qapp, worker, window.google_check_worker)
+    # Die Gegenprobe hat kein 401 bestätigt (die Attrappe kennt den Aufruf gar nicht):
+    # abgemeldet wird nur im Arbeitsspeicher, die gespeicherte Sitzung bleibt.
+    assert yp.SESSION_FILE.exists()
     assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
     assert not window.btn_nav_playlists.isEnabled()
     assert window.content_stack.currentIndex() == yp.PAGE_HOME
     assert [c[0] for c in dialogs.calls] == ["warning"]
 
 
-def test_is_google_auth_error(yp):
-    fn = yp.YPlayerWindow._is_google_auth_error
-    assert fn("Server returned HTTP 401: Unauthorized.")
-    assert fn("Please provide authentication before using this function")
-    assert not fn("timed out")
-    assert not fn("")
+def test_is_google_auth_rejection(yp):
+    fn = yp.is_google_auth_rejection
+    assert fn(yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\nRequest is missing credentials"))
+    assert not fn(yp.YTMusicServerError("Server returned HTTP 403: Forbidden.\n"))
+    assert not fn(yp.YTMusicServerError("Server returned HTTP 500: x.\nServer returned HTTP 401: Unauthorized."))
+    # Der Text allein entscheidet nichts
+    assert not fn(Exception("Server returned HTTP 401: Unauthorized."))
+    assert not fn("Server returned HTTP 401: Unauthorized.")
+    assert not fn(KeyError("Please sign in"))
     assert not fn(None)
 
 
@@ -907,15 +920,16 @@ def test_account_info_is_stored_while_logged_in(yp, qapp, window, monkeypatch):
     assert json.loads(yp.GOOGLE_ACCOUNT_FILE.read_text(encoding="utf-8"))["accountName"] == "<i>Neu</i>"
 
 
-def test_expired_session_detected_by_account_lookup(yp, qapp, window, monkeypatch, dialogs):
-    worker = FakeDictWorker(fail="Server returned HTTP 401: Unauthorized.")
+def test_rejected_session_detected_by_account_lookup(yp, qapp, window, monkeypatch, dialogs):
+    worker = FakeRejectedWorker(fail="Server returned HTTP 401: Unauthorized.")
     monkeypatch.setattr(yp, "GoogleAccountWorker", lambda yt: worker)
     monkeypatch.setattr(yp, "build_ytmusic_from_saved", lambda: object())
     yp.SESSION_FILE.write_text("{}", encoding="utf-8")
     window.handle_google_auth()  # gespeicherte Sitzung wird übernommen
     assert pump(qapp, lambda: window.yt_instance is None)
-    finish_workers(qapp, worker)
-    assert not yp.SESSION_FILE.exists()
+    finish_workers(qapp, worker, window.google_check_worker)
+    # Nur ein Verdacht (die Gegenprobe bestätigt kein 401): die gespeicherte Sitzung bleibt
+    assert yp.SESSION_FILE.exists()
     assert [c[0] for c in dialogs.calls] == ["information", "warning"]
 
 
