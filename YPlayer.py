@@ -1458,74 +1458,480 @@ class ThumbnailLoader(QRunnable):
 # -----------------------------------------------------------------------------
 # Discord Socket & Process Helpers (Plattformübergreifend Linux & Windows)
 # -----------------------------------------------------------------------------
+# Discord-IPC-Frames: Header "<II" (Opcode, Länge; Little Endian) + JSON-Payload
+DISCORD_OP_HANDSHAKE = 0
+DISCORD_OP_FRAME = 1
+DISCORD_OP_CLOSE = 2
+DISCORD_OP_PING = 3
+DISCORD_OP_PONG = 4
+
+DISCORD_IPC_TIMEOUT = 3.0               # Sekunden pro Anfrage/Antwort
+DISCORD_IPC_POLL_INTERVAL = 0.25        # Abbruch-Prüfintervall beim Lesen
+DISCORD_IPC_MAX_PAYLOAD = 1024 * 1024   # Obergrenze für eine Frame-Payload (Bytes)
+
+DISCORD_TEXT_MIN = 2
+DISCORD_TEXT_MAX = 128
+DISCORD_BUTTON_LABEL_MAX = 32
+DISCORD_URL_MAX = 512
+DISCORD_IMAGE_KEY_MAX = 256
+
+DISCORD_RECONNECT_MIN = 4.0
+DISCORD_RECONNECT_MAX = 30.0
+
+_DISCORD_ID_RE = re.compile(r"[0-9]{1,24}")
+_DISCORD_AVATAR_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
+
+
+class DiscordIPCError(Exception):
+    """Protokoll-, Zeit- oder Verbindungsfehler der Discord-IPC-Schnittstelle."""
+
+
+def _utf16_len(text):
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _discord_clean_text(value, max_len=DISCORD_TEXT_MAX):
+    """Wandelt beliebige Werte in einen einzeiligen, längenbegrenzten String um."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = " ".join(text.split())
+    # Discord zählt UTF-16-Einheiten (Emoji = 2), daher nicht nur nach Codepoints kürzen
+    if _utf16_len(text) > max_len:
+        text = text[:max_len]
+        while text and _utf16_len(text) > max_len - 1:
+            text = text[:-1]
+        text = text.rstrip() + "…"
+    return text
+
+
+def _discord_activity_text(value, fallback):
+    """Text für details/state: 2 bis 128 Zeichen, niemals leer."""
+    text = _discord_clean_text(value) or fallback
+    while _utf16_len(text) < DISCORD_TEXT_MIN:
+        text += "\u200b"
+    return text
+
+
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def build_discord_activity(track, is_playing, position_ms=0, duration_ms=0, now=None):
+    """Erzeugt eine von Discord akzeptierte Activity-Payload für einen Track."""
+    if not isinstance(track, dict):
+        return None
+
+    title = _discord_activity_text(track.get("title"), "Unbekannter Titel")
+    artist = _discord_clean_text(track.get("uploader"))
+    track_id = str(track.get("id") or "").strip()
+    thumb = track.get("thumbnail")
+
+    now = int(time.time()) if now is None else int(now)
+    pos_sec = max(0, _safe_int(position_ms) // 1000)
+    dur_sec = max(0, _safe_int(duration_ms) // 1000)
+    if dur_sec > 0:
+        pos_sec = min(pos_sec, dur_sec)
+
+    large_image = "youtube_music"
+    if (isinstance(thumb, str) and thumb.startswith(("https://", "http://"))
+            and len(thumb) <= DISCORD_IMAGE_KEY_MAX and thumb.isprintable() and " " not in thumb):
+        large_image = thumb
+
+    activity = {
+        "details": title,
+        "assets": {
+            "large_image": large_image,
+            "large_text": "YPlayer",
+        }
+    }
+
+    if track_id:
+        url = "https://www.youtube.com/watch?" + urllib.parse.urlencode({"v": track_id})
+        label = "Auf YouTube anhören"
+        if len(url) <= DISCORD_URL_MAX and len(label) <= DISCORD_BUTTON_LABEL_MAX:
+            activity["buttons"] = [{"label": label, "url": url}]
+
+    if is_playing:
+        activity["state"] = _discord_activity_text(f"von {artist}" if artist else "", "YPlayer")
+        activity["assets"]["small_image"] = "play"
+        activity["assets"]["small_text"] = "Wiedergabe"
+        start_ts = now - pos_sec
+        activity["timestamps"] = {"start": start_ts}
+        if dur_sec > 0:
+            activity["timestamps"]["end"] = start_ts + dur_sec
+    else:
+        activity["state"] = _discord_activity_text(f"Pausiert • {artist}" if artist else "", "Pausiert")
+        activity["assets"]["small_image"] = "pause"
+        activity["assets"]["small_text"] = "Pausiert"
+
+    return activity
+
+
+def sanitize_discord_user(user):
+    """Übernimmt nur geprüfte Felder aus dem READY-Handshake (oder None).
+
+    Die Daten stammen von einem lokalen Socket und landen später in Dateipfaden,
+    URLs und der Sitzungsdatei – deshalb strikt validieren und nichts
+    Unbekanntes durchreichen.
+    """
+    if not isinstance(user, dict):
+        return None
+    uid = user.get("id")
+    if isinstance(uid, bool) or not isinstance(uid, (str, int)):
+        return None
+    uid = str(uid)
+    if not _DISCORD_ID_RE.fullmatch(uid):
+        return None
+
+    username = user.get("username")
+    username = _discord_clean_text(username, 64) if isinstance(username, str) else ""
+    global_name = user.get("global_name")
+    global_name = _discord_clean_text(global_name, 64) if isinstance(global_name, str) else ""
+    avatar = user.get("avatar")
+    if not (isinstance(avatar, str) and _DISCORD_AVATAR_RE.fullmatch(avatar)):
+        avatar = None
+
+    return {
+        "id": uid,
+        "username": username or "Benutzer",
+        "global_name": global_name or None,
+        "avatar": avatar,
+    }
+
+
+def discord_avatar_cache_path(user_id):
+    """Cache-Pfad des Avatars; None, wenn die ID nicht pfadsicher ist."""
+    uid = str(user_id or "")
+    if not _DISCORD_ID_RE.fullmatch(uid):
+        return None
+    return CACHE_THUMBS / f"discord_avatar_{uid}.png"
+
+
 class DiscordIPCConnection:
-    def __init__(self, path):
+    def __init__(self, path, timeout=DISCORD_IPC_TIMEOUT, cancel_event=None):
         self.path = path
+        self.timeout = timeout
+        self.cancel_event = cancel_event
         self.is_win = (sys.platform == "win32")
+        self.handle = None
+        self.sock = None
         if self.is_win:
             self.handle = open(path, "r+b", buffering=0)
         else:
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(3.0)
-            self.sock.connect(path)
+            try:
+                self.sock.settimeout(timeout)
+                self.sock.connect(path)
+                self._verify_peer()
+            except Exception:
+                self.close()
+                raise
+
+    @classmethod
+    def from_socket(cls, sock, timeout=DISCORD_IPC_TIMEOUT, cancel_event=None):
+        """Verpackt einen bereits verbundenen Socket (z. B. für Tests)."""
+        conn = cls.__new__(cls)
+        conn.path = None
+        conn.timeout = timeout
+        conn.cancel_event = cancel_event
+        conn.is_win = False
+        conn.handle = None
+        conn.sock = sock
+        return conn
+
+    # --- Sicherheit ---------------------------------------------------------
+    def _peer_uid(self):
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is None:
+            return None
+        creds = self.sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        return uid
+
+    def _verify_peer(self):
+        # Die Gegenstelle muss dem eigenen Benutzer gehören. Sonst könnte ein
+        # anderer lokaler Benutzer z. B. in /tmp einen gefälschten Socket ablegen.
+        uid = self._peer_uid()
+        if uid is not None and uid != os.getuid():
+            raise DiscordIPCError("Discord-Socket gehört einem anderen Benutzer.")
+
+    # --- Rohdaten -----------------------------------------------------------
+    def _check_cancelled(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise DiscordIPCError("Abgebrochen.")
+
+    def _win_bytes_available(self):
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        avail = wintypes.DWORD(0)
+        os_handle = msvcrt.get_osfhandle(self.handle.fileno())
+        ok = ctypes.windll.kernel32.PeekNamedPipe(
+            wintypes.HANDLE(os_handle), None, 0, None, ctypes.byref(avail), None
+        )
+        if not ok:
+            raise DiscordIPCError("Discord-Pipe wurde geschlossen.")
+        return avail.value
+
+    def _recv_some(self, size, wait):
+        """Liest bis zu `size` Bytes; None bei Zeitablauf, b"" bei Verbindungsende."""
+        if self.is_win:
+            # Ein blockierendes read() auf der Pipe hätte kein Timeout –
+            # deshalb erst per PeekNamedPipe prüfen, ob Daten anliegen.
+            avail = self._win_bytes_available()
+            if avail <= 0:
+                time.sleep(min(max(wait, 0.0), 0.02))
+                return None
+            return self.handle.read(min(size, avail))
+        self.sock.settimeout(max(wait, 0.001))
+        try:
+            return self.sock.recv(size)
+        except socket.timeout:
+            return None
+
+    def _recv_exact(self, size, deadline):
+        buf = bytearray()
+        while len(buf) < size:
+            self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscordIPCError("Zeitüberschreitung beim Warten auf Discord.")
+            chunk = self._recv_some(size - len(buf), min(remaining, DISCORD_IPC_POLL_INTERVAL))
+            if chunk is None:
+                continue
+            if not chunk:
+                raise DiscordIPCError("Discord hat die Verbindung geschlossen.")
+            buf += chunk
+        return bytes(buf)
 
     def sendall(self, data):
         if self.is_win:
-            self.handle.write(data)
-            self.handle.flush()
+            view = memoryview(data)
+            while len(view):
+                written = self.handle.write(view)
+                if not written:
+                    raise DiscordIPCError("Schreiben auf die Discord-Pipe fehlgeschlagen.")
+                view = view[written:]
         else:
+            self.sock.settimeout(self.timeout)
             self.sock.sendall(data)
 
     def recv(self, size):
+        """Liest bis zu `size` Bytes (mit Timeout)."""
+        deadline = time.monotonic() + self.timeout
+        while True:
+            self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscordIPCError("Zeitüberschreitung beim Warten auf Discord.")
+            chunk = self._recv_some(size, min(remaining, DISCORD_IPC_POLL_INTERVAL))
+            if chunk is not None:
+                return chunk
+
+    def has_data(self):
+        """True, wenn ohne Blockieren gelesen werden kann (Daten oder Verbindungsende)."""
         if self.is_win:
-            return self.handle.read(size)
-        else:
-            return self.sock.recv(size)
+            return self._win_bytes_available() > 0
+        import select
+        readable, _, _ = select.select([self.sock], [], [], 0)
+        return bool(readable)
+
+    # --- Frames -------------------------------------------------------------
+    def send_frame(self, opcode, payload):
+        data = json.dumps(payload).encode("utf-8")
+        self.sendall(struct.pack("<II", opcode, len(data)) + data)
+
+    def recv_frame(self, timeout=None):
+        """Liest genau einen Frame und liefert (Opcode, dict)."""
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        header = self._recv_exact(8, deadline)
+        opcode, length = struct.unpack("<II", header)
+        if length > DISCORD_IPC_MAX_PAYLOAD:
+            raise DiscordIPCError(f"Discord-Frame zu groß ({length} Bytes).")
+        raw = self._recv_exact(length, deadline) if length else b""
+        if not raw:
+            return opcode, {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError as e:
+            raise DiscordIPCError(f"Ungültige Daten von Discord: {e}") from e
+        if not isinstance(data, dict):
+            raise DiscordIPCError("Ungültige Daten von Discord.")
+        return opcode, data
+
+    def _handle_control_frame(self, opcode, data):
+        """Beantwortet PING, meldet CLOSE; True, wenn der Frame damit erledigt ist."""
+        if opcode == DISCORD_OP_PING:
+            self.send_frame(DISCORD_OP_PONG, data)
+            return True
+        if opcode == DISCORD_OP_CLOSE:
+            reason = _discord_clean_text(data.get("message"), 120) or "ohne Angabe"
+            raise DiscordIPCError(f"Discord hat die Verbindung beendet ({reason}).")
+        return opcode != DISCORD_OP_FRAME
+
+    def read_response(self, nonce=None, timeout=None):
+        """Wartet auf die nächste (zur Nonce passende) Antwort und liefert sie als dict."""
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscordIPCError("Zeitüberschreitung beim Warten auf Discord.")
+            opcode, data = self.recv_frame(remaining)
+            if self._handle_control_frame(opcode, data):
+                continue
+            if nonce is not None and data.get("nonce") != nonce:
+                continue
+            return data
+
+    def drain(self, max_frames=32):
+        """Verarbeitet anstehende Frames (PING/CLOSE/Events), ohne zu blockieren."""
+        for _ in range(max_frames):
+            if not self.has_data():
+                return
+            opcode, data = self.recv_frame()
+            self._handle_control_frame(opcode, data)
+
+    def handshake(self, client_id):
+        """Führt den Handshake aus und liefert die (ungeprüften) Benutzerdaten."""
+        self.send_frame(DISCORD_OP_HANDSHAKE, {"v": 1, "client_id": str(client_id)})
+        resp = self.read_response()
+        if resp.get("evt") != "READY":
+            raise DiscordIPCError("Ungültige Antwort beim Discord-Handshake.")
+        data = resp.get("data")
+        user = data.get("user") if isinstance(data, dict) else None
+        return user if isinstance(user, dict) else {}
 
     def close(self):
         try:
-            if self.is_win:
+            if self.handle is not None:
                 self.handle.close()
-            else:
+            if self.sock is not None:
                 self.sock.close()
         except Exception:
             pass
 
 
-def find_discord_socket():
+def _is_own_discord_socket(path):
+    """Nur Sockets akzeptieren, die dem aktuellen Benutzer gehören."""
+    import stat
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
+def find_discord_sockets():
+    """Alle in Frage kommenden Discord-IPC-Endpunkte in Suchreihenfolge."""
     if sys.platform == "win32":
+        found = []
         for i in range(10):
             pipe_name = rf"\\.\pipe\discord-ipc-{i}"
             if os.path.exists(pipe_name):
-                return pipe_name
-        return None
+                found.append(pipe_name)
+        return found
 
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    candidates = []
-    for i in range(10):
-        candidates.append(os.path.join(runtime_dir, f"discord-ipc-{i}"))
-        candidates.append(os.path.join(runtime_dir, "app", "com.discordapp.Discord", f"discord-ipc-{i}"))
-        candidates.append(os.path.expanduser(f"~/.var/app/com.discordapp.Discord/sandbox/discord-ipc-{i}"))
-        candidates.append(os.path.join(runtime_dir, "app", "dev.vencord.Vesktop", f"discord-ipc-{i}"))
-        candidates.append(os.path.join(runtime_dir, "app", "io.github.spacingbat3.webcord", f"discord-ipc-{i}"))
-        candidates.append(f"/tmp/discord-ipc-{i}")
+    base_dirs = [
+        runtime_dir,
+        os.path.join(runtime_dir, "app", "com.discordapp.Discord"),
+        os.path.join(runtime_dir, "snap.discord"),
+        os.path.expanduser("~/.var/app/com.discordapp.Discord/sandbox"),
+        os.path.join(runtime_dir, "app", "dev.vencord.Vesktop"),
+        os.path.join(runtime_dir, "app", "io.github.spacingbat3.webcord"),
+    ]
+    for var in ("TMPDIR", "TMP", "TEMP"):
+        tmp_dir = os.environ.get(var)
+        if tmp_dir:
+            base_dirs.append(tmp_dir)
+    base_dirs.append("/tmp")
 
-    for path in candidates:
-        if os.path.exists(path):
-            return path
+    found = []
+    for i in range(10):
+        for base in base_dirs:
+            path = os.path.join(base, f"discord-ipc-{i}")
+            if path not in found and _is_own_discord_socket(path):
+                found.append(path)
+    return found
+
+
+def find_discord_socket():
+    sockets = find_discord_sockets()
+    return sockets[0] if sockets else None
+
+
+def open_discord_connection(client_id, cancel_event=None):
+    """Verbindet sich mit der ersten antwortenden Discord-Instanz.
+
+    Liefert (Verbindung, Benutzerdaten) oder None, wenn gar kein Socket existiert.
+    Verwaiste Sockets (z. B. nach einem Discord-Absturz) werden übersprungen.
+    """
+    last_error = None
+    for path in find_discord_sockets():
+        if cancel_event is not None and cancel_event.is_set():
+            raise DiscordIPCError("Abgebrochen.")
+        conn = None
+        try:
+            conn = DiscordIPCConnection(path, cancel_event=cancel_event)
+            user = conn.handshake(client_id)
+            return conn, user
+        except Exception as e:
+            last_error = e
+            if conn is not None:
+                conn.close()
+    if last_error is not None:
+        if isinstance(last_error, DiscordIPCError):
+            raise last_error
+        raise DiscordIPCError(str(last_error)) from last_error
     return None
 
 
+def _spawn_detached(args):
+    """Startet einen Prozess losgelöst von YPlayer, ohne auf ihn zu warten."""
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(args, **kwargs)
+
+
+def _flatpak_discord_installed():
+    candidates = [
+        "/var/lib/flatpak/app/com.discordapp.Discord",
+        os.path.expanduser("~/.local/share/flatpak/app/com.discordapp.Discord"),
+    ]
+    return any(os.path.isdir(p) for p in candidates)
+
+
 def launch_discord_app():
+    import shutil
+
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA", "")
-        discord_exe = os.path.join(local_app, "Discord", "Update.exe")
-        if os.path.exists(discord_exe):
-            try:
-                subprocess.Popen([discord_exe, "--processStart", "Discord.exe"])
-                return True
-            except Exception:
-                pass
+        if local_app:
+            for folder in ("Discord", "DiscordPTB", "DiscordCanary"):
+                discord_exe = os.path.join(local_app, folder, "Update.exe")
+                if os.path.isfile(discord_exe):
+                    try:
+                        _spawn_detached([discord_exe, "--processStart", f"{folder}.exe"])
+                        return True
+                    except Exception:
+                        pass
         try:
             os.startfile("discord:")
             return True
@@ -1533,25 +1939,25 @@ def launch_discord_app():
             pass
         return False
 
-    try:
-        res = subprocess.run(["which", "flatpak"], capture_output=True, text=True)
-        if res.returncode == 0:
-            subprocess.Popen(
-                ["flatpak", "run", "com.discordapp.Discord"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
+    # Flatpak nur verwenden, wenn Discord dort wirklich installiert ist –
+    # sonst meldet "flatpak run" einen Fehler und die native App würde nie probiert.
+    flatpak = shutil.which("flatpak")
+    if flatpak and _flatpak_discord_installed():
+        try:
+            _spawn_detached([flatpak, "run", "com.discordapp.Discord"])
             return True
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    try:
-        subprocess.Popen(
-            ["discord"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        return True
-    except Exception:
-        pass
+    for name in ("discord", "Discord"):
+        exe = shutil.which(name)
+        if not exe:
+            continue
+        try:
+            _spawn_detached([exe])
+            return True
+        except Exception:
+            pass
 
     return False
 
@@ -1560,64 +1966,80 @@ class DiscordLoginWorker(QThread):
     status_updated = pyqtSignal(str)
     finished = pyqtSignal(bool, dict, str)
 
+    LAUNCH_WAIT_SECONDS = 14.0
+
     def __init__(self, client_id=DISCORD_CLIENT_ID):
         super().__init__()
         self.client_id = str(client_id)
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        """Bricht die Anmeldung ab (thread-sicher, kehrt sofort zurück)."""
+        self._cancel_event.set()
+
+    def is_cancelled(self):
+        return self._cancel_event.is_set()
+
+    def stop(self, wait_ms=1500):
+        self.cancel()
+        return self.wait(wait_ms)
 
     def run(self):
+        try:
+            success, user, message = self._login()
+        except Exception as e:
+            success, user, message = False, {}, f"Verbindungsfehler zu Discord: {e}"
+        if self.is_cancelled():
+            success, user, message = False, {}, "Anmeldung abgebrochen."
+        self.finished.emit(success, user, message)
+
+    def _login(self):
+        cancelled = (False, {}, "Anmeldung abgebrochen.")
+
         self.status_updated.emit("Suche nach aktiver Discord-Instanz...")
-        sock_path = find_discord_socket()
-
-        if not sock_path:
+        if not find_discord_sockets():
             self.status_updated.emit("Discord ist nicht gestartet. Starte Discord Desktop-App...")
-            launched = launch_discord_app()
-            if not launched:
-                self.finished.emit(False, {}, "Discord konnte nicht automatisch gestartet werden. Bitte starte Discord manuell.")
-                return
+            if not launch_discord_app():
+                return False, {}, "Discord konnte nicht automatisch gestartet werden. Bitte starte Discord manuell."
 
-            start_t = time.time()
-            while time.time() - start_t < 14.0:
-                time.sleep(0.6)
-                sock_path = find_discord_socket()
-                if sock_path:
+            deadline = time.monotonic() + self.LAUNCH_WAIT_SECONDS
+            while time.monotonic() < deadline:
+                if self._cancel_event.wait(0.6):
+                    return cancelled
+                if find_discord_sockets():
                     break
 
-        if not sock_path:
-            self.finished.emit(False, {}, "Keine aktive Discord-Instanz gefunden. Bitte öffne Discord und versuche es erneut.")
-            return
+        if self.is_cancelled():
+            return cancelled
 
         self.status_updated.emit("Verbinde mit lokalem Discord IPC-Socket...")
         try:
-            sock = DiscordIPCConnection(sock_path)
-
-            payload = json.dumps({"v": 1, "client_id": self.client_id}).encode("utf-8")
-            sock.sendall(struct.pack("<II", 0, len(payload)) + payload)
-
-            header = sock.recv(8)
-            if len(header) == 8:
-                op, length = struct.unpack("<II", header)
-                data = sock.recv(length)
-                resp = json.loads(data.decode("utf-8"))
-                if resp.get("evt") == "READY":
-                    user = resp.get("data", {}).get("user", {})
-                    sock.close()
-                    if user:
-                        name = user.get("global_name") or user.get("username", "Benutzer")
-                        self.status_updated.emit(f"Angemeldet als {name}. Lade Avatar...")
-                        uid = user.get("id")
-                        av = user.get("avatar")
-                        av_path = download_discord_avatar(uid, av)
-                        if av_path:
-                            user["avatar_path"] = av_path
-                        user["logged_in_at"] = int(time.time())
-                        save_discord_session(user)
-                        self.finished.emit(True, user, f"Erfolgreich als {name} angemeldet!")
-                        return
-
-            sock.close()
-            self.finished.emit(False, {}, "Ungültige Antwort beim Discord-Handshake.")
+            result = open_discord_connection(self.client_id, cancel_event=self._cancel_event)
         except Exception as e:
-            self.finished.emit(False, {}, f"Verbindungsfehler zu Discord: {e}")
+            if self.is_cancelled():
+                return cancelled
+            return False, {}, f"Verbindungsfehler zu Discord: {e}"
+        if result is None:
+            return False, {}, "Keine aktive Discord-Instanz gefunden. Bitte öffne Discord und versuche es erneut."
+
+        conn, raw_user = result
+        conn.close()
+
+        user = sanitize_discord_user(raw_user)
+        if not user:
+            return False, {}, "Ungültige Antwort beim Discord-Handshake."
+        if self.is_cancelled():
+            return cancelled
+
+        name = user.get("global_name") or user.get("username") or "Benutzer"
+        self.status_updated.emit(f"Angemeldet als {name}. Lade Avatar...")
+        av_path = download_discord_avatar(user["id"], user.get("avatar"))
+        if av_path:
+            user["avatar_path"] = av_path
+        user["logged_in_at"] = int(time.time())
+        # Gespeichert wird im UI-Thread (on_discord_login_finished), damit ein
+        # Abbruch in letzter Sekunde keine Sitzung auf der Platte hinterlässt.
+        return True, user, f"Erfolgreich als {name} angemeldet!"
 
 
 # -----------------------------------------------------------------------------
@@ -1637,52 +2059,17 @@ class DiscordRPCWorker(QThread):
         self.current_activity = None
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._reset_backoff = False
 
     def set_enabled(self, enabled):
         with self._lock:
-            self.enabled = enabled
+            self.enabled = bool(enabled)
+            self._reset_backoff = True
         self._wake_event.set()
 
     def update_track(self, track, is_playing, position_ms=0, duration_ms=0):
-        if not track:
-            self.clear_track()
-            return
-
-        title = track.get("title", "Unbekannter Titel")[:128]
-        artist = track.get("uploader", "Unbekannter Interpret")[:128]
-        track_id = track.get("id", "")
-        thumb = track.get("thumbnail", "")
-
-        now = int(time.time())
-        pos_sec = max(0, int(position_ms / 1000.0))
-        dur_sec = max(0, int(duration_ms / 1000.0))
-
-        activity = {
-            "details": title,
-            "assets": {
-                "large_image": thumb if (thumb and thumb.startswith("http")) else "youtube_music",
-                "large_text": "YPlayer",
-            }
-        }
-
-        if track_id:
-            activity["buttons"] = [
-                {"label": "Auf YouTube anhören", "url": f"https://www.youtube.com/watch?v={track_id}"}
-            ]
-
-        if is_playing:
-            activity["state"] = f"von {artist}" if artist else "YPlayer"
-            activity["assets"]["small_image"] = "play"
-            activity["assets"]["small_text"] = "Wiedergabe"
-            start_ts = now - pos_sec
-            activity["timestamps"] = {"start": start_ts}
-            if dur_sec > 0:
-                activity["timestamps"]["end"] = start_ts + dur_sec
-        else:
-            activity["state"] = f"Pausiert • {artist}"
-            activity["assets"]["small_image"] = "pause"
-            activity["assets"]["small_text"] = "Pausiert"
-
+        activity = build_discord_activity(track, is_playing, position_ms, duration_ms) if track else None
         with self._lock:
             self.current_activity = activity
         self._wake_event.set()
@@ -1692,134 +2079,167 @@ class DiscordRPCWorker(QThread):
             self.current_activity = None
         self._wake_event.set()
 
+    def request_avatar(self, user):
+        """Lädt den Avatar im Hintergrund und meldet ihn über user_authenticated.
+
+        Der erneut gesendete Datensatz trägt "avatar_path"; so bleibt der
+        UI-Thread frei von Netzwerkzugriffen.
+        """
+        user = sanitize_discord_user(user)
+        if not user:
+            return None
+
+        def fetch():
+            try:
+                path = download_discord_avatar(user["id"], user.get("avatar"))
+                if path and not self._stop_event.is_set():
+                    self.user_authenticated.emit(dict(user, avatar_path=path))
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=fetch, name="yplayer-discord-avatar", daemon=True)
+        thread.start()
+        return thread
+
     def stop(self):
-        self.running = False
+        with self._lock:
+            self.running = False
+        # Unterbricht auch laufende Lesevorgänge, damit das Beenden nicht hängt
+        self._stop_event.set()
         self._wake_event.set()
-        self.wait(1500)
+        self.wait(2000)
 
     def run(self):
         last_sent_activity = None
-        last_connect_attempt = 0
+        next_connect_at = 0.0
+        reconnect_delay = DISCORD_RECONNECT_MIN
 
-        while self.running:
-            now = time.time()
-
-            if not self.enabled:
-                if self.is_connected:
-                    self._clear_activity()
-                    self._disconnect()
-                self._wake_event.wait(timeout=3.0)
-                self._wake_event.clear()
-                continue
-
-            # Check / establish connection if needed
-            if not self.is_connected:
-                if now - last_connect_attempt >= 4.0:
-                    last_connect_attempt = now
-                    if self._find_and_connect():
-                        last_sent_activity = None
-
-            # Send activity if connected
-            if self.is_connected:
+        try:
+            while True:
                 with self._lock:
+                    running = self.running
+                    enabled = self.enabled
                     target_activity = self.current_activity
+                    if self._reset_backoff:
+                        self._reset_backoff = False
+                        next_connect_at = 0.0
+                        reconnect_delay = DISCORD_RECONNECT_MIN
+                if not running:
+                    break
 
-                # Send if activity changed
-                if target_activity != last_sent_activity:
-                    if target_activity:
-                        success = self._send_activity(target_activity)
-                    else:
-                        success = self._clear_activity()
-                    if success:
-                        last_sent_activity = target_activity
-                    else:
+                if not enabled:
+                    if self.is_connected:
+                        self._clear_activity()
+                        self._disconnect()
+                    last_sent_activity = None
+                    self._wake_event.wait(timeout=3.0)
+                    self._wake_event.clear()
+                    continue
+
+                # Verbindung prüfen / aufbauen (mit wachsendem Abstand)
+                if not self.is_connected:
+                    now = time.monotonic()
+                    if now >= next_connect_at:
+                        if self._find_and_connect():
+                            last_sent_activity = None
+                            reconnect_delay = DISCORD_RECONNECT_MIN
+                        else:
+                            next_connect_at = now + reconnect_delay
+                            reconnect_delay = min(reconnect_delay * 2, DISCORD_RECONNECT_MAX)
+
+                if self.is_connected:
+                    # PINGs beantworten und bemerken, wenn Discord beendet wurde
+                    success = self._service_connection()
+                    if success and target_activity != last_sent_activity:
+                        if target_activity:
+                            success = self._send_activity(target_activity)
+                        else:
+                            success = self._clear_activity()
+                        if success:
+                            last_sent_activity = target_activity
+                    if not success:
                         self._disconnect()
                         last_sent_activity = None
+                        next_connect_at = time.monotonic() + DISCORD_RECONNECT_MIN
 
-            self._wake_event.wait(timeout=4.0)
-            self._wake_event.clear()
-
-        # Clean exit on shutdown
-        if self.is_connected:
-            self._clear_activity()
+                self._wake_event.wait(timeout=4.0)
+                self._wake_event.clear()
+        finally:
+            # Sauberes Ende: Aktivität löschen (ohne auf Antwort zu warten) und Socket schließen
+            if self.is_connected:
+                self._set_activity(None, wait_reply=False)
             self._disconnect()
 
     def _find_and_connect(self):
-        path = find_discord_socket()
-        if path:
-            return self._connect(path)
-        return False
+        try:
+            result = open_discord_connection(self.client_id, cancel_event=self._stop_event)
+        except Exception:
+            return False
+        if result is None:
+            return False
+        self._on_ready(*result)
+        return True
 
     def _connect(self, path):
+        conn = None
         try:
-            self.sock = DiscordIPCConnection(path)
-
-            # Handshake
-            payload = json.dumps({"v": 1, "client_id": self.client_id}).encode("utf-8")
-            self.sock.sendall(struct.pack("<II", 0, len(payload)) + payload)
-
-            # Read response
-            header = self.sock.recv(8)
-            if len(header) == 8:
-                op, length = struct.unpack("<II", header)
-                data = self.sock.recv(length)
-                resp = json.loads(data.decode("utf-8"))
-                if resp.get("evt") == "READY":
-                    self.is_connected = True
-                    user = resp.get("data", {}).get("user", {})
-                    if user:
-                        self.user_authenticated.emit(user)
-                    self.connection_changed.emit(True)
-                    return True
-            self._disconnect()
-            return False
+            conn = DiscordIPCConnection(path, cancel_event=self._stop_event)
+            raw_user = conn.handshake(self.client_id)
         except Exception:
-            self._disconnect()
+            if conn is not None:
+                conn.close()
             return False
+        self._on_ready(conn, raw_user)
+        return True
 
-    def _send_activity(self, activity):
+    def _on_ready(self, conn, raw_user):
+        self.sock = conn
+        self.is_connected = True
+        user = sanitize_discord_user(raw_user)
+        if user:
+            self.user_authenticated.emit(user)
+        self.connection_changed.emit(True)
+
+    def _service_connection(self):
         if not self.sock or not self.is_connected:
             return False
         try:
+            self.sock.drain()
+            return True
+        except Exception:
+            return False
+
+    def _set_activity(self, activity, wait_reply=True):
+        if not self.sock or not self.is_connected:
+            return False
+        try:
+            nonce = str(uuid.uuid4())
             req = {
                 "cmd": "SET_ACTIVITY",
                 "args": {
                     "pid": os.getpid(),
                     "activity": activity
                 },
-                "nonce": str(uuid.uuid4())
+                "nonce": nonce
             }
-            payload = json.dumps(req).encode("utf-8")
-            self.sock.sendall(struct.pack("<II", 1, len(payload)) + payload)
-            header = self.sock.recv(8)
-            if len(header) == 8:
-                op, length = struct.unpack("<II", header)
-                self.sock.recv(length)
+            self.sock.send_frame(DISCORD_OP_FRAME, req)
+            if wait_reply:
+                resp = self.sock.read_response(nonce=nonce)
+                if resp.get("evt") == "ERROR":
+                    # Verbindung ist intakt, Discord lehnt nur diese Aktivität ab –
+                    # nicht in einer Schleife erneut senden.
+                    err = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                    reason = _discord_clean_text(err.get("message"), 200)
+                    print(f"[YPlayer] Discord hat die Aktivität abgelehnt: {reason}")
             return True
         except Exception:
             return False
 
+    def _send_activity(self, activity):
+        return self._set_activity(activity)
+
     def _clear_activity(self):
-        if not self.sock or not self.is_connected:
-            return False
-        try:
-            req = {
-                "cmd": "SET_ACTIVITY",
-                "args": {
-                    "pid": os.getpid(),
-                    "activity": None
-                },
-                "nonce": str(uuid.uuid4())
-            }
-            payload = json.dumps(req).encode("utf-8")
-            self.sock.sendall(struct.pack("<II", 1, len(payload)) + payload)
-            header = self.sock.recv(8)
-            if len(header) == 8:
-                op, length = struct.unpack("<II", header)
-                self.sock.recv(length)
-            return True
-        except Exception:
-            return False
+        return self._set_activity(None)
 
     def _disconnect(self):
         was_connected = self.is_connected
@@ -3425,42 +3845,56 @@ class YPlayerWindow(QMainWindow):
     # Discord Authentifizierung & RPC Handhabung
     # -------------------------------------------------------------------------
     def get_discord_avatar_pixmap(self, user_data, size=32):
-        if not user_data:
+        # Liest ausschließlich aus dem lokalen Cache – kein Netzwerkzugriff im UI-Thread.
+        if not isinstance(user_data, dict):
             return None
+        candidates = []
         av_path = user_data.get("avatar_path")
-        if av_path and os.path.exists(av_path):
+        if isinstance(av_path, str) and av_path:
+            candidates.append(av_path)
+        cached = discord_avatar_cache_path(user_data.get("id"))
+        if cached is not None:
+            candidates.append(str(cached))
+
+        for path in candidates:
             try:
-                pix = QPixmap(av_path)
+                if not os.path.isfile(path):
+                    continue
+                pix = QPixmap(path)
                 if not pix.isNull():
                     return make_circular_pixmap(pix, size)
             except Exception:
                 pass
 
-        uid = user_data.get("id")
-        if uid:
-            cached = CACHE_THUMBS / f"discord_avatar_{uid}.png"
-            if cached.exists():
-                try:
-                    pix = QPixmap(str(cached))
-                    if not pix.isNull():
-                        return make_circular_pixmap(pix, size)
-                except Exception:
-                    pass
-
         return None
 
     def on_discord_user_authenticated(self, user):
-        if not user or not user.get("id"):
+        has_avatar = isinstance(user, dict) and bool(user.get("avatar_path"))
+        user = sanitize_discord_user(user)
+        if not user:
             return
-        uid = user.get("id")
-        av = user.get("avatar")
-        av_path = download_discord_avatar(uid, av)
-        if av_path:
-            user["avatar_path"] = av_path
-        user["logged_in_at"] = int(time.time())
-        save_discord_session(user)
+        # Der RPC-Worker meldet den Discord-Benutzer bei jedem Verbindungsaufbau.
+        # Ohne bestehende Anmeldung (Gast-Modus / nach "Abmelden") darf daraus
+        # keine stille Neuanmeldung werden – dafür gibt es den Login-Bildschirm.
+        if not self.discord_user:
+            return
+
+        same_user = str(self.discord_user.get("id")) == user["id"]
+        cached = discord_avatar_cache_path(user["id"])
+        if cached is not None and cached.exists():
+            user["avatar_path"] = str(cached)
+        logged_in_at = self.discord_user.get("logged_in_at") if same_user else None
+        user["logged_in_at"] = logged_in_at if isinstance(logged_in_at, int) else int(time.time())
+
+        if user != self.discord_user:
+            save_discord_session(user)
         self.discord_user = user
         self.update_discord_account_ui()
+
+        # Avatar im Hintergrund aktualisieren; das Ergebnis kommt erneut über
+        # dieses Signal (dann mit "avatar_path") zurück.
+        if not has_avatar and hasattr(self, "discord_worker"):
+            self.discord_worker.request_avatar(user)
 
     def update_discord_account_ui(self):
         if not hasattr(self, "discord_card"):
@@ -3479,8 +3913,8 @@ class YPlayerWindow(QMainWindow):
 
         if self.discord_user:
             # Benutzer ist bei Discord angemeldet
-            global_name = self.discord_user.get("global_name") or self.discord_user.get("username", "Discord User")
-            username = self.discord_user.get("username", "")
+            username = str(self.discord_user.get("username") or "")
+            global_name = str(self.discord_user.get("global_name") or username or "Discord User")
 
             self.lbl_discord_username.setText(global_name[:16])
             self.lbl_discord_handle.setText(f"@{username}"[:18] if username else "")
@@ -3518,11 +3952,16 @@ class YPlayerWindow(QMainWindow):
         if connected:
             self.update_discord_status(self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
 
+    def _sync_discord_worker_enabled(self):
+        # Rich Presence läuft nur, wenn sie eingeschaltet UND ein Konto angemeldet ist.
+        if hasattr(self, "discord_worker"):
+            self.discord_worker.set_enabled(bool(self.settings.get("discord_rpc", True)) and bool(self.discord_user))
+
     def toggle_discord_rpc(self):
         new_state = not self.settings.get("discord_rpc", True)
         self.settings["discord_rpc"] = new_state
         save_json(SETTINGS_FILE, self.settings)
-        self.discord_worker.set_enabled(new_state)
+        self._sync_discord_worker_enabled()
         self.update_discord_account_ui()
         if new_state:
             self.update_discord_status(self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
@@ -3543,27 +3982,81 @@ class YPlayerWindow(QMainWindow):
             self.start_discord_login()
 
     def start_discord_login(self):
-        if hasattr(self, "discord_login_worker") and self.discord_login_worker and self.discord_login_worker.isRunning():
+        if getattr(self, "_discord_login_active", False):
             return
+        self._retire_discord_login_worker()
+
+        if not getattr(self, "_discord_login_quit_hooked", False):
+            # Beim Beenden der App darf kein Login-Thread mehr laufen
+            app = QApplication.instance()
+            if app is not None:
+                app.aboutToQuit.connect(self._stop_discord_login_workers)
+                self._discord_login_quit_hooked = True
 
         self.btn_login_discord.setEnabled(False)
         self.lbl_login_status.setText("Verbindungsaufbau zu Discord...")
         self.lbl_login_status.setStyleSheet("font-size: 11px; color: #38bdf8; font-weight: 700;")
 
+        self._discord_login_active = True
         self.discord_login_worker = DiscordLoginWorker()
         self.discord_login_worker.status_updated.connect(self.on_discord_login_status)
         self.discord_login_worker.finished.connect(self.on_discord_login_finished)
         self.discord_login_worker.start()
 
+    def _retire_discord_login_worker(self):
+        # Referenzen behalten, bis der Thread wirklich beendet ist (sonst
+        # "QThread: Destroyed while thread is still running").
+        retired = [w for w in getattr(self, "_discord_login_retired", []) if not w.isFinished()]
+        worker = getattr(self, "discord_login_worker", None)
+        if worker is not None:
+            worker.cancel()
+            if not worker.isFinished():
+                retired.append(worker)
+        self._discord_login_retired = retired
+        self.discord_login_worker = None
+        self._discord_login_active = False
+
+    def _stop_discord_login_workers(self):
+        workers = list(getattr(self, "_discord_login_retired", []))
+        worker = getattr(self, "discord_login_worker", None)
+        if worker is not None:
+            workers.append(worker)
+        for w in workers:
+            w.cancel()
+        for w in workers:
+            w.wait(1500)
+        self._discord_login_active = False
+
     def on_discord_login_status(self, text):
+        sender = self.sender()
+        if isinstance(sender, DiscordLoginWorker) and sender is not getattr(self, "discord_login_worker", None):
+            return
         if hasattr(self, "lbl_login_status"):
             self.lbl_login_status.setText(text)
 
     def on_discord_login_finished(self, success, user, message):
+        # Ergebnisse abgebrochener / ersetzter Worker ignorieren
+        sender = self.sender()
+        if isinstance(sender, DiscordLoginWorker):
+            if sender is not getattr(self, "discord_login_worker", None) or sender.is_cancelled():
+                return
+
+        self._discord_login_active = False
         self.btn_login_discord.setEnabled(True)
+
+        clean = sanitize_discord_user(user) if success else None
+        if success and not clean:
+            success = False
+            message = "Ungültige Antwort beim Discord-Handshake."
+
         if success:
-            self.discord_user = user
-            self.discord_worker.set_enabled(True)
+            cached = discord_avatar_cache_path(clean["id"])
+            if cached is not None and cached.exists():
+                clean["avatar_path"] = str(cached)
+            clean["logged_in_at"] = int(time.time())
+            save_discord_session(clean)
+            self.discord_user = clean
+            self._sync_discord_worker_enabled()
             self.update_discord_account_ui()
             self.lbl_login_status.setText(message)
             self.lbl_login_status.setStyleSheet("font-size: 11px; color: #10b981; font-weight: 700;")
@@ -3573,20 +4066,41 @@ class YPlayerWindow(QMainWindow):
             self.lbl_login_status.setText(message)
             self.lbl_login_status.setStyleSheet("font-size: 11px; color: #ef4444; font-weight: 600;")
 
+    def _reset_discord_login_view(self):
+        self._retire_discord_login_worker()
+        self.btn_login_discord.setEnabled(True)
+        self.lbl_login_status.setText("Bereit zur Anmeldung")
+        self.lbl_login_status.setStyleSheet("font-size: 11px; color: #8e99ac; font-weight: 600;")
+
     def skip_discord_login(self):
+        # Eine evtl. noch laufende Anmeldung abbrechen, damit sie den Gast-Modus
+        # nicht nachträglich überschreibt.
+        self._reset_discord_login_view()
         self.switch_view(PAGE_HOME)
 
     def logout_discord(self):
+        old_user = self.discord_user if isinstance(self.discord_user, dict) else {}
+        self._reset_discord_login_view()
         clear_discord_session()
+        cached = discord_avatar_cache_path(old_user.get("id"))
+        if cached is not None:
+            try:
+                cached.unlink(missing_ok=True)
+            except OSError:
+                pass
         self.discord_user = None
         if hasattr(self, "discord_worker"):
             self.discord_worker.clear_track()
-            self.discord_worker.set_enabled(False)
+        self._sync_discord_worker_enabled()
         self.update_discord_account_ui()
         self.switch_view(PAGE_DISCORD_LOGIN)
 
     def update_discord_status(self, is_playing=True):
-        if not hasattr(self, "discord_worker") or not self.settings.get("discord_rpc", True):
+        if not hasattr(self, "discord_worker"):
+            return
+        if not self.settings.get("discord_rpc", True) or not self.discord_user:
+            # Stumm oder nicht angemeldet: nichts anzeigen (und Altes entfernen)
+            self.discord_worker.clear_track()
             return
         if self.current_index >= 0 and self.current_index < len(self.queue):
             track = self.queue[self.current_index]
