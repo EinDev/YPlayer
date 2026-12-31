@@ -712,71 +712,398 @@ class PrefetchWorker(QRunnable):
 # -----------------------------------------------------------------------------
 # Weitere Asynchrone Worker
 # -----------------------------------------------------------------------------
-class SearchWorker(QThread):
+# Obergrenzen & Zeitlimits der Worker
+SEARCH_MAX_RESULTS = 50                 # Obergrenze für ytsearchN
+SEARCH_SOCKET_TIMEOUT = 15              # Sekunden pro Netzwerkzugriff von yt-dlp
+LIBRARY_TRACK_LIMIT = 5000              # Playlists / Lieblingslieder (vorher still bei 200 abgeschnitten)
+IMAGE_MAX_BYTES = 5 * 1024 * 1024       # Thumbnails & Avatare: maximal 5 MB
+ERROR_MAX_LEN = 200
+
+_YOUTUBE_HOSTS = {"youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be"}
+_VIDEO_ID_RE = re.compile(r"[0-9A-Za-z_-]{11}")
+
+# Die YTMusic-Instanz (und ihre requests.Session) wird von mehreren Worker-Threads
+# gleichzeitig benutzt. requests.Session ist nicht garantiert thread-sicher, daher
+# laufen alle API-Aufrufe nacheinander über diese Sperre.
+_YT_API_LOCK = threading.RLock()
+
+# Laufende Worker werden hier referenziert, damit ein noch laufender QThread nicht
+# vom Garbage Collector zerstört wird, wenn das Fenster sein Attribut überschreibt
+# ("QThread: Destroyed while thread is still running" -> Absturz).
+_ACTIVE_WORKERS = set()
+
+
+def _short_error(exc):
+    """Kurze, einzeilige Fehlermeldung für die Anzeige in einem Label."""
+    text = str(exc).strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    text = lines[0] if lines else type(exc).__name__
+    if len(text) > ERROR_MAX_LEN:
+        text = text[:ERROR_MAX_LEN - 1] + "…"
+    return text
+
+
+def _text(value, default=""):
+    """Gibt value als nicht-leeren String zurück, sonst default."""
+    if isinstance(value, str) and value.strip():
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return default
+
+
+def _as_seconds(value):
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return seconds if seconds > 0 else 0
+
+
+def _clean_dict_list(value):
+    """Liefert nur die dict-Einträge einer Liste (None / falsche Typen -> [])."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [dict(v) for v in value if isinstance(v, dict)]
+
+
+def _clean_artists(value):
+    artists = []
+    for artist in _clean_dict_list(value):
+        name = _text(artist.get("name"))
+        if not name:
+            continue
+        artist["name"] = name
+        artists.append(artist)
+    return artists
+
+
+def _clean_thumbnails(value):
+    thumbs = []
+    for thumb in _clean_dict_list(value):
+        url = _normalize_image_url(thumb.get("url"))
+        if not url:
+            continue
+        thumb["url"] = url
+        thumbs.append(thumb)
+    return thumbs
+
+
+def _clean_ytm_track(track):
+    """Bereinigt einen ytmusicapi-Titel; None, wenn er nicht abspielbar ist."""
+    if not isinstance(track, dict):
+        return None
+    video_id = track.get("videoId")
+    # Nicht verfügbare Titel, Podcast-Episoden und lokale Uploads haben keine videoId
+    if not isinstance(video_id, str) or not video_id.strip():
+        return None
+    clean = dict(track)
+    clean["videoId"] = video_id.strip()
+    clean["title"] = _text(track.get("title"), "Unbekannter Titel")
+    clean["artists"] = _clean_artists(track.get("artists"))
+    clean["thumbnails"] = _clean_thumbnails(track.get("thumbnails"))
+    duration = _text(track.get("duration"))
+    if not duration:
+        seconds = _as_seconds(track.get("duration_seconds"))
+        duration = format_duration(seconds) if seconds else ""
+    if duration:
+        clean["duration"] = duration
+    else:
+        clean.pop("duration", None)
+    return clean
+
+
+def _clean_ytm_tracks(tracks):
+    if not isinstance(tracks, (list, tuple)):
+        return []
+    return [t for t in (_clean_ytm_track(raw) for raw in tracks) if t]
+
+
+def _clean_ytm_collection(items, id_key, default_title):
+    """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen."""
+    result = []
+    seen = set()
+    if not isinstance(items, (list, tuple)):
+        return result
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get(id_key)
+        if not isinstance(item_id, str) or not item_id.strip() or item_id in seen:
+            continue
+        seen.add(item_id)
+        clean = dict(item)
+        clean["title"] = _text(item.get("title"), default_title)
+        clean["thumbnails"] = _clean_thumbnails(item.get("thumbnails"))
+        if "artists" in item:
+            clean["artists"] = _clean_artists(item.get("artists"))
+        if "year" in item:
+            clean["year"] = _text(item.get("year"))
+        if "count" in item:
+            clean["count"] = _text(item.get("count"))
+        result.append(clean)
+    return result
+
+
+def _clean_ytm_detail(data, default_title):
+    """Bereinigt das Ergebnis von get_playlist / get_album."""
+    if not isinstance(data, dict):
+        raise ValueError("Unerwartete Antwort von YouTube Music")
+    clean = dict(data)
+    clean["title"] = _text(data.get("title"), default_title)
+    clean["artists"] = _clean_artists(data.get("artists"))
+    clean["tracks"] = _clean_ytm_tracks(data.get("tracks"))
+    return clean
+
+
+def _normalize_image_url(url):
+    """Nur http(s)-URLs sind erlaubt (kein file://, ftp://, data: ...)."""
+    if not isinstance(url, str):
+        return ""
+    url = url.strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return ""
+    return url
+
+
+def _is_valid_image(data):
+    """True, wenn data ein von Qt dekodierbares Bild ist."""
+    if not data:
+        return False
+    try:
+        return not QImage.fromData(bytes(data)).isNull()
+    except Exception:
+        return False
+
+
+def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES):
+    """Lädt ein Bild über http(s); None bei Fehler, Übergröße oder ungültigen Daten."""
+    url = _normalize_image_url(url)
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            # Auch nach Weiterleitungen nur http(s) akzeptieren
+            if not _normalize_image_url(resp.geturl() or url):
+                return None
+            expected = None
+            headers = getattr(resp, "headers", None)
+            if headers is not None and not headers.get("Content-Encoding"):
+                try:
+                    expected = int(headers.get("Content-Length"))
+                except (TypeError, ValueError):
+                    expected = None
+            if expected is not None and expected > max_bytes:
+                return None
+            data = resp.read(max_bytes + 1)
+    except Exception:
+        return None
+    if not data or len(data) > max_bytes:
+        return None
+    # Abgebrochene Übertragung: weniger Daten als vom Server angekündigt
+    if expected is not None and len(data) != expected:
+        return None
+    if not _is_valid_image(data):
+        return None
+    return data
+
+
+def _write_bytes_atomic(path, data):
+    """Schreibt erst in eine temporäre Datei und ersetzt dann das Ziel."""
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, path)
+        return True
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def _read_cached_image(path):
+    """Liest ein gecachtes Bild; leere/defekte Dateien werden verworfen."""
+    try:
+        if not path.is_file():
+            return None
+        data = path.read_bytes()
+    except Exception:
+        return None
+    if len(data) <= IMAGE_MAX_BYTES and _is_valid_image(data):
+        return data
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def _cache_file_stem(raw_id):
+    """Sicherer Dateiname (ohne Pfadtrenner, begrenzte Länge) für eine ID."""
+    clean = re.sub(r'[^a-zA-Z0-9_-]', '_', str(raw_id))
+    if len(clean) > 120:
+        # Sehr lange IDs kürzen, aber eindeutig halten
+        clean = clean[:80] + "_" + uuid.uuid5(uuid.NAMESPACE_URL, str(raw_id)).hex
+    return clean
+
+
+def _extract_youtube_video_id(query):
+    """Liefert die Video-ID, wenn query eine YouTube-Video-URL ist, sonst None."""
+    if not isinstance(query, str) or " " in query.strip():
+        return None
+    text = query.strip()
+    if not re.match(r"^https?://", text, re.IGNORECASE):
+        text = "https://" + text
+    try:
+        parts = urllib.parse.urlsplit(text)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    for prefix in ("www.", "m."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    if host not in _YOUTUBE_HOSTS:
+        return None
+
+    candidate = None
+    segments = [s for s in parts.path.split("/") if s]
+    if host == "youtu.be":
+        candidate = segments[0] if segments else None
+    elif segments and segments[0] == "watch":
+        candidate = (urllib.parse.parse_qs(parts.query).get("v") or [None])[0]
+    elif len(segments) >= 2 and segments[0] in ("shorts", "embed", "live", "v"):
+        candidate = segments[1]
+    if candidate and _VIDEO_ID_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+class _WorkerThread(QThread):
+    """Basis für die Worker: hält laufende Threads am Leben und sorgt dafür,
+    dass keine Ausnahme aus run() entweicht (PyQt würde sonst abbrechen)."""
+
+    def start(self, *args, **kwargs):
+        # Wird im GUI-Thread aufgerufen: beendete Worker freigeben, sich selbst merken
+        for worker in list(_ACTIVE_WORKERS):
+            try:
+                if worker.isFinished():
+                    _ACTIVE_WORKERS.discard(worker)
+            except RuntimeError:
+                _ACTIVE_WORKERS.discard(worker)
+        _ACTIVE_WORKERS.add(self)
+        super().start(*args, **kwargs)
+
+    def _call_yt(self, method_name, *args, **kwargs):
+        yt = getattr(self, "yt", None)
+        if not yt:
+            raise RuntimeError("Keine aktive Google-Sitzung")
+        with _YT_API_LOCK:
+            return getattr(yt, method_name)(*args, **kwargs)
+
+
+class SearchWorker(_WorkerThread):
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
 
     def __init__(self, query, limit=20):
         super().__init__()
-        self.query = query.strip()
-        self.limit = limit
+        self.query = (query or "").strip() if isinstance(query, str) else ""
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = 20
+        self.limit = max(1, min(limit, SEARCH_MAX_RESULTS))
+
+    @staticmethod
+    def _normalize_entry(entry):
+        """Wandelt einen yt-dlp-Eintrag in das Track-Format der UI um (oder None)."""
+        if not isinstance(entry, dict):
+            return None
+        video_id = entry.get("id")
+        # Nur echte Video-IDs: Kanäle/Playlists lassen sich nicht abspielen
+        if not isinstance(video_id, str) or not _VIDEO_ID_RE.fullmatch(video_id):
+            return None
+        dur = _as_seconds(entry.get("duration"))
+        thumb = _normalize_image_url(entry.get("thumbnail"))
+        if not thumb:
+            thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        return {
+            "id": video_id,
+            "title": _text(entry.get("title"), "Unbekannter Titel"),
+            "uploader": _text(entry.get("uploader")) or _text(entry.get("channel")) or "Unbekannter Interpret",
+            "duration": format_duration(dur),
+            "duration_sec": dur,
+            "thumbnail": thumb
+        }
+
+    def _search(self):
+        if not self.query:
+            return []
+
+        video_id = _extract_youtube_video_id(self.query)
+        # Das Präfix "ytsearchN:" erzwingt eine reine Textsuche; die Eingabe wird
+        # dadurch nie als URL / anderer Extraktor (z.B. file://) interpretiert.
+        target = f"https://www.youtube.com/watch?v={video_id}" if video_id else f"ytsearch{self.limit}:{self.query}"
+
+        ydl_opts = {
+            "quiet": True,
+            "skip_download": True,
+            "extract_flat": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": SEARCH_SOCKET_TIMEOUT,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+            if not isinstance(info, dict):
+                return []
+
+            entries = info.get("entries") if "entries" in info else [info]
+            results = []
+            seen = set()
+            for entry in entries or []:
+                track = self._normalize_entry(entry)
+                if not track or track["id"] in seen:
+                    continue
+                seen.add(track["id"])
+                results.append(track)
+                if len(results) >= self.limit:
+                    break
+            return results
 
     def run(self):
         try:
-            url_match = re.search(r"(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})", self.query)
-            target = f"https://www.youtube.com/watch?v={url_match.group(1)}" if url_match else f"ytsearch{self.limit}:{self.query}"
-
-            ydl_opts = {
-                "quiet": True,
-                "skip_download": True,
-                "extract_flat": True,
-                "no_warnings": True,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(target, download=False)
-                results = []
-
-                if "entries" in info:
-                    for entry in info["entries"]:
-                        if not entry or not entry.get("id"):
-                            continue
-                        dur = entry.get("duration") or 0
-                        results.append({
-                            "id": entry.get("id"),
-                            "title": entry.get("title", "Unbekannter Titel"),
-                            "uploader": entry.get("uploader") or entry.get("channel") or "Unbekannter Interpret",
-                            "duration": format_duration(dur),
-                            "duration_sec": dur,
-                            "thumbnail": entry.get("thumbnail") or f"https://i.ytimg.com/vi/{entry.get('id')}/hqdefault.jpg"
-                        })
-                else:
-                    dur = info.get("duration") or 0
-                    results.append({
-                        "id": info.get("id"),
-                        "title": info.get("title", "Unbekannter Titel"),
-                        "uploader": info.get("uploader") or info.get("channel") or "Unbekannter Interpret",
-                        "duration": format_duration(dur),
-                        "duration_sec": dur,
-                        "thumbnail": info.get("thumbnail") or f"https://i.ytimg.com/vi/{info.get('id')}/hqdefault.jpg"
-                    })
-
-                self.finished.emit(results)
+            results = self._search()
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        self.finished.emit(results)
 
 
-class GoogleLoginWorker(QThread):
+class GoogleLoginWorker(_WorkerThread):
     finished = pyqtSignal(bool, str)
 
     def run(self):
-        yt, err = build_ytmusic_from_cookies()
+        try:
+            yt, err = build_ytmusic_from_cookies()
+        except Exception as e:
+            yt, err = None, _short_error(e)
         if yt:
             self.finished.emit(True, "Erfolgreich mit Google angemeldet")
         else:
-            self.finished.emit(False, err or "Anmeldung fehlgeschlagen")
+            self.finished.emit(False, _text(err, "Anmeldung fehlgeschlagen"))
 
 
-class GoogleAccountWorker(QThread):
+class GoogleAccountWorker(_WorkerThread):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
 
@@ -784,36 +1111,55 @@ class GoogleAccountWorker(QThread):
         super().__init__()
         self.yt = yt_instance
 
+    def _load_avatar(self, info):
+        """Lädt das Profilbild in den Cache; liefert den Pfad oder None."""
+        photo_url = _normalize_image_url(info.get("accountPhotoUrl"))
+        if not photo_url:
+            return None
+        handle_str = _text(info.get("channelHandle")) or _text(info.get("accountName")) or "google_user"
+        avatar_path = CACHE_THUMBS / f"google_avatar_{_cache_file_stem(handle_str)}.png"
+        if _read_cached_image(avatar_path) is not None:
+            return str(avatar_path)
+        data = _fetch_image_bytes(photo_url, timeout=10)
+        if data and _write_bytes_atomic(avatar_path, data):
+            return str(avatar_path)
+        return None
+
+    def _fetch(self):
+        raw = self._call_yt("get_account_info")
+        if not raw or not isinstance(raw, dict):
+            return None
+        # Nur JSON-taugliche Textfelder übernehmen (wird als google_account.json gespeichert)
+        info = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or key == "avatar_path":
+                continue
+            if value is None or isinstance(value, (str, int, float, bool)):
+                info[key] = value
+        try:
+            avatar_path = self._load_avatar(info)
+        except Exception:
+            avatar_path = None
+        if avatar_path:
+            info["avatar_path"] = avatar_path
+        return info
+
     def run(self):
         if not self.yt:
             self.error.emit("Keine aktive Google-Sitzung")
             return
         try:
-            info = self.yt.get_account_info()
-            if not info:
-                self.error.emit("Keine Kontoinformationen erhalten")
-                return
-
-            photo_url = info.get("accountPhotoUrl")
-            if photo_url:
-                handle_str = info.get("channelHandle") or info.get("accountName") or "google_user"
-                clean_name = re.sub(r'[^a-zA-Z0-9_-]', '_', handle_str)
-                avatar_path = CACHE_THUMBS / f"google_avatar_{clean_name}.png"
-                try:
-                    if not avatar_path.exists() or avatar_path.stat().st_size == 0:
-                        req = urllib.request.Request(photo_url, headers={"User-Agent": "Mozilla/5.0"})
-                        with urllib.request.urlopen(req, timeout=10) as resp:
-                            avatar_path.write_bytes(resp.read())
-                    info["avatar_path"] = str(avatar_path)
-                except Exception:
-                    pass
-
-            self.finished.emit(info)
+            info = self._fetch()
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        if info:
+            self.finished.emit(info)
+        else:
+            self.error.emit("Keine Kontoinformationen erhalten")
 
 
-class PlaylistsWorker(QThread):
+class PlaylistsWorker(_WorkerThread):
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
 
@@ -823,13 +1169,16 @@ class PlaylistsWorker(QThread):
 
     def run(self):
         try:
-            playlists = self.yt.get_library_playlists(limit=50)
-            self.finished.emit(playlists)
+            # limit=None lädt alle Playlists (vorher wurde still bei 50 abgeschnitten)
+            raw = self._call_yt("get_library_playlists", limit=None)
+            playlists = _clean_ytm_collection(raw, "playlistId", "Unbenannte Playlist")
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        self.finished.emit(playlists)
 
 
-class PlaylistTracksWorker(QThread):
+class PlaylistTracksWorker(_WorkerThread):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
 
@@ -839,14 +1188,19 @@ class PlaylistTracksWorker(QThread):
         self.playlist_id = playlist_id
 
     def run(self):
+        if not isinstance(self.playlist_id, str) or not self.playlist_id.strip():
+            self.error.emit("Ungültige Playlist-ID")
+            return
         try:
-            data = self.yt.get_playlist(self.playlist_id, limit=200)
-            self.finished.emit(data)
+            raw = self._call_yt("get_playlist", self.playlist_id, limit=LIBRARY_TRACK_LIMIT)
+            data = _clean_ytm_detail(raw, "Playlist")
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        self.finished.emit(data)
 
 
-class AlbumsWorker(QThread):
+class AlbumsWorker(_WorkerThread):
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
 
@@ -856,13 +1210,16 @@ class AlbumsWorker(QThread):
 
     def run(self):
         try:
-            albums = self.yt.get_library_albums(limit=50)
-            self.finished.emit(albums)
+            # limit=None lädt alle Alben (vorher wurde still bei 50 abgeschnitten)
+            raw = self._call_yt("get_library_albums", limit=None)
+            albums = _clean_ytm_collection(raw, "browseId", "Unbekanntes Album")
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        self.finished.emit(albums)
 
 
-class AlbumTracksWorker(QThread):
+class AlbumTracksWorker(_WorkerThread):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
 
@@ -872,14 +1229,19 @@ class AlbumTracksWorker(QThread):
         self.browse_id = browse_id
 
     def run(self):
+        if not isinstance(self.browse_id, str) or not self.browse_id.strip():
+            self.error.emit("Ungültige Album-ID")
+            return
         try:
-            data = self.yt.get_album(self.browse_id)
-            self.finished.emit(data)
+            raw = self._call_yt("get_album", self.browse_id)
+            data = _clean_ytm_detail(raw, "Album")
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        self.finished.emit(data)
 
 
-class LikedSongsWorker(QThread):
+class LikedSongsWorker(_WorkerThread):
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
 
@@ -889,11 +1251,14 @@ class LikedSongsWorker(QThread):
 
     def run(self):
         try:
-            data = self.yt.get_liked_songs(limit=200)
-            tracks = data.get("tracks", [])
-            self.finished.emit(tracks)
+            raw = self._call_yt("get_liked_songs", limit=LIBRARY_TRACK_LIMIT)
+            if not isinstance(raw, dict):
+                raise ValueError("Unerwartete Antwort von YouTube Music")
+            tracks = _clean_ytm_tracks(raw.get("tracks"))
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(_short_error(e))
+            return
+        self.finished.emit(tracks)
 
 
 class ThumbnailLoader(QRunnable):
@@ -904,26 +1269,22 @@ class ThumbnailLoader(QRunnable):
         self.callback = callback
 
     def run(self):
-        if not self.track_id:
+        # Keine Ausnahme darf den Threadpool-Thread verlassen (PyQt bricht sonst ab)
+        try:
+            self._load()
+        except Exception as e:
+            print(f"[YPlayer] Thumbnail konnte nicht geladen werden: {e}")
+
+    def _load(self):
+        if not self.track_id or not isinstance(self.track_id, str):
             return
-        clean_id = re.sub(r'[^a-zA-Z0-9_-]', '_', self.track_id)
-        cache_file = CACHE_THUMBS / f"{clean_id}.jpg"
-        data = None
+        cache_file = CACHE_THUMBS / f"{_cache_file_stem(self.track_id)}.jpg"
 
-        if cache_file.exists():
-            try:
-                data = cache_file.read_bytes()
-            except Exception:
-                pass
-
-        if not data and self.url:
-            try:
-                req = urllib.request.Request(self.url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    data = resp.read()
-                    cache_file.write_bytes(data)
-            except Exception:
-                pass
+        data = _read_cached_image(cache_file)
+        if data is None:
+            data = _fetch_image_bytes(self.url, timeout=4)
+            if data:
+                _write_bytes_atomic(cache_file, data)
 
         if data:
             self.callback(self.track_id, data)
