@@ -36,7 +36,7 @@ ruff check .            # Linting
 - **`YPlayer.py` ist die einzige Quelle des Programmcodes.** Die Starter `YPlayer` (Linux) und `YPlayer.pyw` (Windows) bleiben dünn: Sie rufen nur `main()` aus `YPlayer.py` auf und enthalten keine eigene Logik. Programmcode wird nie in die Starter kopiert.
 - Oberflächentexte, README und Kommentare sind auf Deutsch.
 - Keine fest eingetragenen persönlichen Pfade (`/home/<name>/…`, `C:\Users\<name>\…`). Skripte müssen mit Leer- und Sonderzeichen in Pfaden zurechtkommen.
-- `YPlayer.bat` bleibt reines ASCII (keine Umlaute) mit CRLF-Zeilenenden; die Zeilenenden regelt `.gitattributes`.
+- `YPlayer.bat` und `YPlayer-debug.bat` bleiben reines ASCII (keine Umlaute) mit CRLF-Zeilenenden; die Zeilenenden regelt `.gitattributes`. Aufrufargumente (`%1`, `%*`, `%~1` …) dürfen darin nicht eingesetzt werden – `tests/test_launchers.py` prüft das.
 - Neue Abhängigkeiten gehören in `requirements.txt` (Laufzeit) bzw. `requirements-dev.txt` (Entwicklung).
 - Niemals Sitzungs- oder Nutzerdaten einchecken (`google_session.json`, `discord_session.json`, `favorites.json`, …) und sie auch nicht in Issues oder Pull Requests einfügen.
 
@@ -50,6 +50,6 @@ ruff check .            # Linting
 
 ## Fehler melden
 
-Bitte im Issue angeben: Betriebssystem, Startart (Installer, Portable, AppImage oder Quellcode), YPlayer-Version bzw. Commit und die Fehlermeldung (unter Windows: Ausgabe von `YPlayer.bat --debug`; unter Linux: Ausgabe von `./run_yplayer.sh` im Terminal).
+Bitte im Issue angeben: Betriebssystem, Startart (Installer, Portable, AppImage oder Quellcode), YPlayer-Version bzw. Commit und die Fehlermeldung (unter Windows: Ausgabe von `YPlayer-debug.bat`; unter Linux: Ausgabe von `./run_yplayer.sh` im Terminal).
 
 Sicherheitslücken bitte **nicht** öffentlich melden – siehe [SECURITY.md](SECURITY.md).

@@ -81,7 +81,7 @@ Get-FileHash .\YPlayer-Setup-x64.exe -Algorithm SHA256             # mit SHA256S
    - Installiert nach einem Update automatisch nach, wenn sich `requirements.txt` geändert hat, und repariert eine abgebrochene Installation beim nächsten Start.
    - Startet YPlayer ohne störendes Konsolenfenster (`pythonw`).
 
-Erscheint kein Fenster, zeigt `YPlayer.bat --debug` die Fehlermeldung in der Konsole an.
+Erscheint kein Fenster, zeigt ein Doppelklick auf `YPlayer-debug.bat` die Fehlermeldung in der Konsole an. (`YPlayer.bat` wertet keine Aufrufargumente aus.)
 
 `YPlayer.pyw` lässt sich ebenfalls per Doppelklick starten, benutzt aber das systemweite Python statt der Umgebung `venv` – das funktioniert nur, wenn die Abhängigkeiten dort installiert sind (`pip install -r requirements.txt`).
 
@@ -220,7 +220,7 @@ Sicherheitslücken bitte vertraulich melden – siehe [SECURITY.md](SECURITY.md)
 - **„Livestreams können nicht abgespielt werden“ oder ein Titel wird abgelehnt:** YPlayer lädt Titel vollständig herunter und lehnt deshalb Livestreams, geplante Premieren sowie Titel über 4 Stunden oder 500 MB ab. Auch Titel ohne gültige YouTube-ID (z. B. eigene Uploads in YouTube Music) werden übersprungen.
 - **Wiedergabe springt weiter oder stoppt mit „FEHLER“:** Nach einem Fehler springt YPlayer automatisch zum nächsten Titel; nach drei Fehlern in Folge (z. B. ohne Internet) hält die Wiedergabe an.
 - **`YPlayer benötigt Python 3.11 oder neuer`:** Das verwendete Python ist zu alt. Neueres Python installieren und unter Linux `./install.sh` erneut ausführen; unter Windows baut `YPlayer.bat` die Umgebung beim nächsten Start selbst neu auf.
-- **Windows: Nach dem Start erscheint kein Fenster:** `YPlayer.bat --debug` in einer Eingabeaufforderung starten und die Fehlermeldung lesen. Bei beschädigter Umgebung den Ordner `venv` löschen und `YPlayer.bat` erneut starten.
+- **Windows: Nach dem Start erscheint kein Fenster:** `YPlayer-debug.bat` starten und die Fehlermeldung lesen. Bei beschädigter Umgebung den Ordner `venv` löschen und `YPlayer.bat` erneut starten.
 - **Linux: `Could not load the Qt platform plugin "xcb"`:** Es fehlt eine Systembibliothek, unter Debian/Ubuntu meist `libxcb-cursor0` (`sudo apt install libxcb-cursor0`).
 - **Linux: Wayland oder X11 erzwingen:** YPlayer versucht zuerst Wayland, dann X11. Bei Darstellungsproblemen lässt sich das überschreiben: `QT_QPA_PLATFORM=xcb ./run_yplayer.sh` (bzw. `wayland`).
 - **Linux: Kein Ton oder Titel startet nicht, obwohl er geladen wurde:** Qt Multimedia benötigt einen laufenden Audiodienst (PipeWire oder PulseAudio). Wer PyQt6 aus den Paketquellen der Distribution statt von PyPI verwendet, braucht zusätzlich deren Multimedia- und SVG-Pakete samt Codecs (z. B. `python3-pyqt6.qtmultimedia` und `python3-pyqt6.qtsvg` unter Debian/Ubuntu).
@@ -250,6 +250,7 @@ Tests und Linting laufen auch automatisch in der CI (GitHub Actions, Linux und W
 | `YPlayer` | Dünner Linux-Starter (ruft `main()` aus `YPlayer.py` auf). |
 | `YPlayer.pyw` | Dünner Windows-Starter ohne Konsolenfenster. |
 | `YPlayer.bat` | Windows: richtet `venv` ein und startet YPlayer. |
+| `YPlayer-debug.bat` | Windows: startet `YPlayer.bat` im Debug-Modus (Konsole bleibt offen). |
 | `run_yplayer.sh` | Linux: sucht die passende Python-Umgebung und startet YPlayer. |
 | `install.sh` | Linux: Einrichtung für den aktuellen Benutzer (Venv, Menüeintrag, Icon), `--uninstall` zum Entfernen. |
 | `YPlayer.desktop` | Vorlage für den Menüeintrag; `install.sh` trägt die absoluten Pfade ein. |

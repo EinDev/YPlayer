@@ -4,6 +4,7 @@ Es wird nie ein Fenster geöffnet: ``main`` wird durch eine Attrappe ersetzt.
 """
 import importlib.machinery
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -78,7 +79,8 @@ def test_launchers_stay_thin(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["run_yplayer.sh", "install.sh", "YPlayer.bat", "YPlayer.desktop", "YPlayer", "YPlayer.pyw"]
+    "name",
+    ["run_yplayer.sh", "install.sh", "YPlayer.bat", "YPlayer-debug.bat", "YPlayer.desktop", "YPlayer", "YPlayer.pyw"],
 )
 def test_no_machine_specific_paths(name):
     text = (REPO_ROOT / name).read_text(encoding="utf-8")
@@ -86,19 +88,115 @@ def test_no_machine_specific_paths(name):
     assert "C:\\Users" not in text
 
 
-def test_batch_file_is_ascii_with_crlf():
-    data = (REPO_ROOT / "YPlayer.bat").read_bytes()
+BATCH_FILES = ("YPlayer.bat", "YPlayer-debug.bat")
+
+
+def _batch_lines(name):
+    return (REPO_ROOT / name).read_text(encoding="ascii").splitlines()
+
+
+def _is_comment(line):
+    return line.strip().lower().startswith("rem")
+
+
+@pytest.mark.parametrize("name", BATCH_FILES)
+def test_batch_file_is_ascii_with_crlf(name):
+    data = (REPO_ROOT / name).read_bytes()
     data.decode("ascii")  # Umlaute würden je nach Codepage falsch dargestellt
-    assert data.count(b"\n") == data.count(b"\r\n"), "YPlayer.bat braucht CRLF-Zeilenenden"
+    assert data.count(b"\n") == data.count(b"\r\n"), f"{name} braucht CRLF-Zeilenenden"
+    assert data.endswith(b"\r\n")
 
 
-def test_batch_file_has_no_parenthesised_blocks():
+@pytest.mark.parametrize("name", BATCH_FILES)
+def test_batch_file_has_no_parenthesised_blocks(name):
     """Klammerblöcke machen %errorlevel% und Pfade mit Klammern fehleranfällig."""
-    for line in (REPO_ROOT / "YPlayer.bat").read_text(encoding="ascii").splitlines():
+    for line in _batch_lines(name):
         stripped = line.strip()
         assert not stripped.endswith("("), line
         assert stripped != ")", line
         assert "%errorlevel%" not in stripped.lower() or stripped.lower().startswith("set "), line
+
+
+# Jede Form, in der cmd.exe ein Aufrufargument einsetzt: %0-%9, %* und die
+# Tilde-Varianten (%~1, %~dp0, %~$PATH:1 ...).
+_BATCH_ARG_RE = re.compile(r"%(?:\*|[0-9]|~[^\s\"%]*?[0-9])")
+
+
+def test_batch_argument_pattern_recognises_every_form():
+    for text in ("%1", "%9", "%0", "%*", "%~1", "%~dp0", "%~f2", "%~nx1", "%~$PATH:1", '"%~1"=="--debug"'):
+        assert _BATCH_ARG_RE.search(text), text
+    for text in ("%RC%", "%errorlevel%", "%VENV_PY%", "100 %", "%%"):
+        assert not _BATCH_ARG_RE.search(text), text
+
+
+@pytest.mark.parametrize("name", BATCH_FILES)
+def test_batch_file_never_expands_arguments(name):
+    """Argumente werden als Text eingesetzt, *bevor* cmd.exe die Zeile zerlegt.
+
+    Ein Argument wie  x"&calc"  verlässt dabei umgebende Anführungszeichen (und ein
+    mit ^ maskiertes & kommt unmaskiert an). Dagegen gibt es in reinem Batch keine
+    sichere Schreibweise, also darf kein Argument eingesetzt werden - auch nicht in
+    Kommentaren, denn die Ersetzung findet auch dort statt. Erlaubt ist allein der
+    Ordner der Datei selbst, und nur innerhalb von Anführungszeichen.
+    """
+    for line in _batch_lines(name):
+        found = _BATCH_ARG_RE.findall(line)
+        assert all(token == "%~dp0" for token in found), line
+        if found:
+            assert line == 'pushd "%~dp0"', line
+
+
+@pytest.mark.parametrize("name", BATCH_FILES)
+def test_batch_file_expands_only_its_own_variables(name):
+    """Nur Variablen, die die Datei selbst setzt - nichts aus der Umgebung des Aufrufers."""
+    lines = _batch_lines(name)
+    own = {m.group(1).upper() for line in lines for m in [re.match(r'\s*set "([A-Za-z_]+)=', line)] if m}
+    for line in lines:
+        for var in re.findall(r"%([A-Za-z_][A-Za-z0-9_]*)%", line):
+            assert var.upper() in own or var.lower() == "errorlevel", line
+    text = "\n".join(lines).lower()
+    # Verzögerte Ersetzung (!VAR!) und for-Variablen gibt es nicht; "call" wertet seine
+    # Zeile ein zweites Mal aus und bekommt deshalb nur festen Text.
+    assert "enabledelayedexpansion" not in text
+    assert "setlocal enableextensions disabledelayedexpansion" in text
+    assert "%%" not in text
+    for line in lines:
+        if re.match(r"\s*call\b", line, re.IGNORECASE):
+            assert "%" not in line and '"' not in line, line
+
+
+@pytest.mark.parametrize("name", BATCH_FILES)
+def test_batch_comments_contain_no_command_separators(name):
+    for line in _batch_lines(name):
+        if _is_comment(line):
+            assert not set(line) & set("&|<>^%"), line
+
+
+def test_batch_debug_mode_comes_from_environment_not_arguments():
+    main = _batch_lines("YPlayer.bat")
+    assert 'if defined YPLAYER_DEBUG set "DEBUG=1"' in main
+    assert not any("--debug" in line or "/debug" in line for line in main)
+    # Der Hinweis für den Benutzer nennt den neuen Weg.
+    assert any("YPlayer-debug.bat" in line and line.startswith("echo ") for line in main)
+
+    debug = _batch_lines("YPlayer-debug.bat")
+    assert debug.index('set "YPLAYER_DEBUG=1"') < debug.index("call YPlayer.bat")
+    assert debug.index('pushd "%~dp0"') < debug.index("call YPlayer.bat")
+    # Jede Sprungmarke, die angesprungen wird, existiert.
+    for name in BATCH_FILES:
+        lines = _batch_lines(name)
+        labels = {line.strip().lower() for line in lines if line.startswith(":")}
+        for line in lines:
+            if not _is_comment(line):
+                for target in re.findall(r"goto (:\w+)", line):
+                    assert target.lower() in labels, line
+
+
+def test_docs_do_not_advertise_batch_arguments():
+    for name in ("README.md", "CONTRIBUTING.md"):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        assert "YPlayer.bat --debug" not in text
+        assert "YPlayer-debug.bat" in text
 
 
 def test_desktop_entry_is_generic():
