@@ -2418,6 +2418,7 @@ class ThumbCachePruneWorker(QRunnable):
 SEARCH_MAX_RESULTS = 50                 # Obergrenze für ytsearchN
 SEARCH_SOCKET_TIMEOUT = 15              # Sekunden pro Netzwerkzugriff von yt-dlp
 LIBRARY_TRACK_LIMIT = 5000              # Playlists / Lieblingslieder (vorher still bei 200 abgeschnitten)
+LIBRARY_COLLECTION_LIMIT = 1000         # Playlists bzw. Alben der Bibliothek (Abruf und Anzeige)
 IMAGE_MAX_BYTES = 5 * 1024 * 1024       # Thumbnails & Avatare: maximal 5 MB
 IMAGE_MAX_DIMENSION = 4096              # Größte akzeptierte Kantenlänge (maxres-Thumbnail: 1280x720)
 IMAGE_ALLOC_LIMIT_MB = 128              # Obergrenze je dekodiertem Bild (4096x4096 RGBA = 64 MB)
@@ -2721,13 +2722,15 @@ def _clean_ytm_tracks(tracks):
     return [t for t in (_clean_ytm_track(raw) for raw in tracks) if t]
 
 
-def _clean_ytm_collection(items, id_key, default_title):
-    """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen."""
+def _clean_ytm_collection(items, id_key, default_title, limit=LIBRARY_COLLECTION_LIMIT):
+    """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen, höchstens `limit` bleiben."""
     result: list[dict] = []
     seen = set()
     if not isinstance(items, (list, tuple)):
         return result
     for item in items:
+        if len(result) >= limit:
+            break
         if not isinstance(item, dict):
             continue
         item_id = item.get(id_key)
@@ -3263,8 +3266,9 @@ class PlaylistsWorker(_WorkerThread):
 
     def run(self):
         try:
-            # limit=None lädt alle Playlists (vorher wurde still bei 50 abgeschnitten)
-            raw = self._call_yt("get_library_playlists", limit=None)
+            # Begrenzt: der Abruf hält _YT_API_LOCK, und "alle" (limit=None) wäre bei
+            # einer riesigen oder manipulierten Bibliothek ein Abruf ohne Ende.
+            raw = self._call_yt("get_library_playlists", limit=LIBRARY_COLLECTION_LIMIT)
             playlists = _clean_ytm_collection(raw, "playlistId", "Unbenannte Playlist")
         except Exception as e:
             self._emit_google_error(e)
@@ -3306,8 +3310,8 @@ class AlbumsWorker(_WorkerThread):
 
     def run(self):
         try:
-            # limit=None lädt alle Alben (vorher wurde still bei 50 abgeschnitten)
-            raw = self._call_yt("get_library_albums", limit=None)
+            # Begrenzt wie die Playlists (siehe PlaylistsWorker)
+            raw = self._call_yt("get_library_albums", limit=LIBRARY_COLLECTION_LIMIT)
             albums = _clean_ytm_collection(raw, "browseId", "Unbekanntes Album")
         except Exception as e:
             self._emit_google_error(e)
@@ -7008,33 +7012,61 @@ class YPlayerWindow(QMainWindow):
 
     def on_playlists_loaded(self, playlists):
         playlists = [p for p in (playlists if isinstance(playlists, list) else []) if isinstance(p, dict) and p.get("playlistId")]
+        playlists = playlists[:LIBRARY_COLLECTION_LIMIT]
         self.playlists_data = playlists
         self.lbl_playlists_title.setText(f"MEINE GOOGLE PLAYLISTS ({len(playlists)})")
-        self._clear_list(self.list_playlists)
 
+        rows = []
         for p in playlists:
-            item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 56))
-
             count = p.get("count")
-            track_repr = {
+            rows.append(({
                 "id": self._ytm_text(p.get("playlistId")),
                 "title": self._ytm_text(p.get("title"), "Unbenannte Playlist"),
                 "uploader": f"{count} Titel" if count not in (None, "") else "Playlist",
                 "duration": "PLAYLIST",
                 "thumbnail": self._ytm_thumb_url(p)
-            }
+            }, p))
+        self._populate_collection(self.list_playlists, rows, "playlist", "Playlist öffnen", self.open_playlist_detail)
 
-            row = TrackRowWidget(track_repr, is_queue=False)
-            row.play_btn.setToolTip("Playlist öffnen")
-            row.play_btn.clicked.disconnect()
-            row.play_btn.clicked.connect(lambda checked=False, pl=p: self.open_playlist_detail(pl))
-            row.queue_btn.hide()
-            row.fav_btn.hide()
+    def _populate_collection(self, list_widget, rows, kind, tooltip, opener):
+        """Füllt eine Playlist-/Alben-Übersicht; `rows` sind Paare (Zeilendaten, Eintrag für `opener`).
 
-            self.list_playlists.addItem(item)
-            self.list_playlists.setItemWidget(item, row)
-            self.request_thumbnail(track_repr, row, kind="playlist")
+        Wie populate_list: die billigen Einträge sofort, die Zeilen-Widgets blockweise.
+        """
+        gen = getattr(list_widget, "_populate_gen", 0) + 1
+        list_widget._populate_gen = gen
+        list_widget.clear()
+        for _ in rows:
+            item = QListWidgetItem()
+            item.setSizeHint(QSize(0, 56))
+            list_widget.addItem(item)
+        self._populate_collection_rows(list_widget, rows, kind, tooltip, opener, gen, 0)
+
+    def _populate_collection_rows(self, list_widget, rows, kind, tooltip, opener, gen, start):
+        try:
+            if getattr(list_widget, "_populate_gen", None) != gen:
+                return  # Liste wurde inzwischen neu befüllt oder geleert
+            end = min(start + self.POPULATE_BATCH, len(rows))
+            for i in range(start, end):
+                item = list_widget.item(i)
+                if item is None:
+                    return
+                track_repr, entry = rows[i]
+                row = TrackRowWidget(track_repr, is_queue=False)
+                row.play_btn.setToolTip(tooltip)
+                row.play_btn.clicked.disconnect()
+                row.play_btn.clicked.connect(lambda checked=False, e=entry: opener(e))
+                row.queue_btn.hide()
+                row.fav_btn.hide()
+
+                list_widget.setItemWidget(item, row)
+                self.request_thumbnail(track_repr, row, kind=kind)
+        except RuntimeError:
+            return  # Liste/Fenster wurde inzwischen zerstört
+
+        if end < len(rows):
+            QTimer.singleShot(
+                0, lambda: self._populate_collection_rows(list_widget, rows, kind, tooltip, opener, gen, end))
 
     def on_playlist_item_clicked(self, item):
         row = self.list_playlists.row(item)
@@ -7104,32 +7136,18 @@ class YPlayerWindow(QMainWindow):
 
     def on_albums_loaded(self, albums):
         albums = [a for a in (albums if isinstance(albums, list) else []) if isinstance(a, dict) and a.get("browseId")]
+        albums = albums[:LIBRARY_COLLECTION_LIMIT]
         self.albums_data = albums
         self.lbl_albums_title.setText(f"MEINE GOOGLE ALBEN ({len(albums)})")
-        self._clear_list(self.list_albums)
 
-        for a in albums:
-            item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 56))
-
-            track_repr = {
-                "id": self._ytm_text(a.get("browseId")),
-                "title": self._ytm_text(a.get("title"), "Unbekanntes Album"),
-                "uploader": self._ytm_artist_names(a) or self._ytm_text(a.get("year")),
-                "duration": "ALBUM",
-                "thumbnail": self._ytm_thumb_url(a)
-            }
-
-            row = TrackRowWidget(track_repr, is_queue=False)
-            row.play_btn.setToolTip("Album öffnen")
-            row.play_btn.clicked.disconnect()
-            row.play_btn.clicked.connect(lambda checked=False, alb=a: self.open_album_detail(alb))
-            row.queue_btn.hide()
-            row.fav_btn.hide()
-
-            self.list_albums.addItem(item)
-            self.list_albums.setItemWidget(item, row)
-            self.request_thumbnail(track_repr, row, kind="album")
+        rows = [({
+            "id": self._ytm_text(a.get("browseId")),
+            "title": self._ytm_text(a.get("title"), "Unbekanntes Album"),
+            "uploader": self._ytm_artist_names(a) or self._ytm_text(a.get("year")),
+            "duration": "ALBUM",
+            "thumbnail": self._ytm_thumb_url(a)
+        }, a) for a in albums]
+        self._populate_collection(self.list_albums, rows, "album", "Album öffnen", self.open_album_detail)
 
     def on_album_item_clicked(self, item):
         row = self.list_albums.row(item)

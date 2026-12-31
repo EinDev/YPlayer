@@ -1016,3 +1016,75 @@ def test_playlist_and_track_thumbnails_use_separate_memory_keys(yp, qapp, window
     img = QImage(4, 4, QImage.Format.Format_RGB32)
     window._apply_thumbnail(f"playlist:{VID}", img)
     assert set(window.cached_pixmaps) == {f"playlist:{VID}"}
+
+
+# -----------------------------------------------------------------------------
+# Befund 9: begrenzte Bibliotheksabrufe, Übersichten blockweise aufbauen
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize("cls,method", [("PlaylistsWorker", "get_library_playlists"),
+                                        ("AlbumsWorker", "get_library_albums")])
+def test_library_overview_calls_are_bounded(yp, cls, method):
+    seen = {}
+    id_key = "playlistId" if cls == "PlaylistsWorker" else "browseId"
+
+    class YT:
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                seen[name] = kwargs
+                # Auch eine Antwort, die sich nicht an das Limit hält, wird gekürzt
+                return [{id_key: f"ID{i}", "title": f"t{i}"} for i in range(yp.LIBRARY_COLLECTION_LIMIT + 500)]
+            return call
+
+    worker = getattr(yp, cls)(YT())
+    results = []
+    worker.finished.connect(results.append)
+    worker.run()
+    assert seen[method] == {"limit": yp.LIBRARY_COLLECTION_LIMIT}
+    assert isinstance(seen[method]["limit"], int) and 0 < seen[method]["limit"] <= 5000
+    assert len(results[0]) == yp.LIBRARY_COLLECTION_LIMIT
+
+
+@pytest.mark.parametrize("loader,list_name,data_name,id_key,opener", [
+    ("on_playlists_loaded", "list_playlists", "playlists_data", "playlistId", "open_playlist_detail"),
+    ("on_albums_loaded", "list_albums", "albums_data", "browseId", "open_album_detail"),
+])
+def test_library_overview_rows_are_built_in_batches(yp, qapp, window, monkeypatch, loader, list_name, data_name,
+                                                    id_key, opener):
+    monkeypatch.setattr(window.thumb_pool, "start", lambda task, *a: None, raising=False)
+    monkeypatch.setattr(yp, "LIBRARY_COLLECTION_LIMIT", 250)
+    built = []
+    real_row = yp.TrackRowWidget
+    monkeypatch.setattr(yp, "TrackRowWidget", lambda *a, **k: built.append(1) or real_row(*a, **k))
+    items = [{id_key: f"ID{i}", "title": f"Eintrag {i}"} for i in range(400)]
+    lw = getattr(window, list_name)
+
+    getattr(window, loader)(items)
+
+    # Sofort: alle (begrenzten) Einträge, aber nur der erste Block teurer Zeilen-Widgets
+    assert lw.count() == 250 and len(getattr(window, data_name)) == 250
+    assert len(built) == window.POPULATE_BATCH
+    assert lw.itemWidget(lw.item(0)) is not None and lw.itemWidget(lw.item(249)) is None
+    assert pump(qapp, lambda: lw.itemWidget(lw.item(249)) is not None)
+    assert len(built) == 250
+
+    # Die Zeilen öffnen weiterhin genau ihren Eintrag
+    opened = []
+    monkeypatch.setattr(window, opener, opened.append)
+    getattr(window, loader)(items[:3])
+    row = lw.itemWidget(lw.item(2))
+    assert row.queue_btn.isHidden() and row.fav_btn.isHidden()
+    row.play_btn.click()
+    assert opened == [items[2]]
+
+
+def test_library_overview_batches_stop_when_the_list_is_replaced(yp, qapp, window, monkeypatch):
+    monkeypatch.setattr(window.thumb_pool, "start", lambda task, *a: None, raising=False)
+    built = []
+    real_row = yp.TrackRowWidget
+    monkeypatch.setattr(yp, "TrackRowWidget", lambda *a, **k: built.append(a[0]["title"]) or real_row(*a, **k))
+    window.on_playlists_loaded([{"playlistId": f"ALT{i}", "title": "alt"} for i in range(300)])
+    window.on_playlists_loaded([{"playlistId": "NEU", "title": "neu"}])
+    for _ in range(20):
+        qapp.processEvents()
+    assert built.count("alt") == window.POPULATE_BATCH and built.count("neu") == 1
+    assert window.list_playlists.count() == 1

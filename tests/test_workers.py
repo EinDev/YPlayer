@@ -612,7 +612,7 @@ def test_playlists_are_cleaned_and_not_truncated(yp):
     assert playlists[0]["title"] == "Unbenannte Playlist"
     assert playlists[0]["thumbnails"] == [] and playlists[0]["count"] == ""
     assert playlists[1]["count"] == "12"
-    assert yt.get_library_playlists.call_args.kwargs == {"limit": None}
+    assert yt.get_library_playlists.call_args.kwargs == {"limit": yp.LIBRARY_COLLECTION_LIMIT}
 
 
 def test_albums_are_cleaned_and_not_truncated(yp):
@@ -633,7 +633,7 @@ def test_albums_are_cleaned_and_not_truncated(yp):
     for a in albums:
         uploader = ", ".join([art.get("name", "") for art in a.get("artists", [])]) or a.get("year", "")
         assert isinstance(uploader, str)
-    assert yt.get_library_albums.call_args.kwargs == {"limit": None}
+    assert yt.get_library_albums.call_args.kwargs == {"limit": yp.LIBRARY_COLLECTION_LIMIT}
 
 
 @pytest.mark.parametrize("cls,method", [
