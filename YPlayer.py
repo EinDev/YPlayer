@@ -272,7 +272,6 @@ def save_json(filepath, data):
 # Discord-IDs (Snowflakes) und Avatar-Hashes landen in URLs und Dateinamen -> strikt prüfen
 _DISCORD_ID_RE = re.compile(r"[0-9]{1,20}")
 _DISCORD_AVATAR_HASH_RE = re.compile(r"(?:a_)?[0-9a-fA-F]{32}")
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_AVATAR_BYTES = 5 * 1024 * 1024
 
 
@@ -353,31 +352,17 @@ def download_discord_avatar(user_id, avatar_hash):
     else:
         url = f"https://cdn.discordapp.com/embed/avatars/{int(user_id) % 5}.png"
 
-    tmp_path = None
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = resp.read(MAX_AVATAR_BYTES + 1)
-        if len(data) > MAX_AVATAR_BYTES:
-            raise ValueError("Avatar ist zu groß")
-        if not data.startswith(_PNG_MAGIC):
-            raise ValueError("Antwort ist kein PNG-Bild")
-        # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
-        fd, tmp_path = tempfile.mkstemp(dir=str(CACHE_THUMBS), prefix=cache_path.name + ".", suffix=".tmp")
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, cache_path)
+    # Derselbe abgesicherte Weg wie für alle anderen Bilder: nur https, Größen- und
+    # Zeitlimit, geprüfte Weiterleitungen und der gehärtete Dekoder (_decode_image).
+    # cdn.discordapp.com ist ausschließlich für diesen Abruf freigegeben.
+    data = _fetch_image_bytes(url, timeout=4, max_bytes=MAX_AVATAR_BYTES, hosts=DISCORD_AVATAR_HOSTS)
+    # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
+    if data and _write_bytes_atomic(cache_path, data):
         return str(cache_path)
-    except Exception as e:
-        print(f"[YPlayer] Discord-Avatar Download fehlgeschlagen: {e}")
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        if cache_path.exists():
-            return str(cache_path)
-        return None
+    print("[YPlayer] Discord-Avatar Download fehlgeschlagen.")
+    if cache_path.exists():
+        return str(cache_path)
+    return None
 
 
 def format_duration(seconds):
@@ -1505,6 +1490,9 @@ IMAGE_READ_CHUNK = 64 * 1024
 IMAGE_MAX_REDIRECTS = 3
 # Bilder werden nur von diesen Hosts (exakt oder als Subdomain) und nur über https geladen
 IMAGE_HOST_SUFFIXES = ("ytimg.com", "ggpht.com", "googleusercontent.com", "youtube.com", "gstatic.com")
+# Nur für das Discord-Profilbild (download_discord_avatar); bewusst nicht in der Liste oben,
+# damit Suchergebnisse & Co. die App nicht zu Discords CDN schicken können.
+DISCORD_AVATAR_HOSTS = ("cdn.discordapp.com",)
 THUMB_CACHE_MAX_BYTES = 200 * 1024 * 1024   # Obergrenze des Thumbnail-Caches auf der Platte
 THUMB_PRUNE_INTERVAL = 600              # Sekunden zwischen zwei Bereinigungen des Thumbnail-Caches
 ERROR_MAX_LEN = 200
@@ -1651,15 +1639,15 @@ def _clean_ytm_detail(data, default_title):
     return clean
 
 
-def _is_allowed_image_host(host):
+def _is_allowed_image_host(host, hosts=IMAGE_HOST_SUFFIXES):
     if not isinstance(host, str) or not host:
         return False
     host = host.lower()
-    return any(host == suffix or host.endswith("." + suffix) for suffix in IMAGE_HOST_SUFFIXES)
+    return any(host == suffix or host.endswith("." + suffix) for suffix in hosts)
 
 
-def _normalize_image_url(url):
-    """Nur https-URLs bekannter Bild-Hosts sind erlaubt.
+def _normalize_image_url(url, hosts=IMAGE_HOST_SUFFIXES):
+    """Nur https-URLs bekannter Bild-Hosts (`hosts`: exakt oder als Subdomain) sind erlaubt.
 
     Kein http://, file://, ftp://, data: und keine beliebigen Hosts: sonst könnten
     Suchergebnisse die App Anfragen an localhost / das LAN schicken lassen (SSRF).
@@ -1680,7 +1668,7 @@ def _normalize_image_url(url):
         return ""
     if parts.scheme.lower() != "https" or "@" in parts.netloc:
         return ""
-    if port not in (None, 443) or not _is_allowed_image_host(host):
+    if port not in (None, 443) or not _is_allowed_image_host(host, hosts):
         return ""
     return url
 
@@ -1690,9 +1678,14 @@ class _ImageRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = IMAGE_MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _normalize_image_url(newurl):
+        # Die Host-Liste der ursprünglichen Anfrage gilt für die ganze Weiterleitungskette.
+        hosts = getattr(req, "yplayer_image_hosts", IMAGE_HOST_SUFFIXES)
+        if not _normalize_image_url(newurl, hosts):
             raise urllib.error.HTTPError(req.full_url, code, "Weiterleitung auf nicht erlaubte Adresse", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.yplayer_image_hosts = hosts
+        return new_req
 
 
 def _build_image_opener():
@@ -1756,9 +1749,10 @@ def _is_valid_image(data):
     return _decode_image(data, max_edge=64) is not None
 
 
-def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE_FETCH_DEADLINE):
+def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE_FETCH_DEADLINE,
+                       hosts=IMAGE_HOST_SUFFIXES):
     """Lädt ein Bild über https; None bei Fehler, Übergröße, Zeitüberschreitung oder ungültigen Daten."""
-    url = _normalize_image_url(url)
+    url = _normalize_image_url(url, hosts)
     if not url:
         return None
     # Gesamtfrist: das Socket-Timeout gilt nur je Lesevorgang und würde einen
@@ -1766,12 +1760,13 @@ def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE
     stop_at = time.monotonic() + deadline
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        req.yplayer_image_hosts = hosts
         resp = _IMAGE_OPENER.open(req, timeout=timeout)
         if resp is None:
             return None
         with resp:
             # Weiterleitungen prüft bereits _ImageRedirectHandler; dies ist nur ein Netz darunter
-            if not _normalize_image_url(resp.geturl() or url):
+            if not _normalize_image_url(resp.geturl() or url, hosts):
                 return None
             expected = None
             headers = getattr(resp, "headers", None)
@@ -5208,12 +5203,11 @@ class YPlayerWindow(QMainWindow):
         if cached is None:
             return None
         try:
-            path = str(cached)
-            if not os.path.isfile(path):
-                return None
-            pix = QPixmap(path)
-            if not pix.isNull():
-                return make_circular_pixmap(pix, size)
+            # Wie alle anderen Bilder: Größenlimit und abgesicherter Dekoder
+            data = _read_cached_image(cached)
+            img = _decode_image(data, max_edge=max(256, int(size) * 2)) if data else None
+            if img is not None:
+                return make_circular_pixmap(QPixmap.fromImage(img), size)
         except Exception:
             pass
         return None

@@ -1196,7 +1196,38 @@ def test_avatar_pixmap_handles_missing_and_corrupt_files(yp, win):
         result = win.get_discord_avatar_pixmap({"id": "42", "avatar_path": "/gibt/es/nicht.png"}, size=32)
         assert result is not None and result.width() == 32
     finally:
-        cache.unlink()
+        cache.unlink(missing_ok=True)
+
+
+def test_avatar_pixmap_uses_hardened_decoder(yp, win, monkeypatch):
+    cache = yp.discord_avatar_cache_path("42")
+    pix = yp.QPixmap(8, 8)
+    pix.fill(yp.Qt.GlobalColor.red)
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'
+    try:
+        # Nicht erlaubtes Format (SVG) und übergroße Datei: kein Bild, Datei wird verworfen
+        cache.write_bytes(svg)
+        assert win.get_discord_avatar_pixmap({"id": "42"}) is None
+        assert not cache.exists()
+        assert pix.save(str(cache), "PNG")
+        monkeypatch.setattr(yp, "IMAGE_MAX_BYTES", 16)
+        assert win.get_discord_avatar_pixmap({"id": "42"}) is None
+        monkeypatch.undo()
+
+        # Der Weg führt über _decode_image und nicht über QPixmap(Pfad)
+        assert pix.save(str(cache), "PNG")
+        seen = []
+        real_decode = yp._decode_image
+
+        def spy(data, max_edge=None):
+            seen.append(max_edge)
+            return real_decode(data, max_edge=max_edge)
+
+        monkeypatch.setattr(yp, "_decode_image", spy)
+        assert win.get_discord_avatar_pixmap({"id": "42"}, size=32) is not None
+        assert seen and seen[-1] and seen[-1] <= yp.IMAGE_MAX_DIMENSION
+    finally:
+        cache.unlink(missing_ok=True)
 
 
 def test_account_ui_tolerates_odd_session_data(yp, win, rec):
