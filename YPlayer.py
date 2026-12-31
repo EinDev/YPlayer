@@ -5002,15 +5002,15 @@ class YPlayerWindow(QMainWindow):
         bis zu seinem Ende referenziert; seine Signale werden über die Anfrage-Nummer
         als veraltet erkannt und ignoriert.
         """
-        from functools import partial
-
         self._retire_worker(attr)
         token = self._worker_tokens.get(attr, 0) + 1
         self._worker_tokens[attr] = token
         setattr(self, attr, worker)
-        worker.finished.connect(partial(self._deliver_worker_signal, attr, token, on_result))
+        worker.finished.connect(
+            lambda *args, a=attr, t=token, cb=on_result: self._deliver_worker_signal(a, t, cb, *args))
         if on_error is not None:
-            worker.error.connect(partial(self._deliver_worker_signal, attr, token, on_error))
+            worker.error.connect(
+                lambda *args, a=attr, t=token, cb=on_error: self._deliver_worker_signal(a, t, cb, *args))
         worker.start()
 
     def _deliver_worker_signal(self, attr, token, handler, *args):
@@ -5348,7 +5348,6 @@ class YPlayerWindow(QMainWindow):
         self._populate_rows(list_widget, tracks, is_queue, gen, 0)
 
     def _populate_rows(self, list_widget, tracks, is_queue, gen, start):
-        from functools import partial
         from PyQt6.QtCore import QTimer
 
         try:
@@ -5381,7 +5380,8 @@ class YPlayerWindow(QMainWindow):
             return  # Liste/Fenster wurde inzwischen zerstört
 
         if end < len(tracks):
-            QTimer.singleShot(0, partial(self._populate_rows, list_widget, tracks, is_queue, gen, end))
+            QTimer.singleShot(
+                0, lambda lw=list_widget, tr=tracks, q=is_queue, g=gen, e=end: self._populate_rows(lw, tr, q, g, e))
 
     def request_thumbnail(self, track, row_widget):
         import weakref
@@ -5562,15 +5562,15 @@ class YPlayerWindow(QMainWindow):
         # Discord soll nicht weiter den vorherigen Titel als "läuft" anzeigen
         self.update_discord_status(is_playing=False)
 
-        from functools import partial
-
         worker = AudioDownloadWorker(track)
         # Die Signale tragen eine beim Verbinden festgelegte Nummer. self.sender() taugt
         # nicht zur Zuordnung: es ist None, sobald der Worker bereits zerstört wurde.
         token = self._download_seq = getattr(self, "_download_seq", 0) + 1
-        worker.ready.connect(partial(self._on_download_ready, token))
-        worker.error.connect(partial(self._on_download_error, token))
-        worker.finished.connect(partial(self._on_download_finished, token))
+        # Bewusst Lambdas statt functools.partial: PyQt hält partial-Objekte nicht zuverlässig
+        # am Leben (Absturz in partial_vectorcall unter Python 3.10).
+        worker.ready.connect(lambda track, path, t=token: self._on_download_ready(t, track, path))
+        worker.error.connect(lambda err, t=token: self._on_download_error(t, err))
+        worker.finished.connect(lambda t=token: self._on_download_finished(t))
         self._download_refs[token] = worker
         self.download_worker = worker
         self._download_token = token
