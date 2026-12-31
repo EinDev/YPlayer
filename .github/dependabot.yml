@@ -4,6 +4,14 @@ updates:
   # The requirements only carry lower bounds, so these pull requests raise the
   # floors; their main value is a weekly CI run against the newest releases
   # (yt-dlp in particular has to stay current because YouTube breaks old versions).
+  # mypy and mypy-baseline are pinned exactly there; a bump may require
+  # "python tools/typecheck.py --sync" (CI shows it).
+  #
+  # NOT covered here on purpose: the hash-pinned lock files of the release
+  # builds in requirements/. Dependabot's pip-compile support resolves on its
+  # own Linux runner and cannot produce the Windows lock file; they are
+  # recompiled by .github/workflows/refresh-locks.yml instead. Only "/" is
+  # listed as directory, so Dependabot does not look into requirements/.
   - package-ecosystem: pip
     directory: /
     schedule:

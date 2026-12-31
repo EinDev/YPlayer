@@ -269,9 +269,45 @@ pip install -r requirements-dev.txt
 
 python -m pytest                     # Tests (ohne sichtbares Fenster, isoliertes Home-Verzeichnis)
 ruff check .                         # Linting
+python tools/typecheck.py            # Typprüfung (mypy, für Linux und Windows)
+python YPlayer.py --version          # Versionsnummer ausgeben (startet die App nicht)
 ```
 
-Tests und Linting laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Ein Release entsteht durch einen Versions-Tag (`git tag v1.2.3 && git push origin v1.2.3`): die CI baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen. Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen. Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
+Tests, Linting und Typprüfung laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen. Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Release erstellen
+
+Die Versionsnummer steht an genau einer Stelle: `__version__` in `YPlayer.py`. Installer, AppImage und der Release-Workflow lesen sie von dort (`python YPlayer.py --version`).
+
+1. `__version__` in `YPlayer.py` anheben und die Änderung nach `main` bringen.
+2. Diesen Commit taggen und den Tag hochladen – der Tag muss exakt `v` + `__version__` lauten:
+
+   ```bash
+   git tag v1.2.3 && git push origin v1.2.3
+   ```
+
+Die CI baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen. Passt der Tag nicht zu `__version__`, bricht der Workflow im ersten Schritt ab, bevor etwas gebaut oder veröffentlicht wird.
+
+### Abhängigkeiten der Release-Builds (Lock-Dateien)
+
+`requirements.txt` enthält bewusst nur Untergrenzen und gilt für den Start aus dem Quellcode (`install.sh`, `YPlayer.bat`) – dort bleibt yt-dlp jederzeit aktualisierbar. Die fertigen Builds entstehen dagegen aus Lock-Dateien mit exakten Versionen und SHA256-Prüfsummen, die `pip` mit `--require-hashes` installiert:
+
+| Datei | Verwendet für |
+| --- | --- |
+| `requirements/build.in` | Eingabe: `requirements.txt` plus Build-Werkzeuge (PyInstaller, pytest). |
+| `requirements/build-linux-x86_64.txt` | AppImage (`build_appimage.sh`, Linux-Job in `release.yml`). |
+| `requirements/build-windows-x64.txt` | Installer und Portable-ZIP (Windows-Job in `release.yml`). |
+
+Es gibt je Plattform eine eigene Datei, weil sich die Paketmengen unterscheiden: `keyring` samt SecretStorage nur unter Linux, `pefile` und `pywin32-ctypes` (für PyInstaller) nur unter Windows. Beide gelten für Python 3.13, mit dem die Builds entstehen.
+
+Aktualisieren (benötigt [uv](https://docs.astral.sh/uv/); beide Dateien lassen sich auf jedem System erzeugen):
+
+```bash
+requirements/compile.sh --upgrade    # alles auf den neuesten Stand, z. B. für ein frisches yt-dlp
+requirements/compile.sh              # nur an geänderte Eingaben anpassen (z. B. neue Untergrenze)
+```
+
+Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-locks.yml` das wöchentlich und öffnet bei Änderungen einen Pull Request (dafür muss in den Repository-Einstellungen unter *Actions → General* die Option „Allow GitHub Actions to create and approve pull requests“ aktiv sein). Die CI installiert beide Lock-Dateien auf Linux und Windows und lässt die Tests damit laufen. Vor einem Release lohnt sich ein Blick, ob der letzte dieser Pull Requests gemergt ist – das im Build enthaltene yt-dlp ist so alt wie die Lock-Datei.
 
 ## Projektstruktur
 
@@ -288,12 +324,14 @@ Tests und Linting laufen auch automatisch in der CI (GitHub Actions, Linux und W
 | `yplayer.svg`, `yplayer.png`, `yplayer.ico` | App-Icon. |
 | `build_appimage.sh` | Baut das Linux-AppImage (PyInstaller + appimagetool). |
 | `installer.iss` | Inno-Setup-Skript für den Windows-Installer. |
-| `requirements.txt`, `requirements-dev.txt` | Laufzeit- bzw. Entwicklungsabhängigkeiten. |
-| `pyproject.toml` | Konfiguration für ruff und pytest. |
+| `requirements.txt`, `requirements-dev.txt` | Laufzeit- bzw. Entwicklungsabhängigkeiten für den Start aus dem Quellcode. |
+| `requirements/` | Lock-Dateien der Release-Builds (exakte Versionen mit Prüfsummen) und `compile.sh`, das sie erzeugt. |
+| `pyproject.toml` | Konfiguration für ruff, pytest und mypy. |
+| `tools/typecheck.py`, `mypy-baseline.txt` | Typprüfung mit mypy und die Liste der bekannten Altbefunde. |
 | `tests/`, `conftest.py` | pytest-Tests und ihre gemeinsame Einrichtung. |
 | `docs/` | Bilder für diese README. |
 | `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md` | Lizenztext, Meldeweg für Sicherheitslücken, Hinweise zum Mitwirken. |
-| `.github/` | CI (`ci.yml`), Release-Builds (`release.yml`) und Dependabot-Konfiguration. |
+| `.github/` | CI (`ci.yml`), Release-Builds (`release.yml`), Aktualisierung der Lock-Dateien (`refresh-locks.yml`) und Dependabot-Konfiguration. |
 
 ## Rechtliches
 

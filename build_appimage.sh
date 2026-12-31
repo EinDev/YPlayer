@@ -7,13 +7,17 @@
 #   YPLAYER_BUILD_CACHE       Ablage für Build-Venv und Werkzeuge
 #                             (Standard: ${XDG_CACHE_HOME:-~/.cache}/yplayer-build)
 #   YPLAYER_BUILD_VENV        Pfad des Build-Venvs (Standard: $YPLAYER_BUILD_CACHE/venv)
-#   YPLAYER_VERSION           Version, die in das AppImage geschrieben wird (z. B. 1.2.3)
+#   YPLAYER_VERSION           Version, die in das AppImage geschrieben wird
+#                             (Standard: __version__ aus YPlayer.py, per `--version`)
 #   APPIMAGETOOL_URL/_SHA256  appimagetool-Download und erwartete SHA256-Prüfsumme
 #   APPIMAGE_RUNTIME_URL/_SHA256  AppImage-Runtime und erwartete SHA256-Prüfsumme
 #
 # Das Build-Venv ist bewusst NICHT das Laufzeit-Venv der App
 # (~/.local/share/yplayer/venv), damit ein Build die installierte App nicht
-# verändert und umgekehrt.
+# verändert und umgekehrt. Es wird bei jedem Lauf neu angelegt und ausschließlich
+# aus der Lock-Datei requirements/build-linux-x86_64.txt befüllt (exakte Versionen
+# mit SHA256-Prüfsummen) - gleiche Eingaben ergeben damit gleiche Pakete.
+# Lock-Dateien aktualisieren: requirements/compile.sh --upgrade
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +27,9 @@ PYTHON="${PYTHON:-python3}"
 BUILD_CACHE="${YPLAYER_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/yplayer-build}"
 VENV_DIR="${YPLAYER_BUILD_VENV:-$BUILD_CACHE/venv}"
 OUTPUT="YPlayer-x86_64.AppImage"
+LOCK_FILE="requirements/build-linux-x86_64.txt"
+# Python-Version, für die die Lock-Datei aufgelöst wurde (requirements/compile.sh).
+LOCK_PYTHON_VERSION="3.13"
 
 # Fest gepinnte Werkzeuge. Die Prüfsummen stammen von den jeweiligen
 # GitHub-Releases; wer die Version anhebt, muss URL *und* SHA256 anpassen.
@@ -67,6 +74,17 @@ fetch_verified() {
 for tool in "$PYTHON" curl sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || die "Benötigtes Programm nicht gefunden: $tool"
 done
+[ -f "$LOCK_FILE" ] || die "Lock-Datei fehlt: $LOCK_FILE"
+
+# Einzige Quelle der Version ist __version__ in YPlayer.py. `--version` antwortet
+# vor allen Drittanbieter-Importen, funktioniert also mit dem nackten Interpreter.
+APP_VERSION="$("$PYTHON" YPlayer.py --version)" || die "YPlayer.py --version ist fehlgeschlagen."
+APP_VERSION="${APP_VERSION#YPlayer }"
+[[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] \
+    || die "Unerwartete Ausgabe von YPlayer.py --version: $APP_VERSION"
+if [ -n "${YPLAYER_VERSION:-}" ] && [ "$YPLAYER_VERSION" != "$APP_VERSION" ]; then
+    die "YPLAYER_VERSION ($YPLAYER_VERSION) passt nicht zu __version__ in YPlayer.py ($APP_VERSION)."
+fi
 
 RUNTIME_VENV="${HOME}/.local/share/yplayer/venv"
 if [ "$(realpath -m "$VENV_DIR")" = "$(realpath -m "$RUNTIME_VENV")" ]; then
@@ -74,14 +92,26 @@ if [ "$(realpath -m "$VENV_DIR")" = "$(realpath -m "$RUNTIME_VENV")" ]; then
 fi
 
 echo "=== [1/4] Vorbereitung & Werkzeuge ==="
-if [ ! -x "$VENV_DIR/bin/python" ]; then
-    echo "Erstelle Build-Venv in $VENV_DIR ..."
-    "$PYTHON" -m venv "$VENV_DIR"
+python_version="$("$PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+if [ "$python_version" != "$LOCK_PYTHON_VERSION" ]; then
+    echo "Hinweis: Die Lock-Datei wurde für Python $LOCK_PYTHON_VERSION aufgelöst, der Build läuft mit" \
+         "Python $python_version. Fehlt dadurch ein Paket in der Lock-Datei, bricht pip ab." >&2
 fi
-# Immer ausführen (nicht nur beim Anlegen), damit ein vorhandenes Venv keine
-# veralteten Abhängigkeiten - insbesondere kein altes yt-dlp - in den Build trägt.
-"$VENV_DIR/bin/python" -m pip install --upgrade pip
-"$VENV_DIR/bin/python" -m pip install --upgrade -r requirements.txt pyinstaller
+# Das Build-Venv immer neu anlegen: In einem wiederverwendeten Venv blieben
+# Pakete liegen, die nicht (mehr) in der Lock-Datei stehen. --clear leert das
+# Verzeichnis - deshalb nur, wenn dort wirklich ein Venv (oder nichts) liegt.
+if [ -e "$VENV_DIR" ] && [ ! -f "$VENV_DIR/pyvenv.cfg" ]; then
+    if [ ! -d "$VENV_DIR" ] || [ -n "$(ls -A "$VENV_DIR")" ]; then
+        die "$VENV_DIR existiert, ist aber kein Venv - wird nicht überschrieben."
+    fi
+fi
+echo "Erstelle Build-Venv in $VENV_DIR ..."
+"$PYTHON" -m venv --clear "$VENV_DIR"
+# --require-hashes: pip installiert nur, was mit Version und Prüfsumme in der
+# Lock-Datei steht, und bricht bei jeder Abweichung ab; --only-binary lässt nur
+# Wheels zu (kein Build-Code fremder Pakete). pip selbst wird nicht
+# aktualisiert (das wäre ein ungepinnter Download); es installiert nur.
+"$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r "$LOCK_FILE"
 
 APPIMAGETOOL="$BUILD_CACHE/tools/appimagetool-${APPIMAGETOOL_VERSION}-x86_64.AppImage"
 APPIMAGE_RUNTIME="$BUILD_CACHE/tools/runtime-${APPIMAGE_RUNTIME_VERSION}-x86_64"
@@ -161,9 +191,8 @@ chmod +x "$APPDIR/AppRun"
 
 echo "=== [4/4] AppImage generieren ==="
 export ARCH=x86_64
-if [ -n "${YPLAYER_VERSION:-}" ]; then
-    export VERSION="$YPLAYER_VERSION"
-fi
+# appimagetool schreibt VERSION als X-AppImage-Version in die .desktop-Datei.
+export VERSION="$APP_VERSION"
 # appimagetool ist selbst ein AppImage. Ohne FUSE (CI, Container) kann es nicht
 # gemountet werden - mit APPIMAGE_EXTRACT_AND_RUN entpackt es sich stattdessen.
 export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"

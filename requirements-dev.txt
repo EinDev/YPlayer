@@ -1,3 +1,9 @@
 -r requirements.txt
 pytest>=8.0
 ruff>=0.6
+# Typprüfung (python tools/typecheck.py). Exakt gepinnt: neue mypy-Versionen
+# finden Neues oder formulieren Meldungen um - dann passt mypy-baseline.txt
+# nicht mehr. Dependabot schlägt Anhebungen vor; die CI zeigt, ob die Baseline
+# dabei neu erzeugt werden muss.
+mypy==2.5.0
+mypy-baseline==0.7.4

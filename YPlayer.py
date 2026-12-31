@@ -16,6 +16,10 @@ Features:
 import sys
 import os
 
+# Einzige Quelle der Versionsnummer: Release-Workflow, Installer und AppImage lesen
+# sie über `YPlayer.py --version`. Vor einem Release hier anheben, dann `vX.Y.Z` taggen.
+__version__ = "1.0.0"
+
 # Zu alte Interpreter früh und verständlich abweisen - vor dem Venv-Wechsel und vor
 # allen Drittanbieter-Importen. Bewusst ohne f-String: die Zeile muss auch auf sehr
 # alten Python-Versionen noch laufen.
@@ -89,6 +93,20 @@ def _reexec_in_venv():
         print(f"[YPlayer] Wechsel in das Venv fehlgeschlagen: {e}", file=sys.stderr)
 
 
+def _handle_version_flag(argv=None, entry_point=None):
+    """`--version`: Version ausgeben und beenden - vor Venv-Wechsel, Qt und allen Importen."""
+    argv = sys.argv if argv is None else argv
+    if "--version" not in argv[1:]:
+        return
+    if not (_is_app_entry_point() if entry_point is None else entry_point):
+        return
+    # Fensteranwendung unter Windows (pythonw, PyInstaller --windowed): kein stdout.
+    if sys.stdout is not None:
+        print(f"YPlayer {__version__}")
+    sys.exit(0)
+
+
+_handle_version_flag()
 _reexec_in_venv()
 
 import json
@@ -157,7 +175,7 @@ DISCORD_SESSION_FILE = DATA_DIR / "discord_session.json"
 PRIVATE_FILES = (SESSION_FILE, SESSION_FILE.with_suffix(".bin"), GOOGLE_ACCOUNT_FILE, DISCORD_SESSION_FILE)
 
 # Probleme beim Start (z.B. nicht beschreibbares Datenverzeichnis); main() zeigt sie an
-STARTUP_WARNINGS = []
+STARTUP_WARNINGS: list[str] = []
 
 
 def _restrict_permissions(path, mode):
@@ -384,7 +402,7 @@ def format_duration(seconds):
 
 def find_app_icon():
     """Sucht das Programmsymbol neben dem Skript bzw. in einem PyInstaller-/AppImage-Build."""
-    candidates = [os.path.dirname(os.path.abspath(__file__))]
+    candidates: list[str | None] = [os.path.dirname(os.path.abspath(__file__))]
     if getattr(sys, "frozen", False):
         # --onedir: Module liegen in _internal (sys._MEIPASS), der Windows-Installer
         # kopiert yplayer.ico aber neben die EXE; im AppImage liegt yplayer.png in $APPDIR.
@@ -667,7 +685,7 @@ _SESSION_STORE_LABELS = {
 }
 
 _session_store_last = None      # Ablage, die zuletzt erfolgreich benutzt wurde
-_session_log_seen = set()
+_session_log_seen: set[str] = set()
 _keyring_lock = threading.Lock()
 _keyring_stuck = None           # Thread eines Aufrufs, der noch auf den Schlüsselbund wartet
 
@@ -1456,9 +1474,9 @@ AUTO_SKIP_DELAY_MS = 1500
 
 # Titel-IDs, die gerade heruntergeladen werden (id -> Event, das beim Ende gesetzt wird)
 _INFLIGHT_LOCK = threading.Lock()
-_INFLIGHT_DOWNLOADS = {}
+_INFLIGHT_DOWNLOADS: dict[str, threading.Event] = {}
 # Threads, die beim Schließen noch liefen: Referenz halten, damit Qt sie nicht zerstört
-_ORPHANED_THREADS = set()
+_ORPHANED_THREADS: set[object] = set()
 
 
 class DownloadCancelled(Exception):
@@ -1806,7 +1824,7 @@ _YT_API_LOCK = threading.RLock()
 # Laufende Worker werden hier referenziert, damit ein noch laufender QThread nicht
 # vom Garbage Collector zerstört wird, wenn das Fenster sein Attribut überschreibt
 # ("QThread: Destroyed while thread is still running" -> Absturz).
-_ACTIVE_WORKERS = set()
+_ACTIVE_WORKERS: set[QThread] = set()
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -1918,7 +1936,7 @@ def _clean_ytm_tracks(tracks):
 
 def _clean_ytm_collection(items, id_key, default_title):
     """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen."""
-    result = []
+    result: list[dict] = []
     seen = set()
     if not isinstance(items, (list, tuple)):
         return result

@@ -55,8 +55,39 @@ jobs:
       - name: Ruff (project rule set)
         run: ruff check --output-format=github .
 
+  # Own job on purpose: a type error must not hide the test results (and vice
+  # versa). tools/typecheck.py runs mypy for Linux and for Windows and filters
+  # the known findings listed in mypy-baseline.txt - see CONTRIBUTING.md.
+  typecheck:
+    name: Type check (mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # The runtime dependencies are needed too: mypy reads the type
+      # information that PyQt6 and ytmusicapi ship. Nothing is imported or
+      # executed, so no Qt system libraries are required.
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: mypy (Linux and Windows code paths)
+        run: python tools/typecheck.py
+
   test:
-    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }}${{ matrix.lock && ', release lock file' || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -66,6 +97,18 @@ jobs:
         # Oldest version the README promises and the newest one that the
         # dependencies (PyQt6, yt-dlp, ytmusicapi) are known to work with.
         python-version: ["3.11", "3.14"]
+        # Two more runs with exactly what a release build installs: the
+        # hash-pinned lock files in requirements/, on the release Python
+        # (BUILD_PYTHON_VERSION in release.yml) and the release Linux image.
+        # A pull request that changes a lock file is thereby tested on both
+        # platforms before it can reach a release.
+        include:
+          - os: ubuntu-22.04
+            python-version: "3.13"
+            lock: requirements/build-linux-x86_64.txt
+          - os: windows-latest
+            python-version: "3.13"
+            lock: requirements/build-windows-x64.txt
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -82,6 +125,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements/*.txt
 
       # Shared libraries that the PyQt6 wheels (QtGui, QtMultimedia with the
       # FFmpeg backend) need on a headless machine. Since the 64-bit time_t
@@ -107,7 +151,27 @@ jobs:
           sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
 
       - name: Install dependencies
+        if: ${{ !matrix.lock }}
         run: python -m pip install -r requirements-dev.txt
+
+      - name: Install dependencies (hash-pinned lock file)
+        if: ${{ matrix.lock }}
+        env:
+          LOCK_FILE: ${{ matrix.lock }}
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r
+          "$LOCK_FILE"
+
+      # The lock file must cover everything requirements.txt asks for on this
+      # platform: with --no-index pip can only succeed if every requirement
+      # (including transitive ones and platform markers) is already installed
+      # in a matching version. Fails e.g. when a floor in requirements.txt was
+      # raised without running requirements/compile.sh.
+      - name: Check that the lock file satisfies requirements.txt
+        if: ${{ matrix.lock }}
+        run: |
+          python -m pip check
+          python -m pip install --dry-run --no-index -r requirements/build.in
 
       - name: Byte-compile sources
         run: |

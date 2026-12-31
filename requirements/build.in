@@ -1,0 +1,7 @@
+# Eingabe für die Lock-Dateien der Release-Builds (siehe compile.sh).
+# Laufzeit-Abhängigkeiten bleiben in ../requirements.txt die einzige Quelle.
+-r ../requirements.txt
+# Build-Werkzeug für Installer, Portable-ZIP und AppImage.
+pyinstaller>=6.0
+# Die Release-Jobs testen genau die Paketversionen, die sie anschließend bündeln.
+pytest>=8.0
