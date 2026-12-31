@@ -722,7 +722,7 @@ def test_watchdog_keeps_a_download_that_makes_progress(yp, cwin, qapp, net, monk
     assert wait_until(qapp, lambda: yp.download_activity(tid(134)) is not None)
     for _ in range(12):
         before = yp.download_activity(tid(134))
-        assert wait_until(qapp, lambda: yp.download_activity(tid(134)) != before)
+        assert wait_until(qapp, lambda before=before: yp.download_activity(tid(134)) != before)
         tick(win)
     assert win.current_index == 0 and status(win) == "LÄDT CACHE..."
     net.gates[tid(134)].set()
@@ -1061,7 +1061,7 @@ def real(yp, window, qapp, media, net, monkeypatch):
 
     def queue(*names):
         window.queue = []
-        for i, name in enumerate(names):
+        for name in names:
             track = make_track(900 + len(clips), title=name)
             clips[track["id"]] = name
             shutil.copyfile(media / name, yp.CACHE_AUDIO / f"{track['id']}{os.path.splitext(name)[1]}")

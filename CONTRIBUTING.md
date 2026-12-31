@@ -32,6 +32,18 @@ python tools/typecheck.py     # Typprüfung (mypy)
 - Signale aus Hintergrund-Threads (`QThread`, `QRunnable`) immer mit gebundenen Methoden des Fensters verbinden, nie mit `lambda` oder `functools.partial` – sonst kann PyQt nach einer Speicherbereinigung ein bereits freigegebenes Objekt aufrufen (Absturz). Threads nie mit `terminate()` beenden.
 - Tests dürfen weder das Netz noch einen echten Discord-Client oder Schlüsselbund ansprechen; die Fixtures in `conftest.py` und `tests/conftest.py` sorgen dafür.
 
+### Dauertest der Wiedergabe
+
+`tools/playback_soak.py` sucht nach Stellen, an denen die Warteschlange stehen bleibt („Lieder gehen nicht weiter“). Es startet das echte Fenster ohne Bildschirm, lässt den echten `QMediaPlayer` kurze, mit `ffmpeg` erzeugte Dateien abspielen und ersetzt nur yt-dlp durch eine Attrappe (kein Netzwerk). Ein Zufalls-Nutzer bedient die App, dazu kommen eingestreute Fehler (langsame/hängende/fehlschlagende Downloads, defekte Dateien, kurzer Netzausfall). Gemeldet wird jeder „Hänger“ – weder Position noch Titel bewegen sich, obwohl die Warteschlange nicht zu Ende ist – samt der letzten Zustandswechsel des Players, außerdem eine eingefrorene Oberfläche.
+
+```bash
+python tools/playback_soak.py --tracks 100 --seed 1 --repeat all --shuffle   # ein Lauf
+python tools/playback_soak.py --runs 24 --jobs 4 --tracks 40                  # alle Modi reihum
+python tools/playback_soak.py --runs 24 --jobs 4 --actions 0 --outages 0 --lock-modes   # nur zuhören
+```
+
+Der Dauertest braucht `ffmpeg` und läuft in Echtzeit (Minuten), gehört also nicht in die CI. Wer an Wiedergabe, Download oder Warteschlange etwas ändert, lässt ihn vorher laufen; die schnellen, deterministischen Fassungen der gefundenen Fälle stehen in `tests/test_playback_continuity.py`.
+
 ### Typprüfung
 
 `tools/typecheck.py` lässt mypy zweimal über `YPlayer.py` laufen – einmal für Linux, einmal für Windows, weil mypy je Lauf nur die Zweige einer Plattform prüft (ein Befund, der beide betrifft, erscheint deshalb doppelt). Der Code trägt kaum Annotationen; mypy prüft trotzdem jeden Funktionsrumpf (`check_untyped_defs`) und findet so vor allem Tippfehler in Attribut- und Methodennamen, falsche Argumente und vergessene `None`-Fälle.

@@ -3545,7 +3545,7 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
     faulthandler arbeitet ohne die GIL, greift also auch dann, wenn der UI-Thread sie in
     einer Verklemmung festhält. Die Aufrufstapel aller Threads landen im Protokoll.
     """
-    stream = None
+    stream: Any = None
     try:
         stream = open(LOG_FILE, "a", encoding="utf-8")  # noqa: SIM115 - bleibt bis zum Prozessende offen
         _restrict_permissions(LOG_FILE, 0o600)
