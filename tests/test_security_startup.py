@@ -87,6 +87,7 @@ def test_interpreter_flags_selection(yp, flags, expected):
 def test_reexec_passes_interpreter_flags_through(yp, monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(yp, "_venv_python_for_reexec", lambda: "/venv/bin/python3")
+    monkeypatch.setattr(yp, "_venv_is_trustworthy", lambda path: True)
     monkeypatch.setattr(yp, "_interpreter_flags", lambda: ["-I"])
     monkeypatch.setattr(yp.os, "execv", lambda path, argv: calls.append((path, argv)))
     monkeypatch.setattr(sys, "argv", ["YPlayer.py", "--debug"])
@@ -101,6 +102,7 @@ def test_failed_reexec_prints_no_path(yp, monkeypatch, capsys):
         raise OSError(8, "Exec format error", "/home/fremder/.local/share/yplayer/venv/bin/python3")
 
     monkeypatch.setattr(yp, "_venv_python_for_reexec", lambda: "/home/fremder/venv/bin/python3")
+    monkeypatch.setattr(yp, "_venv_is_trustworthy", lambda path: True)
     monkeypatch.setattr(yp.os, "execv", failing)
     monkeypatch.delenv(yp._VENV_REEXEC_GUARD, raising=False)
     yp._reexec_in_venv()

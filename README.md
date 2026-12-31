@@ -181,13 +181,15 @@ Dateien im Datenverzeichnis:
 - Google-Sitzung – **Zugangsdaten:** die YouTube-Cookies aus dem Browser (nur Domain `youtube.com`). Je nach System liegen sie im Schlüsselbund (Linux), in `google_session.bin` (Windows, verschlüsselt) oder als Rückfallebene in `google_session.json` (Klartext) – siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung). Wer die Klartextdatei lesen kann, kann auf das YouTube-Konto zugreifen. Keine dieser Dateien weitergeben, hochladen oder an Fehlerberichte anhängen (dafür gibt es `yplayer.log`); bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
 - `google_account.json` – Name, Handle und Profilbild-Adresse des Google-Kontos.
 - `discord_session.json` – öffentliche Profildaten des Discord-Kontos (ID, Name, Avatar). Enthält **kein** Passwort und kein Token.
-- `favorites.json`, `history.json` – Favoriten und die letzten 100 gehörten Titel.
+- `favorites.json`, `history.json` – Favoriten (höchstens 2000) und die letzten 100 gehörten Titel.
 - `settings.json` – Schalter für Rich Presence und Auto-Login, die Browserwahl der Google-Anmeldung (`google_browser`, optional `google_browser_profile`, siehe [Google-Anmeldung](#google-anmeldung)) sowie optional `audio_cache_max_mb` (Größe des Audio-Caches).
 - `yplayer.log` (dazu bis zu drei ältere Teile `yplayer.log.1` … `.3`) – das [Diagnoseprotokoll](#diagnoseprotokoll) für Fehlerberichte; Zugangsdaten werden darin nach bestem Bemühen geschwärzt.
 - `browser-tmp/` – nur während einer Google-Anmeldung: Arbeitskopie der Cookie-Datenbank des Browsers, die yt-dlp zum Lesen braucht. Der Ordner ist danach leer; Reste eines abgestürzten Laufs entfernt der nächste Start.
 - Unter Linux liegt hier zusätzlich die von `install.sh` erstellte Python-Umgebung `venv` (keine persönlichen Daten).
 
 **Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht die Google-Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`) sowie `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Firefox-Anmeldung selbst bleibt davon unberührt.
+
+**yt-dlp-Plugins und -Konfiguration:** YPlayer bindet yt-dlp als Bibliothek ein und schaltet dessen Plugin-Schnittstelle bewusst ab. Plugins, die für das Kommandozeilenprogramm `yt-dlp` installiert sind (z. B. unter `~/.config/yt-dlp/plugins/`), und dessen Konfigurationsdateien (`yt-dlp.conf`) wirken in YPlayer **nicht** – sie liefen sonst in dem Prozess, der die Google-Sitzung hält. Außerdem sind nur die YouTube-Extraktoren freigegeben. Einzelheiten in [SECURITY.md](SECURITY.md).
 
 ### Schutz der Google-Sitzung
 

@@ -163,10 +163,10 @@ def dialogs(yp, monkeypatch):
         def _fn(*args, **kwargs):
             calls.append((kind, args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else ""))
             return yp.QMessageBox.StandardButton.Ok
-        return staticmethod(_fn)
+        return _fn
 
-    for kind in ("information", "warning", "question", "critical"):
-        monkeypatch.setattr(yp.QMessageBox, kind, record(kind))
+    for kind in ("information", "warning", "question"):
+        monkeypatch.setattr(yp, f"message_{kind}", record(kind))
     return types.SimpleNamespace(calls=calls)
 
 

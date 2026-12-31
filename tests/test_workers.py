@@ -396,20 +396,20 @@ def test_google_login_exception_still_emits(yp, monkeypatch):
 # GoogleAccountWorker
 # ---------------------------------------------------------------------------
 def test_account_without_session(yp):
-    assert run_worker(yp.GoogleAccountWorker(None)) == [("error", "Keine aktive Google-Sitzung")]
+    assert run_worker(yp.GoogleAccountWorker(None)) == [("error", "Keine aktive Google-Sitzung", False)]
 
 
 @pytest.mark.parametrize("info", [None, {}, [], "text"])
 def test_account_empty_info_is_error(yp, info):
     yt = MagicMock()
     yt.get_account_info.return_value = info
-    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "Keine Kontoinformationen erhalten")]
+    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "Keine Kontoinformationen erhalten", False)]
 
 
 def test_account_api_error(yp):
     yt = MagicMock()
     yt.get_account_info.side_effect = Exception("401 Unauthorized\nlanger Body")
-    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "401 Unauthorized")]
+    assert run_worker(yp.GoogleAccountWorker(yt)) == [("error", "401 Unauthorized", False)]
 
 
 def test_account_downloads_avatar_atomically(yp, thumbs, urlopen, png):
@@ -580,7 +580,7 @@ def test_album_tracks_are_cleaned(yp):
 def test_detail_workers_reject_missing_id(yp, cls, method, bad_id, msg):
     yt = MagicMock()
     events = run_worker(getattr(yp, cls)(yt, bad_id))
-    assert events == [("error", msg)]
+    assert events == [("error", msg, False)]
     getattr(yt, method).assert_not_called()
 
 
@@ -612,7 +612,7 @@ def test_playlists_are_cleaned_and_not_truncated(yp):
     assert playlists[0]["title"] == "Unbenannte Playlist"
     assert playlists[0]["thumbnails"] == [] and playlists[0]["count"] == ""
     assert playlists[1]["count"] == "12"
-    assert yt.get_library_playlists.call_args.kwargs == {"limit": None}
+    assert yt.get_library_playlists.call_args.kwargs == {"limit": yp.LIBRARY_COLLECTION_LIMIT}
 
 
 def test_albums_are_cleaned_and_not_truncated(yp):
@@ -633,7 +633,7 @@ def test_albums_are_cleaned_and_not_truncated(yp):
     for a in albums:
         uploader = ", ".join([art.get("name", "") for art in a.get("artists", [])]) or a.get("year", "")
         assert isinstance(uploader, str)
-    assert yt.get_library_albums.call_args.kwargs == {"limit": None}
+    assert yt.get_library_albums.call_args.kwargs == {"limit": yp.LIBRARY_COLLECTION_LIMIT}
 
 
 @pytest.mark.parametrize("cls,method", [
@@ -660,13 +660,13 @@ def test_library_workers_api_error_emits_exactly_one_error(yp, cls, method, args
     yt = MagicMock()
     getattr(yt, method).side_effect = Exception("Server returned HTTP 401: Unauthorized.\n{...}")
     events = run_worker(getattr(yp, cls)(yt, *args))
-    assert events == [("error", "Server returned HTTP 401: Unauthorized.")]
+    assert events == [("error", "Server returned HTTP 401: Unauthorized.", False)]
 
 
 @pytest.mark.parametrize("cls,method,args", LIBRARY_WORKERS)
 def test_library_workers_without_session(yp, cls, method, args):
     events = run_worker(getattr(yp, cls)(None, *args))
-    assert events == [("error", "Keine aktive Google-Sitzung")]
+    assert events == [("error", "Keine aktive Google-Sitzung", False)]
 
 
 def test_yt_calls_are_serialised(yp):
@@ -745,8 +745,9 @@ def run_loader(yp, url, track_id):
 def test_thumbnail_download_and_cache(yp, thumbs, urlopen, png):
     urlopen.response = FakeResponse(png)
     assert run_loader(yp, "https://i.ytimg.com/vi/x/hq.jpg", VID) == [(VID, png)]
-    assert [p.name for p in thumbs.iterdir()] == [f"{VID}.jpg"]
-    assert (thumbs / f"{VID}.jpg").read_bytes() == png
+    cache_file = yp.thumb_cache_path("track", VID, "https://i.ytimg.com/vi/x/hq.jpg")
+    assert [p.name for p in thumbs.iterdir()] == [cache_file.name]
+    assert cache_file.read_bytes() == png
 
     # Zweiter Aufruf kommt aus dem Cache
     urlopen.calls.clear()
@@ -800,14 +801,15 @@ def test_thumbnail_truncated_download_is_not_cached(yp, thumbs, urlopen, png):
 
 @pytest.mark.parametrize("cached", [b"", b"kein bild", b"\xff\xd8\xff"])
 def test_thumbnail_corrupt_cache_is_redownloaded(yp, thumbs, urlopen, png, cached):
-    (thumbs / f"{VID}.jpg").write_bytes(cached)
+    cache_file = yp.thumb_cache_path("track", VID, "https://i.ytimg.com/y.jpg")
+    cache_file.write_bytes(cached)
     urlopen.response = FakeResponse(png)
     assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == [(VID, png)]
-    assert (thumbs / f"{VID}.jpg").read_bytes() == png
+    assert cache_file.read_bytes() == png
 
 
 def test_thumbnail_corrupt_cache_and_failed_download(yp, thumbs, urlopen):
-    (thumbs / f"{VID}.jpg").write_bytes(b"")
+    yp.thumb_cache_path("track", VID, "https://i.ytimg.com/y.jpg").write_bytes(b"")
     urlopen.exc = OSError("offline")
     assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == []
 

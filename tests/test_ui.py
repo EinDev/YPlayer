@@ -102,10 +102,10 @@ def dialogs(yp, monkeypatch):
             if kind == "question":
                 return answer["question"]
             return yp.QMessageBox.StandardButton.Ok
-        return staticmethod(_fn)
+        return _fn
 
-    for kind in ("information", "warning", "question", "critical"):
-        monkeypatch.setattr(yp.QMessageBox, kind, record(kind))
+    for kind in ("information", "warning", "question"):
+        monkeypatch.setattr(yp, f"message_{kind}", record(kind))
     return type("Dialogs", (), {"calls": calls, "answer": answer})
 
 
@@ -197,14 +197,16 @@ def test_sanitize_tracks_drops_invalid_entries(yp):
         {"title": "ohne id"},
         {"id": "", "title": "leere id"},
         {"id": 42, "title": "id ist keine Zeichenkette"},
-        {"id": "nur_id"},
+        {"id": "zu_kurz", "title": "keine Video-ID"},
+        {"id": "../../../etc", "title": "keine Video-ID"},
+        {"id": "nur_id_0001"},
         make_track(1, title="Duplikat"),
-        {"id": "zahlen", "title": 5, "uploader": None, "duration": 200, "thumbnail": ["x"]},
+        {"id": "zahlen_0001", "title": 5, "uploader": None, "duration": 200, "thumbnail": ["x"]},
     ]
     result = yp.YPlayerWindow._sanitize_tracks(data)
-    assert [t["id"] for t in result] == ["vid00000001", "nur_id", "zahlen"]
+    assert [t["id"] for t in result] == ["vid00000001", "nur_id_0001", "zahlen_0001"]
     assert result[1]["title"] == "Unbekannter Titel"
-    assert result[2] == {"id": "zahlen", "title": "5", "uploader": "Unbekannter Interpret", "duration": "200", "thumbnail": ""}
+    assert result[2] == {"id": "zahlen_0001", "title": "5", "uploader": "Unbekannter Interpret", "duration": "3:20", "thumbnail": ""}
     assert yp.YPlayerWindow._sanitize_tracks({"id": "x"}) == []
     assert yp.YPlayerWindow._sanitize_tracks(None) == []
     # Ohne Duplikat-Filter (Suchergebnisse) bleibt die Reihenfolge vollständig
@@ -576,9 +578,15 @@ def test_loaded_thumbnail_reaches_all_waiting_rows(yp, window, no_thumb_pool):
 
     window.on_thumb_loaded(track["id"], png_bytes())
 
-    for lw in (window.list_search, window.list_hist, window.list_playlists):
+    for lw in (window.list_search, window.list_hist):
         row = lw.itemWidget(lw.item(0))
         assert not row.thumb_label.pixmap().isNull()
+    # Eine Playlist mit derselben ID teilt sich den Namensraum nicht mit dem Titel ...
+    playlist_row = window.list_playlists.itemWidget(window.list_playlists.item(0))
+    assert playlist_row.thumb_label.pixmap().isNull()
+    # ... sie erhält ihr eigenes Bild
+    window.on_thumb_loaded(f"playlist:{track['id']}", png_bytes())
+    assert not playlist_row.thumb_label.pixmap().isNull()
     assert not window.current_thumb.pixmap().isNull()
     assert track["id"] not in window._thumb_waiters
 
@@ -714,15 +722,17 @@ def test_track_conversion_handles_none_fields(window, no_thumb_pool):
     raw = [
         None,
         {"videoId": None, "title": "nicht abspielbar"},
-        {"videoId": "v1", "title": None, "artists": None, "duration": None, "thumbnails": None},
-        {"videoId": "v2", "title": "Zwei", "artists": [{"name": "A"}, {"name": "B"}], "duration": "2:00",
-         "thumbnails": [{"url": "https://t/1.jpg"}, {"url": "https://t/2.jpg"}]},
+        {"videoId": "kurz", "title": "keine Video-ID"},
+        {"videoId": "video_____1", "title": None, "artists": None, "duration": None, "thumbnails": None},
+        {"videoId": "video_____2", "title": "Zwei", "artists": [{"name": "A"}, {"name": "B"}], "duration": "2:00",
+         "thumbnails": [{"url": "https://i.ytimg.com/1.jpg"}, {"url": "https://i.ytimg.com/2.jpg"}]},
     ]
     window.on_playlist_detail_loaded({"title": "Meine Liste", "tracks": raw})
     assert window.current_playlist_tracks == [
-        {"id": "v1", "title": "Unbekannter Titel", "uploader": "Unbekannt", "duration": "--:--",
-         "thumbnail": "https://i.ytimg.com/vi/v1/hqdefault.jpg"},
-        {"id": "v2", "title": "Zwei", "uploader": "A, B", "duration": "2:00", "thumbnail": "https://t/2.jpg"},
+        {"id": "video_____1", "title": "Unbekannter Titel", "uploader": "Unbekannt", "duration": "--:--",
+         "thumbnail": "https://i.ytimg.com/vi/video_____1/hqdefault.jpg"},
+        {"id": "video_____2", "title": "Zwei", "uploader": "A, B", "duration": "2:00",
+         "thumbnail": "https://i.ytimg.com/2.jpg"},
     ]
     assert window.lbl_pdetail_title.text() == "MEINE LISTE (2 TITEL)"
 
@@ -731,7 +741,7 @@ def test_track_conversion_handles_none_fields(window, no_thumb_pool):
     assert window.lbl_adetail_title.text() == "PLATTE - Band (2 TITEL)"
 
     window.on_liked_songs_loaded(raw)
-    assert [t["id"] for t in window.current_liked_tracks] == ["v1", "v2"]
+    assert [t["id"] for t in window.current_liked_tracks] == ["video_____1", "video_____2"]
     assert window.list_liked.count() == 2
 
 
@@ -762,7 +772,7 @@ def test_stale_playlist_detail_is_ignored(yp, qapp, window, monkeypatch, no_thum
     workers = {}
 
     def factory(yt, pid):
-        data = {"title": pid, "tracks": [{"videoId": f"video_{pid}", "title": pid}]}
+        data = {"title": pid, "tracks": [{"videoId": f"video___{pid}", "title": pid}]}
         workers[pid] = FakeDictWorker(data, gate=gate if pid == "ALT" else None)
         return workers[pid]
 
@@ -774,7 +784,7 @@ def test_stale_playlist_detail_is_ignored(yp, qapp, window, monkeypatch, no_thum
     gate.set()
     finish_workers(qapp, *workers.values())
     assert window.lbl_pdetail_title.text() == "NEU (1 TITEL)"
-    assert window.current_playlist_tracks[0]["id"] == "video_NEU"
+    assert window.current_playlist_tracks[0]["id"] == "video___NEU"
 
 
 def test_view_error_is_shown_but_keeps_session(yp, qapp, window, monkeypatch):
@@ -790,33 +800,46 @@ def test_view_error_is_shown_but_keeps_session(yp, qapp, window, monkeypatch):
     assert window.yt_instance is marker
 
 
+class FakeRejectedWorker(FakeListWorker):
+    """Wie ein Google-Worker, dessen Aufruf Google mit HTTP 401 abgelehnt hat."""
+    error = pyqtSignal(str, bool)
+
+    def run(self):
+        self.error.emit(self.fail, True)
+
+
 @pytest.mark.parametrize("opener, worker_name", [
     ("open_playlists_view", "PlaylistsWorker"),
     ("open_albums_view", "AlbumsWorker"),
     ("open_liked_songs_view", "LikedSongsWorker"),
 ])
-def test_expired_session_is_reflected_as_logged_out(yp, qapp, window, monkeypatch, dialogs, opener, worker_name):
-    worker = FakeListWorker(fail="Server returned HTTP 401: Unauthorized.\nRequest is missing credentials")
+def test_rejected_session_is_reflected_as_logged_out(yp, qapp, window, monkeypatch, dialogs, opener, worker_name):
+    worker = FakeRejectedWorker(fail="Server returned HTTP 401: Unauthorized.")
     monkeypatch.setattr(yp, worker_name, lambda yt: worker)
     yp.SESSION_FILE.write_text("{}", encoding="utf-8")
     window.yt_instance = object()
     window.update_google_status_ui()
     getattr(window, opener)()
     assert pump(qapp, lambda: window.yt_instance is None)
-    finish_workers(qapp, worker)
-    assert not yp.SESSION_FILE.exists()
+    finish_workers(qapp, worker, window.google_check_worker)
+    # Die Gegenprobe hat kein 401 bestätigt (die Attrappe kennt den Aufruf gar nicht):
+    # abgemeldet wird nur im Arbeitsspeicher, die gespeicherte Sitzung bleibt.
+    assert yp.SESSION_FILE.exists()
     assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
     assert not window.btn_nav_playlists.isEnabled()
     assert window.content_stack.currentIndex() == yp.PAGE_HOME
     assert [c[0] for c in dialogs.calls] == ["warning"]
 
 
-def test_is_google_auth_error(yp):
-    fn = yp.YPlayerWindow._is_google_auth_error
-    assert fn("Server returned HTTP 401: Unauthorized.")
-    assert fn("Please provide authentication before using this function")
-    assert not fn("timed out")
-    assert not fn("")
+def test_is_google_auth_rejection(yp):
+    fn = yp.is_google_auth_rejection
+    assert fn(yp.YTMusicServerError("Server returned HTTP 401: Unauthorized.\nRequest is missing credentials"))
+    assert not fn(yp.YTMusicServerError("Server returned HTTP 403: Forbidden.\n"))
+    assert not fn(yp.YTMusicServerError("Server returned HTTP 500: x.\nServer returned HTTP 401: Unauthorized."))
+    # Der Text allein entscheidet nichts
+    assert not fn(Exception("Server returned HTTP 401: Unauthorized."))
+    assert not fn("Server returned HTTP 401: Unauthorized.")
+    assert not fn(KeyError("Please sign in"))
     assert not fn(None)
 
 
@@ -903,15 +926,16 @@ def test_account_info_is_stored_while_logged_in(yp, qapp, window, monkeypatch):
     assert json.loads(yp.GOOGLE_ACCOUNT_FILE.read_text(encoding="utf-8"))["accountName"] == "<i>Neu</i>"
 
 
-def test_expired_session_detected_by_account_lookup(yp, qapp, window, monkeypatch, dialogs):
-    worker = FakeDictWorker(fail="Server returned HTTP 401: Unauthorized.")
+def test_rejected_session_detected_by_account_lookup(yp, qapp, window, monkeypatch, dialogs):
+    worker = FakeRejectedWorker(fail="Server returned HTTP 401: Unauthorized.")
     monkeypatch.setattr(yp, "GoogleAccountWorker", lambda yt: worker)
     monkeypatch.setattr(yp, "build_ytmusic_from_saved", lambda: object())
     yp.SESSION_FILE.write_text("{}", encoding="utf-8")
     window.handle_google_auth()  # gespeicherte Sitzung wird übernommen
     assert pump(qapp, lambda: window.yt_instance is None)
-    finish_workers(qapp, worker)
-    assert not yp.SESSION_FILE.exists()
+    finish_workers(qapp, worker, window.google_check_worker)
+    # Nur ein Verdacht (die Gegenprobe bestätigt kein 401): die gespeicherte Sitzung bleibt
+    assert yp.SESSION_FILE.exists()
     assert [c[0] for c in dialogs.calls] == ["information", "warning"]
 
 
