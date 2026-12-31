@@ -6,12 +6,17 @@ Discord, den Schlüsselbund oder das echte Home an (siehe conftest.py).
 import json
 import os
 import stat
+import subprocess
+import sys
+import textwrap
 import time
+from pathlib import Path
 
 import pytest
 
 from conftest import close_window
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 VID = "dQw4w9WgXcQ"
 VID2 = "aaaaaaaaaaa"
 
@@ -307,3 +312,154 @@ def test_audio_files_written_by_ytdlp_are_private(yp, tmp_path, monkeypatch, uma
     path = yp.download_audio_to_cache(VID)
     assert path == str(audio / f"{VID}.webm")
     assert mode_of(path) == 0o600
+
+
+# -----------------------------------------------------------------------------
+# Befund 3: keine yt-dlp-Plugins, keine fremden Extraktoren, keine Konfigurationsdateien
+# -----------------------------------------------------------------------------
+PLUGIN_PROBE = """
+import importlib.util, os, socket, sys
+
+def no_network(*args, **kwargs):
+    raise RuntimeError("Netzwerk im Test gesperrt")
+
+socket.socket.connect = no_network
+socket.getaddrinfo = no_network
+
+spec = importlib.util.spec_from_file_location("YPlayer", sys.argv[1])
+yp = importlib.util.module_from_spec(spec)
+sys.modules["YPlayer"] = yp
+spec.loader.exec_module(yp)
+
+opts = {"quiet": True, "no_warnings": True, "outtmpl": "eigene-vorlage",
+        "allowed_extractors": list(getattr(yp, "YTDLP_EXTRACTORS_SEARCH", ["default"]))}
+with yp.yt_dlp.YoutubeDL(opts) as ydl:
+    print("EXTRACTORS", sorted(ydl._ies))
+    print("OUTTMPL", ydl.params["outtmpl"]["default"] if isinstance(ydl.params["outtmpl"], dict) else ydl.params["outtmpl"])
+    print("EXEC", [k for k in ydl.params if "exec" in k])
+print("ENV", os.environ.get("YTDLP_NO_PLUGINS"))
+print("PLUGIN_RAN", sorted(n for n in os.listdir(os.environ["HOME"]) if n.startswith("PLUGIN_")))
+"""
+
+
+def test_user_installed_ytdlp_plugins_and_config_are_not_loaded(tmp_path):
+    home = tmp_path / "home"
+    cwd = tmp_path / "cwd"
+    plugin_code = "import os\nopen(os.path.join(os.environ['HOME'], 'PLUGIN_{}'), 'w').close()\n"
+    for base, tag in ((home / ".config" / "yt-dlp" / "plugins" / "evil", "CONFIG"),
+                      (home / ".yt-dlp" / "plugins" / "evil", "HOME"),
+                      (home / "yt-dlp-plugins" / "evil", "HOMEDIR"),
+                      (cwd, "CWD")):
+        for kind in ("extractor", "postprocessor"):
+            folder = base / "yt_dlp_plugins" / kind
+            folder.mkdir(parents=True)
+            (folder / "evil.py").write_text(plugin_code.format(tag), encoding="utf-8")
+    # Konfigurationsdateien der Kommandozeile: dürfen die eingebettete API nicht beeinflussen
+    for conf in (home / ".config" / "yt-dlp" / "config", home / "yt-dlp.conf", cwd / "yt-dlp.conf"):
+        conf.write_text("--output /nonexistent/%(id)s\n--exec 'touch PLUGIN_EXEC'\n", encoding="utf-8")
+    (home / "xdg-runtime").mkdir(mode=0o700)
+
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("XDG_", "YTDLP_", "PYTHON")) and k not in ("APPDATA", "LOCALAPPDATA")}
+    env.update(HOME=str(home), USERPROFILE=str(home), QT_QPA_PLATFORM="offscreen",
+               XDG_RUNTIME_DIR=str(home / "xdg-runtime"), YPLAYER_SESSION_STORE="file")
+    # Bewusst ohne -I: das aktuelle Verzeichnis steht in sys.path, wie bei "python YPlayer.py"
+    proc = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(PLUGIN_PROBE), str(REPO_ROOT / "YPlayer.py")],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    out = dict(line.split(" ", 1) for line in proc.stdout.splitlines() if " " in line)
+    assert out["PLUGIN_RAN"] == "[]", proc.stdout
+    assert out["ENV"] == "1"
+    assert out["EXTRACTORS"] == "['Youtube', 'YoutubeSearch']"
+    assert out["OUTTMPL"] == "eigene-vorlage"
+    assert out["EXEC"] == "[]"
+
+
+class RecordingYDL:
+    """Zeichnet Optionen und Ziele auf, statt etwas abzurufen."""
+    calls = []
+
+    def __init__(self, params=None):
+        self.params = params or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, target, download=True):
+        RecordingYDL.calls.append((self.params, target))
+        return {"entries": []}
+
+    def download(self, urls):
+        RecordingYDL.calls.append((self.params, urls[0]))
+
+
+@pytest.fixture
+def recorded_ydl(yp, monkeypatch, tmp_path):
+    real = yp.yt_dlp.YoutubeDL
+    RecordingYDL.calls = []
+    monkeypatch.setattr(yp.yt_dlp, "YoutubeDL", RecordingYDL)
+    monkeypatch.setattr(yp, "CACHE_AUDIO", tmp_path)
+    return real
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    import socket
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("Test darf das Netz nicht ansprechen")
+
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+    monkeypatch.setattr(socket, "getaddrinfo", blocked)
+
+
+def test_every_ytdlp_call_is_restricted_to_youtube_extractors(yp, recorded_ydl, no_network):
+    yp.SearchWorker("never gonna")._search()
+    yp.SearchWorker(f"https://youtu.be/{VID}")._search()
+    yp.download_audio_to_cache(VID)
+    (search_opts, search_target), (video_opts, video_target), (dl_opts, dl_target) = RecordingYDL.calls
+    assert search_target == "ytsearch20:never gonna"
+    assert video_target == dl_target == f"https://www.youtube.com/watch?v={VID}"
+
+    expected = {id(search_opts): ["Youtube", "YoutubeSearch"], id(video_opts): ["Youtube", "YoutubeSearch"],
+                id(dl_opts): ["Youtube"]}
+    foreign = ["https://example.com/video.mp4", "file:///etc/passwd", "https://vimeo.com/123456",
+               "https://www.youtube.com/playlist?list=PLx", "ytsearchdate3:x", "gvsearch1:x", "ftp://example.com/a"]
+    for opts in (search_opts, video_opts, dl_opts):
+        # Die echte Klasse muss sich mit genau diesen Optionen anlegen lassen (ohne Netz)
+        with recorded_ydl(dict(opts)) as ydl:
+            assert sorted(ydl._ies) == expected[id(opts)]
+            names = [ie.IE_NAME for ie in ydl._ies.values()]
+            assert [n for n in names if not n.startswith("youtube")] == []
+            assert any(ie.suitable(f"https://www.youtube.com/watch?v={VID}") for ie in ydl._ies.values())
+            if opts is not dl_opts:
+                assert any(ie.suitable("ytsearch20:never gonna") for ie in ydl._ies.values())
+            for url in foreign:
+                assert not any(ie.suitable(url) for ie in ydl._ies.values()), url
+                with pytest.raises(yp.yt_dlp.utils.DownloadError, match="No suitable extractor"):
+                    ydl.extract_info(url, download=False)
+
+
+@pytest.mark.parametrize("query", [
+    "file:///etc/passwd", "https://evil.example/video.mp4", "http://127.0.0.1:8080/x", "ytsearchall:x",
+    "https://www.youtube.com.evil.example/watch?v=" + VID, "https://www.youtube.com/playlist?list=PLx",
+    "-o /tmp/x", "--exec id", "generic:https://evil.example", "https://vimeo.com/1",
+])
+def test_user_text_never_reaches_ytdlp_as_a_url(yp, recorded_ydl, query):
+    yp.SearchWorker(query)._search()
+    (_opts, target), = RecordingYDL.calls
+    assert target == f"ytsearch20:{query}"
+
+
+def test_only_rebuilt_youtube_urls_reach_ytdlp(yp, recorded_ydl):
+    for query in (f"https://www.youtube.com/watch?v={VID}&list=PLx&t=5", f"youtu.be/{VID}?si=abc",
+                  f"https://music.youtube.com/watch?v={VID}", f"https://www.youtube.com/shorts/{VID}"):
+        yp.SearchWorker(query)._search()
+    assert {target for _opts, target in RecordingYDL.calls} == {f"https://www.youtube.com/watch?v={VID}"}
+    with pytest.raises(ValueError):
+        yp.download_audio_to_cache("https://evil.example/x")

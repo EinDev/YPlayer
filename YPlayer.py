@@ -182,10 +182,41 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 # yt-dlp & ytmusicapi
+# yt-dlp lädt als Bibliothek von sich aus "Plugins": beliebige Python-Dateien aus
+# ~/.config/yt-dlp/plugins/, ~/.yt-dlp/plugins/, /etc/yt-dlp/plugins/ und jedem Ordner
+# "yt_dlp_plugins" in sys.path. Sie liefen in diesem Prozess, der die Google-Sitzung
+# hält. YPlayer braucht keine davon und schaltet sie ab. Die Variable wird bei jedem
+# Laden ausgewertet (yt_dlp/plugins.py: load_plugins) und muss deshalb gesetzt sein,
+# bevor yt_dlp importiert und der erste YoutubeDL angelegt wird.
+YTDLP_NO_PLUGINS_ENV = "YTDLP_NO_PLUGINS"
+os.environ[YTDLP_NO_PLUGINS_ENV] = "1"
+
 import yt_dlp
 from yt_dlp.cookies import extract_cookies_from_browser
 from ytmusicapi.auth.browser import sapisid_from_cookie, get_authorization, YTM_DOMAIN, initialize_headers
 from ytmusicapi import YTMusic
+
+
+
+def _disable_ytdlp_plugins():
+    """Zweite Sicherung neben YTDLP_NO_PLUGINS: yt-dlp kennt danach keinen Plugin-Ordner mehr."""
+    os.environ[YTDLP_NO_PLUGINS_ENV] = "1"
+    try:
+        from yt_dlp.globals import plugin_dirs
+        plugin_dirs.value = []
+    except Exception:
+        # Ältere yt-dlp-Versionen kennen yt_dlp.globals nicht; dort gilt allein die Variable.
+        pass
+
+
+_disable_ytdlp_plugins()
+
+# Nur diese Extraktoren von yt-dlp darf YPlayer benutzen (reguläre Ausdrücke auf den
+# Extraktornamen, Option "allowed_extractors"). Alles andere - der generische Extraktor
+# für beliebige Webseiten, file://, die rund 1800 übrigen Seiten - bleibt ausgesperrt,
+# selbst wenn doch einmal eine fremde Adresse bei yt-dlp ankäme.
+YTDLP_EXTRACTORS_VIDEO = ("youtube",)                       # https://www.youtube.com/watch?v=<id>
+YTDLP_EXTRACTORS_SEARCH = ("youtube", "youtube:search")     # zusätzlich "ytsearchN:<Text>"
 
 # -----------------------------------------------------------------------------
 # Pfade & Verzeichnisse (Plattformübergreifend Linux & Windows)
@@ -2177,6 +2208,7 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
             # "/best" bleibt als Rückfall für die seltenen Einträge ohne reine Audiospur;
             # die Größe ist in jedem Fall durch AUDIO_MAX_FILE_BYTES gedeckelt.
             "format": "bestaudio/best",
+            "allowed_extractors": list(YTDLP_EXTRACTORS_VIDEO),
             "match_filter": match_filter,
             "max_filesize": AUDIO_MAX_FILE_BYTES,
             "outtmpl": str(CACHE_AUDIO / f"{track_id}.%(ext)s"),
@@ -2994,6 +3026,7 @@ class SearchWorker(_WorkerThread):
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": SEARCH_SOCKET_TIMEOUT,
+            "allowed_extractors": list(YTDLP_EXTRACTORS_SEARCH),
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(target, download=False)
