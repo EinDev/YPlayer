@@ -1,5 +1,6 @@
 -r requirements.txt
-pytest>=8.0
+# 9.0.3 behebt GHSA-6w46-j5rx-g56g (vorhersagbares Temp-Verzeichnis unter /tmp).
+pytest>=9.0.3
 ruff>=0.6
 # Typprüfung (python tools/typecheck.py). Exakt gepinnt: neue mypy-Versionen
 # finden Neues oder formulieren Meldungen um - dann passt mypy-baseline.txt
