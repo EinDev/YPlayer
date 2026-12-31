@@ -20,9 +20,15 @@ if not exist "YPlayer.bat" goto :err_files
 set "YPLAYER_DEBUG=1"
 rem Fester Text ohne Variablen: "call" wertet seine Zeile ein zweites Mal aus.
 call YPlayer.bat
-set "RC=%errorlevel%"
+rem Nur "if errorlevel": als Variable eingesetzt liesse sich der Wert durch
+rem eine gleichnamige Umgebungsvariable ueberdecken.
+if errorlevel 1 goto :failed
 popd
-exit /b %RC%
+exit /b 0
+
+:failed
+popd
+exit /b 1
 
 :err_folder
 echo.

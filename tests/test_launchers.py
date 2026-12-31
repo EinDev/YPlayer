@@ -114,7 +114,8 @@ def test_batch_file_has_no_parenthesised_blocks(name):
         stripped = line.strip()
         assert not stripped.endswith("("), line
         assert stripped != ")", line
-        assert "%errorlevel%" not in stripped.lower() or stripped.lower().startswith("set "), line
+        # Auch nicht hinter "set": eine Umgebungsvariable namens errorlevel verdeckt den echten Wert
+        assert "%errorlevel%" not in stripped.lower(), line
 
 
 # Jede Form, in der cmd.exe ein Aufrufargument einsetzt: %0-%9, %* und die
@@ -207,7 +208,9 @@ def test_desktop_entry_is_generic():
         key, _, value = line.partition("=")
         entry[key] = value
     assert entry["Type"] == "Application"
-    assert entry["Exec"] == "yplayer %U"
+    # Kein Feldcode: YPlayer nimmt keine Dateien/URLs an und soll nicht als Ziel angeboten werden
+    assert entry["Exec"] == "yplayer"
+    assert not any("%" in line for line in lines)
     assert entry["Icon"] == "yplayer"
     assert entry["StartupWMClass"] == "YPlayer"
     assert entry["Terminal"] == "false"
@@ -323,7 +326,7 @@ def test_install_script_is_idempotent_and_uninstalls(repo_copy, tmp_path):
         line.partition("=")[::2] for line in desktop.read_text(encoding="utf-8").splitlines()[1:]
     )
     # Exec ist gequotet: "$" wird als \\$ geschrieben (Exec- plus String-Escaping).
-    assert entry["Exec"] == '"%s" %%U' % str(launcher).replace("$", "\\\\$")
+    assert entry["Exec"] == '"%s"' % str(launcher).replace("$", "\\\\$")
     assert entry["Icon"] == str(icon)
     assert entry["StartupWMClass"] == "YPlayer"
 
@@ -639,6 +642,41 @@ def test_install_ignores_relative_xdg_data_home(fake_install_env, tmp_path):
     result = env.run("--no-venv", cwd=cwd, XDG_DATA_HOME=str(data))
     assert result.returncode == 0, result.stderr
     assert (data / "applications/YPlayer.desktop").is_file()
+
+
+@needs_bash
+def test_desktop_entry_written_by_older_version_is_still_ours(fake_install_env):
+    """Ältere Versionen schrieben "Exec=… %U": Deinstallation und Neuinstallation erkennen den Eintrag weiter."""
+    env = fake_install_env
+    desktop = env.home / ".local/share/applications/YPlayer.desktop"
+    assert env.run("--no-venv").returncode == 0
+    current = desktop.read_text(encoding="utf-8")
+    exec_line = next(line for line in current.splitlines() if line.startswith("Exec="))
+    assert "%" not in exec_line                     # kein Feldcode: YPlayer nimmt keine URLs entgegen
+    desktop.write_text(current.replace(exec_line, exec_line + " %U"), encoding="utf-8")
+
+    assert env.run("--no-venv").returncode == 0     # Neuinstallation ersetzt die alte Zeile
+    assert desktop.read_text(encoding="utf-8") == current
+
+    desktop.write_text(current.replace(exec_line, exec_line + " %U"), encoding="utf-8")
+    result = env.run("--uninstall")
+    assert result.returncode == 0, result.stderr
+    assert not desktop.exists()
+
+
+@pytest.mark.parametrize("name", BATCH_FILES)
+def test_batch_file_reads_exit_codes_only_with_if_errorlevel(name):
+    """`set "RC=%errorlevel%"` liest eine gleichnamige Umgebungsvariable statt des echten Rückgabewerts."""
+    lines = [line for line in _batch_lines(name) if not _is_comment(line)]
+    text = "\n".join(lines).lower()
+    assert "%errorlevel%" not in text and "%rc%" not in text
+    # Nach dem Start im Debug-Modus bzw. nach "call" folgt unmittelbar die Prüfung
+    starts = [i for i, line in enumerate(lines)
+              if line in ('"%VENV_PY%" "YPlayer.py"', "call YPlayer.bat")]
+    assert starts
+    for i in starts:
+        assert re.fullmatch(r"if errorlevel 1 goto :\w+", lines[i + 1]), lines[i + 1]
+    assert re.search(r"^exit /b 1$", "\n".join(lines), re.MULTILINE)
 
 
 @needs_bash

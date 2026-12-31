@@ -108,6 +108,33 @@ def _venv_python_for_reexec(venv_dir=None, prefix=None, environ=None, entry_poin
     return venv_python
 
 
+def _interpreter_flags(flags=None):
+    """Schalter des laufenden Interpreters, die beim Neustart im Venv erhalten bleiben.
+
+    Ohne sie verlöre `python3 -I YPlayer.py` beim Wechsel stillschweigend seine
+    Abschottung (PYTHON*-Variablen, Benutzer-site-packages, Skriptordner im Suchpfad).
+    Weitergereicht werden nur Schalter, die einschränken oder nichts am Verhalten der
+    App ändern: -I, -E, -s, -P, -B, -O. Alles andere (-X, -W, -u, -v …) entfällt.
+    """
+    flags = sys.flags if flags is None else flags
+    result = []
+    if getattr(flags, "isolated", 0):
+        result.append("-I")
+    else:
+        if getattr(flags, "ignore_environment", 0):
+            result.append("-E")
+        if getattr(flags, "no_user_site", 0):
+            result.append("-s")
+        if getattr(flags, "safe_path", False):
+            result.append("-P")
+    if getattr(flags, "dont_write_bytecode", 0):
+        result.append("-B")
+    optimize = getattr(flags, "optimize", 0)
+    if isinstance(optimize, int) and optimize > 0:
+        result.append("-" + "O" * min(optimize, 2))
+    return result
+
+
 def _reexec_in_venv():
     after_reexec = bool(os.environ.get(_VENV_REEXEC_GUARD))
     venv_python = _venv_python_for_reexec()
@@ -117,11 +144,14 @@ def _reexec_in_venv():
         return
     os.environ[_VENV_REEXEC_GUARD] = "1"
     try:
-        os.execv(venv_python, [venv_python] + sys.argv)
+        os.execv(venv_python, [venv_python] + _interpreter_flags() + sys.argv)
     except OSError as e:
         # Defektes Venv: mit dem aktuellen Interpreter weitermachen
         os.environ.pop(_VENV_REEXEC_GUARD, None)
-        print(f"[YPlayer] Wechsel in das Venv fehlgeschlagen: {e}", file=sys.stderr)
+        # Die Schwärzung ist hier noch nicht geladen: nur Typ und Fehlernummer, kein Pfad
+        if sys.stderr is not None:
+            print("[YPlayer] Wechsel in das Venv fehlgeschlagen: %s (errno %s)" % (type(e).__name__, e.errno),
+                  file=sys.stderr)
         log.warning("Start: Wechsel in das Venv %s fehlgeschlagen: %s", venv_python, e)
 
 
@@ -145,20 +175,25 @@ import atexit
 import json
 import ctypes
 import importlib.util
+import ipaddress
 import logging.handlers
 import math
 import random
 import platform
 import re
+import shutil
+import sqlite3
 import stat
 import tempfile
 import datetime
 import time
+import traceback
 import socket
 import struct
 import uuid
 import threading
 import subprocess
+import unicodedata
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -183,6 +218,7 @@ from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 # yt-dlp & ytmusicapi
 import yt_dlp
+import yt_dlp.cookies as _ytdlp_cookies
 from yt_dlp.cookies import extract_cookies_from_browser
 from ytmusicapi.auth.browser import sapisid_from_cookie, get_authorization, YTM_DOMAIN, initialize_headers
 from ytmusicapi import YTMusic
@@ -226,6 +262,16 @@ def _restrict_permissions(path, mode):
         pass
 
 
+def _early_eprint(message):
+    """Meldung auf stderr, geschwärzt sobald die Schwärzung (weiter unten) geladen ist."""
+    printer = globals().get("_eprint")
+    if printer is not None:
+        printer(message)
+    elif sys.stderr is not None:
+        # Beim Laden des Moduls: der Text nennt Pfade, das Home-Verzeichnis wird wenigstens gekürzt
+        print("[YPlayer] " + str(message).replace(os.path.expanduser("~"), "~"), file=sys.stderr)
+
+
 def ensure_app_dirs():
     """Legt Daten- und Cache-Verzeichnisse an, ohne bei Fehlern den Start abzubrechen."""
     for directory in (DATA_DIR, CACHE_THUMBS, CACHE_AUDIO):
@@ -233,7 +279,7 @@ def ensure_app_dirs():
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             msg = f"Verzeichnis {directory} konnte nicht angelegt werden: {e}"
-            print(f"[YPlayer] {msg}", file=sys.stderr)
+            _early_eprint(msg)
             log.warning("%s", msg)
             STARTUP_WARNINGS.append(msg)
     # Das Datenverzeichnis enthält Google-Sitzungscookies -> für andere Benutzer sperren.
@@ -266,51 +312,309 @@ LOG_BACKUP_COUNT = 3                    # yplayer.log.1 … yplayer.log.3
 LOG_DEBUG_ENV = "YPLAYER_DEBUG"         # 1 | true | yes | on  (wie der Schalter --debug)
 LOG_DEBUG_FLAG = "--debug"
 LOG_FORMAT = "%(asctime)s %(levelname)-8s [%(threadName)s] %(message)s"
-LOG_EXC_MAX_LEN = 500
+LOG_EXC_MAX_LEN = 200                   # Auszug eines Ausnahmetexts (log_exc, Traceback-Endzeilen)
+LOG_EXC_INPUT_MAX_LEN = 2000            # so viel eines fremden Fehlertexts wird überhaupt angesehen
 LOG_TEXT_MAX_LEN = 20000                # längere Meldungen/Tracebacks werden gekürzt (begrenzt auch die Filterzeit)
 QT_LOG_MAX_MESSAGES = 200               # danach werden Qt-Meldungen nicht mehr protokolliert
+QT_LOG_MESSAGE_MAX_LEN = 500
 LOG_MAX_UNCAUGHT = 25                   # so viele unbehandelte Ausnahmen je Lauf erhalten einen Traceback
 LOG_REDACTED = "[geschwärzt]"
+LOG_MASKED = "[…]"                      # persönlicher Text (Titel, Namen, Suchanfragen), kein Geheimnis
+LOG_TRUNCATED = " … [gekürzt]"
+LOG_CHUNK_LEN = 4096                    # so viel Text sieht ein regulärer Ausdruck höchstens am Stück
+LOG_TOKEN_MAX_LEN = 1024                # längere Zeichenketten ohne Leerraum werden als Ganzes geschwärzt
+LOG_TRACEBACK_PREFIX = "  | "           # Folgezeilen eines Tracebacks: nie mit einem Zeitstempel verwechselbar
+_LOG_MARKERS = (LOG_REDACTED, LOG_MASKED, "[E-Mail]", "[IP]", "[ID]", "[Benutzer]", "?…", "/…")
 
-_LOG_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{1,15})://([^\s'\"<>\\]+)")
+# --- Regeln für reguläre Ausdrücke in diesem Abschnitt -----------------------
+# Python kennt kein Zeitlimit für `re`, und `re` hält die GIL: ein Muster mit
+# mehrdeutigen Alternativen oder verschachtelten Wiederholungen friert die ganze
+# Oberfläche ein. Deshalb gilt hier:
+#   * keine verschachtelten Wiederholungen, keine überlappenden Alternativen;
+#   * jede Wiederholung ist entweder begrenzt ({0,64}) oder das Muster kann nur
+#     am Anfang eines Laufs beginnen (Lookbehind), sodass kein Zeichen von mehr
+#     als einem Startpunkt aus mehrfach gelesen wird;
+#   * Werte in Anführungszeichen und alles "bis zum Zeilenende" wird von Hand
+#     durchlaufen (_log_value_end), nicht per Muster;
+#   * zusätzlich sieht kein Muster mehr als LOG_CHUNK_LEN Zeichen am Stück.
+# tests/test_logging.py misst die Laufzeit mit feindlichen Eingaben bis 1 MB.
+# -----------------------------------------------------------------------------
+_LOG_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{1,15})://([^\s'\"<>\\]{1,2048})")
 _LOG_URL_PARTS_RE = re.compile(r"([^/?#]*)([^?#]*)(.*)", re.DOTALL)
 _LOG_URL_VIDEO_RE = re.compile(r"[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)")
-# Kopfzeilen, deren Wert vollständig geheim ist: bis zum Zeilenende bzw. schließenden Anführungszeichen
-_LOG_HEADER_RE = re.compile(
-    r"(?i)(?P<key>[\"']?\b(?:proxy-authorization|authorization|set-cookie|cookie|x-goog-visitor-id"
-    r"|x-youtube-identity-token|x-goog-pageid)\b[\"']?\s*[:=]\s*)"
-    r"(?:\[geschwärzt\]|(?P<q>[\"'])(?:\\.|(?!(?P=q)).)*(?P=q)|[^\r\n]*)"
-)
-_LOG_AUTH_SCHEME_RE = re.compile(r"(?i)\b(SAPISID(?:1P|3P)?HASH|Bearer|Basic)\s+[^\s'\",;]+")
-# Benannte Geheimnisse (key=value, key: value, "key": "value"): Cookie-Namen von Google
-# (SID, HSID, SAPISID, __Secure-3PAPISID, SIDCC, …), Tokens, Nonces, Signaturen.
-_LOG_SECRET_KEY_RE = re.compile(
-    r"(?i)(?P<key>[\"']?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*(?:sid(?:cc|ts)?|token|secret|passwor[dt]|passwd|nonce"
-    r"|signature|api[_-]?key)|sig|lsig|login_info|visitor_info1_live|visitor_privacy_metadata|visitor_data|ysc"
-    r"|__secure-[a-z0-9_-]+|__host-[a-z0-9_-]+)[\"']?\s*[:=]\s*)"
-    r"(?P<val>(?P<q>[\"'])(?:\\.|(?!(?P=q)).)*(?P=q)|[^\s;,&'\"})]+)"
-)
-# Cookie-Kopfzeile ohne Schlüsselwort davor: "a=1; b=2; c=3"
-_LOG_COOKIE_RUN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]+=[^;\s]*;[ \t]*)+[A-Za-z0-9_.-]+=[^;\s]*")
-_LOG_COOKIE_PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=[^;\s]*")
-_LOG_DISCORD_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:mfa\.[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,})"
-)
+_LOG_URL_SECRET_SEGMENTS = frozenset({"sig", "lsig", "signature", "ip", "token", "key", "expire", "ei", "id", "pot"})
+_LOG_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.~%-]{1,64}=[^\s'\"<>]{0,2048}")
+# "ytsearch5:", "ytsearchdate:", "scsearchall:" - Suchpräfixe von yt-dlp; dahinter steht die Suchanfrage
+_LOG_VIDEO_QUERY_RE = re.compile(r"\?v=[A-Za-z0-9_-]{11}[.,;:!)]{0,2}")
+_LOG_SEARCH_PREFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])((?:(?:yt|ytm|sc|gv|yv|nico|bili)search(?:date)?(?:[0-9]{1,4}|all)?"
+    r"|[a-z]{2,12}search(?:date)?(?:[0-9]{1,4}|all)):)(?!//)")
+_LOG_AUTH_SCHEME_RE = re.compile(r"(?i)\b(SAPISID(?:1P|3P)?HASH|Bearer|Basic)[ \t]{1,8}[^\s'\",;\[]{1,2048}")
+_LOG_IDENT_RE = re.compile(r"[A-Za-z0-9_-]+")
+# Cookie-Kopfzeile ohne Schlüsselwort davor: "a=1; b=2; c=3" (beginnt nur am Anfang eines Abschnitts)
+_LOG_COOKIE_RUN_RE = re.compile(
+    r"(?<![^\s;])[^\s;=]{1,64}=[^\s;]{0,1024};[ \t]{0,4}[^\s;=]{1,64}=[^\s;]{0,1024}(?:;[ \t]{0,4}[^\s;]{0,1024}){0,256}")
 _LOG_UUID_RE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])")
-_LOG_HEX_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{32,}(?![0-9A-Za-z])")
-# Base64 mit "/" (z. B. SAPISID-Werte): nicht mitten in einem Pfad beginnen
-_LOG_BASE64_RE = re.compile(
-    r"(?<![A-Za-z0-9+/._~-])(?=[A-Za-z0-9+/]*[0-9])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z])"
-    r"[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}"
-)
-# Lange, zufällig aussehende Zeichenketten (Ziffer + Klein- + Großbuchstabe, ab 24 Zeichen)
-_LOG_OPAQUE_RE = re.compile(
-    r"(?<![A-Za-z0-9_+-])(?=[A-Za-z0-9_+-]*[0-9])(?=[A-Za-z0-9_+-]*[a-z])(?=[A-Za-z0-9_+-]*[A-Z])"
-    r"[A-Za-z0-9_+-]{24,}={0,2}"
-)
-_LOG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{32,}(?![A-Za-z0-9])")
-_LOG_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_LOG_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LOG_OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9_+/.-]+")
+_LOG_OPAQUE_SPLIT_RE = re.compile(r"([./])")
+_LOG_WORD_RE = re.compile(r"PyQt|Qt|Py(?=[A-Z])|DBus|[A-Z]?[a-z]{2,}|[A-Z]{3,}")
+_LOG_HEX_ADDRESS_RE = re.compile(r"0[xX][0-9a-fA-F]{1,16}")
+_LOG_PADDING_RE = re.compile(r"(\[geschwärzt\])={1,2}")
+_LOG_USERINFO_RE = re.compile(r"(?<![\w.%+~-])[\w.%+~-]{1,64}:[^\s@/:'\"\[\]]{1,128}@(?=[\w\[])")
+_LOG_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
+_LOG_IPV4_RE = re.compile(r"(?<![\w.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?![\w]|\.[0-9])")
+_LOG_IPV6_RE = re.compile(r"(?<![\w:.])[0-9A-Fa-f:]{3,45}(?![\w:])")
+_LOG_VERSION_CONTEXT_RE = re.compile(r"(?i)(?:version|ver\.?|qt|python|pyqt[0-9]?|yt-dlp|ytmusicapi|windows|kernel)[ :=]{1,3}\Z")
+_LOG_LONG_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])[0-9]{17,20}(?![A-Za-z0-9])")
+_LOG_POSIX_HOME_RE = re.compile(r"(?<![\w.-])(/home/|/Users/)(?!\[Benutzer\])[^/\s'\":]{1,64}")
+_LOG_WINDOWS_HOME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([A-Za-z]:[\\/]{1,2}Users[\\/]{1,2})(?!\[Benutzer\])"
+    r"(?:[^\\/\r\n'\":*?<>|]{1,64}(?=[\\/])|[^\\/\s'\":*?<>|]{1,64})")
+_LOG_HANDLE_RE = re.compile(r"(?<![\w@.])@[\w.-]{3,30}")
+_LOG_QUOTED_RE = re.compile(r"(?<![\w\\])(['\"])((?:(?!\1)[^\\\n]|\\.){0,300})\1(?!\w)")
+_LOG_SAFE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,59}(?:\.[A-Za-z_][A-Za-z0-9_]{0,59}){0,5}")
+_LOG_SAFE_NUMBER_RE = re.compile(r"[-+]?[0-9]{1,12}(?:\.[0-9]{1,6})?")
+_LOG_BRACKET_TAG_RE = re.compile(r"\[[^\[\]{}'\"\n]{1,24}\]")
+_LOG_EXC_LINE_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.]{0,100})(?:: (.*))?")
+# Steuersequenzen eines Terminals (CSI, OSC samt Inhalt, Zeichensatzwahl, Einzelbefehle) - auch in der 8-Bit-Form
+_LOG_ANSI_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-9;:<=>?]{0,32}[ -/]{0,4}[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\n]{0,512}(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[()*+][0-9A-Za-z]|\x1b[=>78cDEHMNOZ]")
+# Unsichtbare Formatzeichen (weicher Trennstrich, Breite null, Schreibrichtung): Sie könnten
+# ein Geheimnis in Stücke teilen, die keine Regel mehr erkennt, oder die Anzeige umkehren.
+_LOG_FORMAT_CHARS_RE = re.compile("[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
+_LOG_NONPRINTABLE_RE = re.compile(r"[^ -~]")
+_LOG_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+# Schlüsselnamen werden vor dem Vergleich kleingeschrieben und von "_" und "-" befreit:
+# access_token, accessToken und Access-Token sind derselbe Schlüssel.
+_LOG_HEADER_KEYS = frozenset({
+    "authorization", "proxyauthorization", "cookie", "setcookie", "xgoogvisitorid", "xyoutubeidentitytoken",
+    "xgoogpageid"})
+_LOG_STRONG_PARTS = (
+    "token", "secret", "passwor", "passwd", "passphrase", "nonce", "signature", "apikey", "visitordata", "visitorid",
+    "credential", "apisid", "logininfo", "privatekey", "sessionkey", "authkey")
+_LOG_COOKIE_KEYS = frozenset({
+    "ysc", "sig", "lsig", "visitorinfo1live", "visitorprivacymetadata", "pref", "socs", "consent", "nid", "aec"})
+_LOG_WEAK_KEYS = frozenset({"code", "key", "auth", "authcode", "otp", "pin", "challenge", "verifier", "codeverifier"})
+_LOG_PII_KEYS = frozenset({
+    "username", "globalname", "displayname", "nickname", "nick", "email", "mail", "phone", "accountname",
+    "channelhandle", "handle", "firstname", "lastname", "fullname", "givenname", "familyname", "user",
+    "discriminator"})
+# Nur als Schlüssel in Anführungszeichen (dict-/JSON-Darstellungen von Server-Antworten)
+_LOG_PII_QUOTED_KEYS = frozenset({
+    "title", "name", "artist", "artists", "album", "author", "uploader", "channel", "description", "query", "q",
+    "searchquery", "playlist", "text", "label", "subtitle", "byline", "owner"})
+_LOG_VALUE_CONNECTORS = ("is ", "was ", "ist ", "war ", "lautet ", "value ", "wert ")
+_LOG_BARE_VALUE_END = frozenset(" \t\r\n;,&'\"})]>")
+_LOG_COOKIE_VALUE_END = frozenset(" \t\r\n;'\"")       # Cookie-Werte enthalten "&", "," und Klammern
+_LOG_PLAIN_VALUES = frozenset({"none", "null", "true", "false", "nil", "undefined", "unknown", "unbekannt"})
+# Ausnahmen, deren Text Bezeichner in Anführungszeichen nennt ('NoneType', 'keyring'), keine Inhalte
+_LOG_IDENTIFIER_EXCEPTIONS = frozenset({
+    "AttributeError", "TypeError", "NameError", "ImportError", "ModuleNotFoundError", "UnboundLocalError",
+    "NotImplementedError"})
+_LOG_TRACEBACK_FIXED_LINES = (
+    "Traceback (most recent call last):", "Stack (most recent call last):",
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:")
+
+
+def _log_key_tier(name):
+    """Ordnet einen Schlüsselnamen ein: header, strong, cookie, weak, pii, pii_quoted oder None."""
+    if len(name) > 64:
+        return None
+    lowered = name.lower()
+    key = lowered.replace("_", "").replace("-", "")
+    if len(key) < 1 or key.isdigit():
+        return None
+    if key in _LOG_HEADER_KEYS:
+        return "header"
+    if lowered.startswith(("__secure-", "__host-")):
+        return "cookie"
+    for part in _LOG_STRONG_PARTS:
+        if part in key:
+            return "strong"
+    if key in _LOG_COOKIE_KEYS or key.endswith(("sid", "sidcc", "sidts")):
+        return "cookie"
+    if key in _LOG_WEAK_KEYS:
+        return "weak"
+    if key in _LOG_PII_KEYS:
+        return "pii"
+    if key in _LOG_PII_QUOTED_KEYS:
+        return "pii_quoted"
+    return None
+
+
+_log_key_tiers: dict[str, str | None] = {}
+
+
+def _log_cached_key_tier(name):
+    try:
+        return _log_key_tiers[name]
+    except KeyError:
+        if len(_log_key_tiers) > 4096:
+            _log_key_tiers.clear()
+        tier = _log_key_tiers[name] = _log_key_tier(name)
+        return tier
+
+
+def _log_line_end(text, start):
+    end = text.find("\n", start)
+    return len(text) if end < 0 else end
+
+
+def _log_value_end(text, start, to_line_end=False, stops=None):
+    """Ende des Werts, der bei `start` beginnt: (Index, reicht bis zum Zeilenende).
+
+    Von Hand statt per Muster: Ein Wert in Anführungszeichen mit Rückstrichen ist
+    für `re` die klassische Falle (exponentielle Laufzeit bei fehlendem Abschluss).
+    Fehlt das schließende Anführungszeichen, gilt der Rest der Zeile als Wert.
+    """
+    n = len(text)
+    pos = start
+    if pos < n and text[pos] in "bB" and pos + 1 < n and text[pos + 1] in "\"'":
+        pos += 1                                    # b'…' (bytes-Darstellung)
+    quote = ""
+    if text.startswith(('\\"', "\\'"), pos):
+        quote = text[pos:pos + 2]                   # \"…\" (JSON innerhalb einer Zeichenkette)
+    elif pos < n and text[pos] in "\"'":
+        quote = text[pos]
+    if quote:
+        i = pos + len(quote)
+        limit = min(n, i + LOG_CHUNK_LEN)
+        while i < limit:
+            ch = text[i]
+            if ch == "\n":
+                break
+            if len(quote) == 2:
+                if text.startswith(quote, i):
+                    return i + 2, False
+            elif ch == "\\":
+                i += 2
+                continue
+            elif ch == quote:
+                return i + 1, False
+            i += 1
+        end = _log_line_end(text, start)
+        return end, True
+    if to_line_end:
+        return _log_line_end(text, start), True
+    i = start
+    limit = min(n, start + LOG_TOKEN_MAX_LEN)
+    stops = _LOG_BARE_VALUE_END if stops is None else stops
+    while i < limit and text[i] not in stops:
+        if text[i] == "[":
+            # Eine bereits eingesetzte Marke ("[Benutzer]") gehört als Ganzes zum Wert
+            marker = next((m for m in _LOG_MARKERS if text.startswith(m, i)), "")
+            i += max(1, len(marker))
+            continue
+        i += 1
+    return i, False
+
+
+def _log_separator(text, pos):
+    """Trenner nach einem Schlüsselnamen: (Beginn des Werts, "eq" | "ws") oder None."""
+    n = len(text)
+    i = pos
+    quoted = False
+    if text.startswith(('\\"', "\\'"), i):
+        i += 2
+        quoted = True
+    elif i < n and text[i] in "\"'":
+        i += 1
+        quoted = True
+    j = i
+    while j < n and j - i < 8 and text[j] in " \t":
+        j += 1
+    if j < n and text[j] in ":=":
+        j += 1
+        k = j
+        while k < n and k - j < 8 and text[k] in " \t":
+            k += 1
+        return k, "eq"
+    if j > i and not quoted:
+        for connector in _LOG_VALUE_CONNECTORS:
+            if text.startswith(connector, j):
+                j += len(connector)
+                break
+        return j, "ws"
+    return None
+
+
+def _log_looks_random(value):
+    """Für "token <wert>" ohne Trennzeichen: sieht das nächste Wort wie ein Wert aus (nicht wie Prosa)?"""
+    core = value.strip("\"'")
+    if len(core) < 4:
+        return False
+    if any(ch.isdigit() for ch in core) or len(core) >= 16:
+        return True
+    letters = [ch for ch in core if ch.isalpha()]
+    return len(letters) >= 8 and _log_word_coverage(core, len(letters)) < 0.5
+
+
+def _redact_key_values(text):
+    """Schwärzt Werte hinter Schlüsselnamen (Kopfzeilen, Tokens, Cookies, Kontodaten).
+
+    Liefert (Text, offen): `offen` meldet, dass die letzte Schwärzung bis zum Ende
+    des Textes reichte, ohne dass die Zeile dort endete (siehe redact_log_text).
+    """
+    out = []
+    last = 0
+    pos = 0
+    n = len(text)
+    open_end = False
+    while pos < n:
+        match = _LOG_IDENT_RE.search(text, pos)
+        if match is None:
+            break
+        pos = match.end()
+        tier = _log_cached_key_tier(match.group())
+        if tier is None:
+            continue
+        separator = _log_separator(text, pos)
+        if separator is None:
+            continue
+        start, kind = separator
+        if start >= n or text.startswith((LOG_REDACTED, LOG_MASKED), start):
+            continue
+        key_quoted = match.start() > 0 and text[match.start() - 1] in "\"'"
+        if kind == "ws" and (tier not in ("strong", "pii") or (tier == "pii" and len(match.group()) < 8)):
+            continue
+        if tier == "pii_quoted" and not key_quoted:
+            continue
+        if text[start] in "{[(" and tier != "header":
+            continue                    # verschachtelte Struktur: deren Schlüssel werden einzeln geprüft
+        if tier == "pii" and kind == "ws":
+            # "accountName Max Mustermann": bis zum nächsten Satzzeichen
+            end = start
+            limit = min(n, start + 80)
+            while end < limit and text[end] not in ".;,:\n()[]{}":
+                end += 1
+            to_line_end = False
+        else:
+            end, to_line_end = _log_value_end(text, start, to_line_end=tier == "header",
+                                              stops=_LOG_COOKIE_VALUE_END if tier == "cookie" else None)
+        value = text[start:end]
+        if not value.strip():
+            continue
+        if kind == "ws" and tier == "strong" and not _log_looks_random(value):
+            continue
+        bare = value.strip("\"'").lower()
+        if tier in ("weak", "pii", "pii_quoted") and bare in _LOG_PLAIN_VALUES:
+            continue
+        if tier == "weak":
+            digits = sum(ch.isdigit() for ch in bare)
+            if not digits or (bare.isdigit() and digits <= 5):
+                continue                # "code=403", "key=Space": kein Geheimnis
+        out.append(text[last:start])
+        out.append(LOG_MASKED if tier in ("pii", "pii_quoted") else LOG_REDACTED)
+        last = pos = end
+        open_end = to_line_end and end >= n
+    if not out:
+        return text, False
+    out.append(text[last:])
+    return "".join(out), open_end
 
 
 def _redact_log_url(match):
@@ -328,6 +632,13 @@ def _redact_log_url(match):
     if bare_host == "googlevideo.com" or bare_host.endswith(".googlevideo.com"):
         # Medien-URLs tragen ihre Signatur teils im Pfad
         path, tail = ("/…" if path or tail else ""), ""
+    elif path.count("/") > 2:
+        # ".../signature/<wert>/ip/<wert>": Wert-Abschnitte hinter sprechenden Namen entfernen
+        segments = path.split("/")
+        for i in range(1, len(segments)):
+            if segments[i - 1].lower() in _LOG_URL_SECRET_SEGMENTS and segments[i]:
+                segments[i] = "…"
+        path = "/".join(segments)
     if tail:
         # Die Video-ID ist kein Geheimnis und für die Fehlersuche der wichtigste Teil
         video = _LOG_URL_VIDEO_RE.search(tail) if _is_youtube_domain(bare_host) or bare_host == "youtu.be" else None
@@ -335,17 +646,147 @@ def _redact_log_url(match):
     return f"{scheme}://{host}{path}{tail}{trailing}"
 
 
-def _redact_secret_value(match):
-    if match.group("val").startswith(LOG_REDACTED[:-1]):
-        return match.group(0)       # bereits geschwärzt
-    return match.group("key") + LOG_REDACTED
-
-
 def _redact_cookie_run(match):
-    return _LOG_COOKIE_PAIR_RE.sub(lambda pair: f"{pair.group(1)}={LOG_REDACTED}", match.group(0))
+    parts = []
+    for segment in match.group(0).split(";"):
+        name, eq, value = segment.partition("=")
+        if eq and value and not value.startswith((LOG_REDACTED, LOG_MASKED)):
+            segment = f"{name}={LOG_REDACTED}"
+        parts.append(segment)
+    return ";".join(parts)
 
 
-_log_home_cache: dict[str, list[str]] = {}
+def _log_word_coverage(text, letters):
+    """Anteil der Buchstaben, die in wortartigen Läufen stehen ("YoutubeDL" ~1, "hJ8kLmN0" ~0)."""
+    if not letters:
+        return 1.0
+    return sum(len(word) for word in _LOG_WORD_RE.findall(text)) / letters
+
+
+def _log_is_opaque(atom):
+    """Sieht ein Abschnitt aus [A-Za-z0-9_+-] nach einem Zufallswert aus (Token, Cookie, Hash)?
+
+    Video-IDs (11 Zeichen) bleiben lesbar, ebenso Wörter, Modul- und Dateinamen,
+    Versionen und Speicheradressen. Ab 12 Zeichen entscheidet, ob die Buchstaben
+    Wörter bilden; die alten, strengeren Grenzen (24/32 Zeichen) gelten unabhängig davon.
+    """
+    core = atom.strip("_-+")
+    n = len(core)
+    if n < 12 or _LOG_HEX_ADDRESS_RE.fullmatch(core):
+        return False
+    digits = lower = upper = 0
+    for ch in core:
+        if ch.isdigit():
+            digits += 1
+        elif ch.islower():
+            lower += 1
+        elif ch.isupper():
+            upper += 1
+    letters = lower + upper
+    for piece in re.split(r"[_+-]", core) if n >= 32 else ():
+        if len(piece) >= 32 and (not piece.isalpha() or all(ch in "abcdefABCDEF" for ch in piece)):
+            return True                 # Hex-Hashes und lange Kennungen, auch als "a_<hash>"
+    if n >= 24 and digits and lower and upper:
+        return True
+    if letters < 6:
+        return False                    # Zahlen, Zeitstempel
+    if digits >= 4 and n >= 16 and letters == sum(ch in "abcdefABCDEF" for ch in core):
+        return True                     # kürzere Hex-Werte ("cafe…" zählt sonst als Wort)
+    coverage = _log_word_coverage(core, letters)
+    if digits:
+        return coverage < 0.5
+    return bool(lower and upper) and n >= 16 and coverage < 0.34
+
+
+def _log_is_natural(part):
+    letters = sum(ch.isalpha() for ch in part)
+    return letters >= 3 and _log_word_coverage(part, letters) >= 0.75
+
+
+def _redact_opaque_run(match):
+    run = match.group(0)
+    if len(run) < 12:
+        return run
+    pieces = _LOG_OPAQUE_SPLIT_RE.split(run)        # Abschnitt, Trenner, Abschnitt, …
+    parts = pieces[0::2]
+    marks = [_log_is_opaque(part) for part in parts]
+    text = match.string
+    before = text[match.start() - 1] if match.start() else ""
+    # Base64 mit "/" (SAPISID: "<16 Zeichen>/<17 Zeichen>"), sofern es kein Pfad ist
+    i = 0
+    while i < len(parts):
+        j = i
+        while 2 * j + 1 < len(pieces) and pieces[2 * j + 1] == "/":
+            j += 1
+        if j > i:
+            group = parts[i:j + 1]
+            joined = "".join(group)
+            prev = before if i == 0 else pieces[2 * i - 1]
+            path_like = not group[0] or prev in ("/", ".", "~", "\\") or "" in group[1:-1] or any(
+                _log_is_natural(part) for part in group)
+            if not path_like and len(joined) >= 12:
+                has_all = (any(ch.isdigit() for ch in joined) and any(ch.islower() for ch in joined)
+                           and any(ch.isupper() for ch in joined))
+                letters = sum(ch.isalpha() for ch in joined)
+                if has_all and (len(joined) >= 24 or (len(group) <= 3 and _log_word_coverage(joined, letters) < 0.5)):
+                    for k in range(i, j + 1):
+                        marks[k] = True
+        i = j + 1
+    if not any(marks):
+        return run
+    # "<zufall>.GaBcDe.<zufall>" (Discord-Token): kurze, nicht wortartige Nachbarn gehören dazu
+    for i, part in enumerate(parts):
+        if marks[i] or len(part) < 4 or not any(ch.isalpha() for ch in part) or _log_is_natural(part):
+            continue
+        neighbours = [k for k in (i - 1, i + 1) if 0 <= k < len(parts) and pieces[2 * min(i, k) + 1] == "."]
+        if any(marks[k] and _log_is_opaque(parts[k]) for k in neighbours):
+            marks[i] = True
+    out = []
+    previous_marked = False
+    for i, part in enumerate(parts):
+        separator = pieces[2 * i - 1] if i else ""
+        if marks[i]:
+            if not previous_marked:
+                out.append(separator)
+                out.append(LOG_REDACTED)
+        else:
+            out.append(separator)
+            out.append(part)
+        previous_marked = marks[i]
+    return "".join(out)
+
+
+def _redact_ipv4(match):
+    text = match.group(0)
+    octets = text.split(".")
+    if any(int(octet) > 255 for octet in octets) or octets[0] in ("127", "0"):
+        return text                     # keine Adresse bzw. nur der eigene Rechner
+    if _LOG_VERSION_CONTEXT_RE.search(match.string, max(0, match.start() - 16), match.start()):
+        return text                     # "Version 6.8.1.0"
+    return "[IP]"
+
+
+def _redact_ipv6(match):
+    text = match.group(0)
+    if text.count(":") < 2 or text in ("::", "::1"):
+        return text
+    groups = text.split(":")
+    if len(groups) == 6 and all(len(group) == 2 for group in groups):
+        return "[IP]"                   # Hardware-Adresse einer Netzwerkkarte
+    if "::" not in text and len(groups) != 8:
+        return text                     # Uhrzeiten ("23:59:59"), C++-Namensräume
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return text
+    return "[IP]"
+
+
+class _LogHome:
+    """Schreibweisen des Home-Verzeichnisses (auch mit aufgelösten Symlinks) als fertiges Muster."""
+
+    home: str | None = None
+    pattern: re.Pattern[str] | None = None
 
 
 def _log_home_dirs():
@@ -354,64 +795,395 @@ def _log_home_dirs():
         home = os.path.expanduser("~")
     except Exception:
         return []
-    cached = _log_home_cache.get(home)
-    if cached is None:
-        homes = {home}
-        try:
-            homes.add(os.path.realpath(home))
-        except Exception:
-            pass
-        # Sehr kurze Pfade ("/", "C:\\") würden jeden Pfad verstümmeln
-        cached = sorted((h.rstrip("/\\") for h in homes if len(h.rstrip("/\\")) >= 4 and h != "~"), key=len, reverse=True)
-        _log_home_cache.clear()
-        _log_home_cache[home] = cached
-    return cached
+    homes = {home}
+    try:
+        homes.add(os.path.realpath(home))
+    except Exception:
+        pass
+    # Sehr kurze Pfade ("/", "C:\\") würden jeden Pfad verstümmeln
+    return sorted((h.rstrip("/\\") for h in homes if len(h.rstrip("/\\")) >= 4 and h != "~"), key=len, reverse=True)
 
 
-def redact_log_text(text):
-    """Entfernt Geheimnisse und persönliche Pfade aus einem Protokolltext.
+def _log_home_pattern():
+    try:
+        home = os.path.expanduser("~")
+    except Exception:
+        return None
+    if _LogHome.home != home:
+        dirs = _log_home_dirs()
+        flags = re.IGNORECASE if sys.platform == "win32" else 0
+        _LogHome.pattern = re.compile(
+            "(?:" + "|".join(re.escape(d) for d in dirs) + r")(?![A-Za-z0-9_.-])", flags) if dirs else None
+        _LogHome.home = home
+    return _LogHome.pattern
 
-    Die Regeln sind bewusst großzügig: lieber wird ein harmloser Wert zu viel
-    geschwärzt als ein Cookie zu wenig. Mehrfaches Anwenden ändert nichts mehr.
+
+def _redact_core(text):
+    """Alle Regeln für einen Abschnitt von höchstens LOG_CHUNK_LEN Zeichen; liefert (Text, offen)."""
+    open_end = False
+    match = _LOG_SEARCH_PREFIX_RE.search(text)
+    if match is not None:
+        # yt-dlp wiederholt die Suchanfrage hinter "ytsearch5:": ab dort entfällt jede betroffene Zeile
+        out = []
+        last = 0
+        while match is not None:
+            end = _log_line_end(text, match.end())
+            out.append(text[last:match.end()])
+            if text[match.end():end].strip() not in ("", LOG_MASKED):
+                out.append(LOG_MASKED)
+                open_end = end >= len(text)
+            else:
+                out.append(text[match.end():end])
+            last = end
+            match = _LOG_SEARCH_PREFIX_RE.search(text, end)
+        out.append(text[last:])
+        text = "".join(out)
+    home = _log_home_pattern()
+    if home is not None:
+        text = home.sub("~", text)
+    text = _LOG_POSIX_HOME_RE.sub(r"\1[Benutzer]", text)
+    text = _LOG_WINDOWS_HOME_RE.sub(r"\1[Benutzer]", text)
+    text = _LOG_URL_RE.sub(_redact_log_url, text)
+    # Abfrage-Teil ohne Schema davor ("/youtubei/v1/browse?alt=json&key=…"); "?v=<Video-ID>" bleibt
+    text = _LOG_QUERY_RE.sub(lambda m: m.group(0) if _LOG_VIDEO_QUERY_RE.fullmatch(m.group(0)) else "?…", text)
+    # Zugangsdaten und Adressen vor den Schlüssel- und Zufallswert-Regeln: sonst verschluckt eine
+    # davon den Benutzernamen und "…:passwort@host" bliebe ohne erkennbaren Anfang stehen
+    text = _LOG_USERINFO_RE.sub(LOG_REDACTED + "@", text)
+    text = _LOG_EMAIL_RE.sub("[E-Mail]", text)
+    text, open_values = _redact_key_values(text)
+    open_end = open_end or open_values
+    text = _LOG_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {LOG_REDACTED}", text)
+    text = _LOG_COOKIE_RUN_RE.sub(_redact_cookie_run, text)
+    text = _LOG_UUID_RE.sub(LOG_REDACTED, text)
+    text = _LOG_OPAQUE_RUN_RE.sub(_redact_opaque_run, text)
+    text = _LOG_PADDING_RE.sub(r"\1", text)
+    text = _LOG_LONG_NUMBER_RE.sub("[ID]", text)
+    text = _LOG_IPV4_RE.sub(_redact_ipv4, text)
+    text = _LOG_IPV6_RE.sub(_redact_ipv6, text)
+    return text, open_end
+
+
+def _log_marker_count(text):
+    return sum(text.count(marker) for marker in _LOG_MARKERS)
+
+
+def _redact_percent_encoded(text):
+    """Prüft Wörter mit %XX zusätzlich in dekodierter Form ("SAPISID%3D…", "%2F" in Base64)."""
+    out = []
+    last = 0
+    for match in re.finditer(r"\S+", text):
+        token = match.group(0)
+        if "%" not in token or len(token) > LOG_TOKEN_MAX_LEN:
+            continue
+        decoded = token
+        for _ in range(2):              # auch doppelt kodiert ("%253D")
+            try:
+                step = urllib.parse.unquote(decoded, errors="replace")
+            except Exception:
+                break
+            if step == decoded:
+                break
+            decoded = step
+        if decoded == token:
+            continue
+        plain = _redact_core(token)[0]
+        revealed = _redact_core(decoded)[0]
+        if _log_marker_count(revealed) > _log_marker_count(plain):
+            out.append(text[last:match.start()])
+            out.append(revealed)
+            last = match.end()
+    if not out:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _log_precut(text, limit):
+    """Kürzt auf höchstens `limit` Zeichen, ohne ein Wort zu zerteilen: (Text, gekürzt).
+
+    Ein an der Grenze zerschnittenes Token würde von keiner Regel mehr erkannt und
+    bliebe als Anfangsstück stehen - deshalb fällt das angeschnittene Wort ganz weg.
     """
+    if len(text) <= limit:
+        return text, False
+    head = text[:limit + 1]
+    i = len(head) - 1
+    while i >= 0 and not head[i].isspace():
+        i -= 1
+    return (head[:i] if i >= 0 else LOG_REDACTED), True
+
+
+def _log_chunks(text):
+    """Zerlegt in Abschnitte von höchstens LOG_CHUNK_LEN Zeichen, bevorzugt an Zeilenenden.
+
+    Sonst an Leerraum, vor dem kein Trennzeichen steht ("a=1; b=2" bleibt zusammen).
+    Wörter sind hier höchstens LOG_TOKEN_MAX_LEN lang, es gibt also immer eine Stelle.
+    """
+    n = len(text)
+    start = 0
+    while n - start > LOG_CHUNK_LEN:
+        window_end = start + LOG_CHUNK_LEN
+        cut = text.rfind("\n", start + LOG_CHUNK_LEN // 2, window_end)
+        if cut < 0:
+            fallback = -1
+            i = window_end - 1
+            floor = start + LOG_CHUNK_LEN // 4
+            while i > floor:
+                if text[i].isspace():
+                    if fallback < 0:
+                        fallback = i
+                    if text[i - 1] not in ";:=,& \t":
+                        cut = i
+                        break
+                i -= 1
+            if cut < 0:
+                cut = fallback if fallback >= 0 else window_end - 1
+        yield text[start:cut + 1]
+        start = cut + 1
+    if start < n:
+        yield text[start:]
+
+
+def _log_escape_char(match):
+    ch = match.group(0)
+    if ch.isprintable():
+        return ch
+    named = _LOG_ESCAPES.get(ch)
+    if named:
+        return named
+    code = ord(ch)
+    return f"\\x{code:02x}" if code < 0x100 else (f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
+
+
+def _log_escape(text, keep_newlines):
+    """Macht jedes nicht druckbare Zeichen sichtbar (Steuerzeichen, C1, Zeilentrenner, Schreibrichtung)."""
+    if text.isprintable():
+        return text
+    if keep_newlines:
+        return "\n".join(_LOG_NONPRINTABLE_RE.sub(_log_escape_char, line) for line in text.split("\n"))
+    return _LOG_NONPRINTABLE_RE.sub(_log_escape_char, text)
+
+
+def _redact_log_text(text, keep_newlines=True, limit=None):
+    limit = LOG_TEXT_MAX_LEN if limit is None else limit
     if not isinstance(text, str):
         text = str(text)
     if not text:
         return text
-    if len(text) > LOG_TEXT_MAX_LEN:
-        text = text[:LOG_TEXT_MAX_LEN] + " … [gekürzt]"
-    text = _LOG_ANSI_RE.sub("", text)
-    for home in _log_home_dirs():
-        flags = re.IGNORECASE if sys.platform == "win32" else 0
-        text = re.sub(re.escape(home) + r"(?![A-Za-z0-9_.-])", lambda _m: "~", text, flags=flags)
-    text = _LOG_URL_RE.sub(_redact_log_url, text)
-    text = _LOG_HEADER_RE.sub(lambda m: m.group("key") + LOG_REDACTED, text)
-    text = _LOG_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {LOG_REDACTED}", text)
-    text = _LOG_SECRET_KEY_RE.sub(_redact_secret_value, text)
-    text = _LOG_COOKIE_RUN_RE.sub(_redact_cookie_run, text)
-    for pattern in (_LOG_DISCORD_TOKEN_RE, _LOG_UUID_RE, _LOG_HEX_RE, _LOG_BASE64_RE, _LOG_OPAQUE_RE, _LOG_ALNUM_RE):
-        text = pattern.sub(LOG_REDACTED, text)
-    return _LOG_EMAIL_RE.sub("[E-Mail]", text)
+    text, cut = _log_precut(text, limit)
+    if not text.isascii() or "\x1b" in text:
+        text = _LOG_ANSI_RE.sub("", text)
+        text = _LOG_FORMAT_CHARS_RE.sub("", text)
+    if len(text) > LOG_TOKEN_MAX_LEN:
+        # Ein "Wort" dieser Länge ist nie eine lesbare Diagnose - und kein Muster soll es ansehen müssen
+        text = re.sub(r"\S+", lambda m: LOG_REDACTED if len(m.group(0)) > LOG_TOKEN_MAX_LEN else m.group(0), text)
+    out = []
+    skip_line = False
+    for chunk in _log_chunks(text):
+        if skip_line:
+            # Die vorige Schwärzung reichte "bis zum Zeilenende", die Zeile geht hier weiter
+            end = chunk.find("\n")
+            if end < 0:
+                continue
+            chunk = chunk[end:]
+        if "%" in chunk:
+            chunk = _redact_percent_encoded(chunk)
+        redacted, open_end = _redact_core(chunk)
+        skip_line = open_end and not chunk.endswith("\n")
+        out.append(redacted)
+    text = _log_escape("".join(out), keep_newlines)
+    if cut or len(text) > limit:
+        room = max(0, limit - len(LOG_TRUNCATED))
+        if len(text) > room:
+            text = text[:room]
+        text += LOG_TRUNCATED
+    return text
+
+
+def redact_log_text(text):
+    """Entfernt Geheimnisse und persönliche Angaben aus einem Protokolltext, so gut es geht.
+
+    Die Regeln sind bewusst großzügig: lieber wird ein harmloser Wert zu viel
+    geschwärzt als ein Cookie zu wenig. Erst wird geschwärzt, dann gekürzt; nicht
+    druckbare Zeichen erscheinen als \\xNN. Mehrfaches Anwenden ändert nichts mehr.
+    Freier Text ohne erkennbare Form (ein Titel mitten im Satz) bleibt stehen -
+    deshalb geben Aufrufer solche Texte gar nicht erst ins Protokoll.
+    """
+    try:
+        return _redact_log_text(text)
+    except Exception as e:
+        # Ein Fehler in den Regeln darf weder die App stören noch Rohtext durchlassen
+        return f"{LOG_REDACTED} (Schwärzung fehlgeschlagen: {type(e).__name__})"
+
+
+def _log_quoted_is_safe(content, identifiers):
+    if not content or content.startswith(_LOG_MARKERS):
+        return True
+    if _LOG_SAFE_NUMBER_RE.fullmatch(content):
+        return True
+    if content.startswith(("~/", "~\\", "/", "./")) or (len(content) > 2 and content[1] == ":" and content[2] in "\\/"):
+        return True                     # Pfade (Home-Verzeichnis ist bereits ersetzt)
+    if _LOG_SAFE_IDENT_RE.fullmatch(content):
+        # dict-Schlüssel und Attributnamen ('videoId', 'runs'); Typnamen nur bei passenden Ausnahmen
+        return identifiers or not content[0].isupper()
+    return False
+
+
+def _mask_quoted(text, identifiers=False):
+    """Ersetzt den Inhalt von Zeichenketten in Fehlertexten durch […] (Titel, Kontonamen).
+
+    Stehen bleiben Bezeichner ('videoId'), Zahlen und Pfade. Apostrophe in Wörtern
+    ("you've") sind keine Anführungszeichen.
+    """
+    if "'" not in text and '"' not in text:
+        return text
+
+    def replace(match):
+        if _log_quoted_is_safe(match.group(2), identifiers):
+            return match.group(0)
+        return f"{match.group(1)}{LOG_MASKED}{match.group(1)}"
+
+    return _LOG_QUOTED_RE.sub(replace, text)
+
+
+def _log_excerpt(text, limit=None):
+    """Kurzer Auszug eines Fehlertexts: endet vor der ersten eingebetteten Datenstruktur.
+
+    ytmusicapi und yt-dlp hängen an ihre Fehlertexte die Darstellung ganzer
+    Server-Antworten an (Titel, Kontoname, Kanal). Alles ab der ersten "{" bzw. "["
+    entfällt; kurze Marken wie "[youtube]", "[Errno 2]" oder "[geschwärzt]" zählen nicht.
+    """
+    limit = LOG_EXC_MAX_LEN if limit is None else limit
+    cut = text.find("{")
+    cut = len(text) if cut < 0 else cut
+    pos = text.find("[")
+    while 0 <= pos < cut:
+        tag = _LOG_BRACKET_TAG_RE.match(text, pos)
+        if tag is None:
+            cut = pos
+            break
+        pos = text.find("[", tag.end())
+    shortened = cut < len(text)
+    text = text[:cut].rstrip()
+    if len(text) > limit - 1:
+        text, shortened = text[:limit - 1].rstrip(), True
+    return text + "…" if shortened and text else text
+
+
+def _log_exception_text(name, text, limit=None):
+    """Geschwärzter, einzeiliger Auszug eines Ausnahmetexts (Typname `name` entscheidet über Bezeichner)."""
+    text = _LOG_HANDLE_RE.sub("@" + LOG_MASKED, text)
+    return _log_excerpt(_mask_quoted(text, name.rpartition(".")[2] in _LOG_IDENTIFIER_EXCEPTIONS), limit)
+
+
+def _log_hide_pattern(private):
+    """Muster für einen zu verbergenden Text in allen Schreibweisen, in denen Bibliotheken ihn wiederholen.
+
+    Leerraum beliebiger Art und Länge (auch "+" und %20), Groß-/Kleinschreibung,
+    Prozent-Kodierung (quote/quote_plus) und \\x-/\\u-Darstellungen einzelner Zeichen.
+    """
+    words = private.split()
+    if not words or len(private.strip()) < 2:
+        return None
+    parts = []
+    for word in words[:40]:
+        chars = []
+        for ch in word[:200]:
+            forms = {re.escape(ch)}
+            for variant in {ch, ch.lower(), ch.upper()}:
+                raw = variant.encode("utf-8", "surrogatepass")
+                if not (variant.isascii() and variant.isalnum()):
+                    forms.add("".join(f"%{b:02X}" for b in raw))
+                    forms.add("".join(f"\\\\{{1,2}}x{b:02x}" for b in raw))
+                if not variant.isascii() and len(variant) == 1:
+                    forms.add(f"\\\\{{1,2}}u{ord(variant):04x}" if ord(variant) < 0x10000
+                              else f"\\\\{{1,2}}U{ord(variant):08x}")
+            chars.append(forms.pop() if len(forms) == 1 else "(?:" + "|".join(sorted(forms, key=len, reverse=True)) + ")")
+        parts.append("".join(chars))
+    try:
+        return re.compile(r"(?:\s|\+|%20|%09|%0A|%0D|\\[ntr]){1,16}".join(parts), re.IGNORECASE)
+    except re.error:
+        return None
 
 
 def log_exc(exc, hide=()):
-    """Einzeilige, geschwärzte Beschreibung einer Ausnahme für das Protokoll.
+    """Einzeilige, geschwärzte Kurzbeschreibung einer Ausnahme für das Protokoll.
 
-    `hide` nennt Texte, die zusätzlich entfernt werden (z. B. die Suchanfrage,
-    die yt-dlp in seinen Fehlertexten wiederholt).
+    Typname plus ein kurzer, streng bereinigter Auszug des Texts (siehe
+    _log_excerpt, _mask_quoted) - nie der volle Text einer Bibliothek. `hide`
+    nennt Texte, die zusätzlich entfernt werden (z. B. eine Suchanfrage).
     """
+    name = type(exc).__name__
     try:
-        text = " ".join(str(exc).split())
+        text = str(exc)
     except Exception:
         text = ""
-    for private in hide:
-        if isinstance(private, str) and len(private.strip()) >= 2:
-            text = re.sub(re.escape(private.strip()), lambda _m: "[…]", text, flags=re.IGNORECASE)
-    text = redact_log_text(text)
-    if len(text) > LOG_EXC_MAX_LEN:
-        text = text[:LOG_EXC_MAX_LEN - 1] + "…"
-    name = type(exc).__name__
+    try:
+        # Erst begrenzen (ohne ein Wort zu zerteilen), dann schwärzen: die Laufzeit hängt
+        # nie von der Länge eines fremden Fehlertexts ab.
+        text, _cut = _log_precut(text, LOG_EXC_INPUT_MAX_LEN)
+        text = unicodedata.normalize("NFC", " ".join(text.split()))
+        for private in hide:
+            if not isinstance(private, str):
+                continue
+            pattern = _log_hide_pattern(unicodedata.normalize("NFC", private))
+            if pattern is not None:
+                text = pattern.sub(LOG_MASKED, text)
+        text = _log_exception_text(name, _redact_log_text(text, keep_newlines=False))
+    except Exception:
+        text = ""
     return f"{name}: {text}" if text else name
+
+
+def log_exc_type(exc, patterns):
+    """Nur Typ und feste Einordnung einer Ausnahme - für Fehler, deren Text private Eingaben wiederholt.
+
+    `patterns` ist eine Folge (Bezeichnung, Teiltexte); die erste passende Bezeichnung
+    wird genannt. Vom Fehlertext selbst gelangt nichts ins Protokoll.
+    """
+    name = type(exc).__name__
+    try:
+        text = str(exc)[:LOG_EXC_INPUT_MAX_LEN].lower()
+    except Exception:
+        text = ""
+    status = re.search(r"http(?: error)?:? ([1-5][0-9]{2})\b", text)
+    for label, needles in patterns:
+        if any(needle in text for needle in needles):
+            return f"{name} ({label}{', HTTP ' + status.group(1) if status else ''})"
+    return f"{name} (HTTP {status.group(1)})" if status else f"{name} (ohne Einordnung)"
+
+
+def _redact_traceback(text):
+    """Schwärzt einen Traceback und kürzt die Texte der Ausnahmen darin auf bereinigte Auszüge.
+
+    Quelltextzeilen und Dateinamen bleiben (der Quelltext ist öffentlich); der Text
+    hinter "KeyError: " dagegen stammt aus Daten. Jede Zeile erhält ein Präfix, damit
+    ein mehrzeiliger Ausnahmetext keine vollständige Protokollzeile vortäuschen kann.
+    """
+    text = _redact_log_text(text, keep_newlines=True)
+    lines = []
+    in_message = False
+    message_lines = 0
+    for line in text.split("\n"):
+        if line.startswith(_LOG_TRACEBACK_FIXED_LINES) or not line.strip():
+            in_message = False
+        elif line.startswith("  File ") or (not in_message and line[:1] in (" ", "\t")):
+            in_message = False
+        elif in_message:
+            # Folgezeile eines mehrzeiligen Ausnahmetexts oder Notiz (add_note)
+            message_lines += 1
+            if message_lines > 3:
+                continue
+            line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
+        else:
+            match = _LOG_EXC_LINE_RE.fullmatch(line)
+            in_message, message_lines = True, 0
+            if match is not None and match.group(2) is not None:
+                line = f"{match.group(1)}: {_log_exception_text(match.group(1), match.group(2), LOG_EXC_MAX_LEN)}"
+            elif match is None:
+                line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
+        lines.append(LOG_TRACEBACK_PREFIX + line)
+    return "\n".join(lines)
 
 
 def log_id(value):
@@ -422,18 +1194,39 @@ def log_id(value):
 
 
 class RedactingFilter(logging.Filter):
-    """Schwärzt jede Meldung samt Traceback, bevor ein Handler sie zu sehen bekommt."""
+    """Schwärzt jede Meldung samt Traceback, bevor ein Handler sie zu sehen bekommt.
+
+    Der Filter hängt am Logger und an jedem Handler (für früh gepufferte Meldungen);
+    eine Markierung am Datensatz sorgt dafür, dass trotzdem nur einmal geschwärzt wird.
+    """
 
     _formatter = logging.Formatter()
 
+    @staticmethod
+    def _safe(function, text):
+        try:
+            return function(text)
+        except Exception as e:
+            return f"{LOG_REDACTED} (Schwärzung fehlgeschlagen: {type(e).__name__})"
+
+    @staticmethod
+    def _line(text):
+        # Zeilenumbrüche aus Fremdtexten könnten sonst gefälschte Protokollzeilen einschleusen
+        return _redact_log_text(text, keep_newlines=False)
+
     def filter(self, record):
+        if getattr(record, "yplayer_redacted", False):
+            return True
         try:
             message = record.getMessage()
         except Exception:
             message = str(record.msg)
-        # Zeilenumbrüche aus Fremdtexten könnten sonst gefälschte Protokollzeilen einschleusen
-        record.msg = redact_log_text(message).replace("\r", "\\r").replace("\n", "\\n")
+        record.msg = self._safe(self._line, message)
         record.args = None
+        # Auch der Thread-Name steht in jeder Zeile und kann von außen stammen
+        name = record.threadName
+        if isinstance(name, str) and not (name.isascii() and name.isprintable() and len(name) <= 48):
+            record.threadName = self._safe(self._line, name[:48])
         if record.exc_info and not record.exc_text:
             try:
                 record.exc_text = self._formatter.formatException(record.exc_info)
@@ -442,14 +1235,52 @@ class RedactingFilter(logging.Filter):
         # Das Ausnahmeobjekt selbst (mit womöglich geheimen Argumenten) nicht weiterreichen
         record.exc_info = None
         if record.exc_text:
-            record.exc_text = redact_log_text(record.exc_text)
+            record.exc_text = self._safe(_redact_traceback, record.exc_text)
         if record.stack_info:
-            record.stack_info = redact_log_text(record.stack_info)
+            record.stack_info = self._safe(_redact_traceback, record.stack_info)
+        record.yplayer_redacted = True
         return True
+
+
+def _eprint(message):
+    """Kurze Meldung auf stderr (Debug-Starter, Terminal) - geschwärzt wie das Protokoll.
+
+    Wer YPlayer-debug.bat benutzt, kopiert diese Ausgabe in einen Fehlerbericht. Ohne
+    Konsole (pythonw, gepackter Build) ist sys.stderr None; dann entfällt die Ausgabe.
+    """
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(f"[YPlayer] {RedactingFilter._safe(RedactingFilter._line, str(message))}\n")
+    except Exception:
+        pass
+
+
+def _eprint_traceback(exc_type, exc, tb, header=""):
+    """Ersatz für die Standardausgabe einer unbehandelten Ausnahme: derselbe Traceback, aber geschwärzt."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        stream.write(header + RedactingFilter._safe(_redact_traceback, text.rstrip("\n")) + "\n")
+    except Exception:
+        pass
 
 
 _REDACTING_FILTER = RedactingFilter()
 log.addFilter(_REDACTING_FILTER)
+
+
+def _clear_nonblocking(fd):
+    """Stellt einen mit O_NONBLOCK geöffneten Dateideskriptor wieder auf blockierend (nur POSIX)."""
+    # sys.platform, damit die Typprüfung den Zweig unter Windows ausblendet (dort gibt es kein O_NONBLOCK)
+    if sys.platform != "win32":
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            pass
 
 
 class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
@@ -465,12 +1296,18 @@ class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
         path = self.baseFilename
         if os.path.islink(path):
             raise OSError(f"{os.path.basename(path)} ist ein Symlink")
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        # O_NONBLOCK: Liegt dort eine FIFO, wartete open() sonst für immer auf einen Leser
+        # und der Programmstart hinge. Nach der Prüfung auf eine normale Datei wird es gelöscht.
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                 | nonblock)
         fd = os.open(path, flags, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{os.path.basename(path)} ist keine normale Datei")
+            if nonblock:
+                _clear_nonblocking(fd)
             # sys.platform zusätzlich, damit die Typprüfung den Zweig unter Windows ausblendet
             if sys.platform != "win32" and os.name == "posix":
                 if st.st_uid != os.geteuid() or st.st_nlink != 1:
@@ -537,7 +1374,11 @@ def _log_uncaught_exception(exc_type, exc, tb):
     except Exception:
         pass
     previous = _log_state["sys_hook"] or sys.__excepthook__
-    previous(exc_type, exc, tb)
+    if previous is sys.__excepthook__:
+        # Die Standardausgabe schriebe den Traceback ungeschwärzt auf stderr
+        _eprint_traceback(exc_type, exc, tb)
+    else:
+        previous(exc_type, exc, tb)
 
 
 def _log_uncaught_thread_exception(args):
@@ -549,7 +1390,13 @@ def _log_uncaught_thread_exception(args):
     except Exception:
         pass
     previous = _log_state["thread_hook"] or threading.__excepthook__
-    previous(args)
+    if previous is threading.__excepthook__:
+        if args.exc_type is not SystemExit:
+            name = getattr(args.thread, "name", None) or "?"
+            _eprint_traceback(args.exc_type, args.exc_value, args.exc_traceback,
+                              f"Exception in thread {RedactingFilter._safe(RedactingFilter._line, str(name)[:48])}:\n")
+    else:
+        previous(args)
 
 
 def _qt_message_to_log(msg_type, context, message):
@@ -559,6 +1406,10 @@ def _qt_message_to_log(msg_type, context, message):
     aus beliebigen Qt-Threads aufgerufen und darf deshalb nie eine Ausnahme werfen.
     """
     try:
+        # Qt nennt Dateien, URLs und Gerätenamen: wie jeden Fremdtext schwärzen, Zeichenketten maskieren
+        message = _mask_quoted(RedactingFilter._safe(RedactingFilter._line, str(message)), identifiers=True)
+        if len(message) > QT_LOG_MESSAGE_MAX_LEN:
+            message = message[:QT_LOG_MESSAGE_MAX_LEN - 1] + "…"
         if sys.stderr is not None:
             try:
                 sys.stderr.write(f"{message}\n")
@@ -721,10 +1572,10 @@ def _quarantine_corrupt_file(filepath, reason):
     try:
         os.replace(filepath, backup)
         _restrict_permissions(backup, 0o600)
-        print(f"[YPlayer] {filepath.name} ist beschädigt ({reason}); Sicherung unter {backup}", file=sys.stderr)
+        _eprint(f"{filepath.name} ist beschädigt; Sicherung unter {backup}")
         log.warning("%s ist beschädigt (%s); Sicherung unter %s", filepath.name, reason, backup.name)
     except OSError as e:
-        print(f"[YPlayer] {filepath.name} ist beschädigt ({reason}); Sicherung fehlgeschlagen: {e}", file=sys.stderr)
+        _eprint(f"{filepath.name} ist beschädigt; Sicherung fehlgeschlagen: {log_exc(e)}")
         log.warning("%s ist beschädigt (%s); Sicherung fehlgeschlagen: %s", filepath.name, reason, log_exc(e))
 
 
@@ -741,7 +1592,7 @@ def load_json(filepath, default_value):
         _quarantine_corrupt_file(filepath, str(e))
         return default_value
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Laden von {filepath.name}: {e}", file=sys.stderr)
+        _eprint(f"Fehler beim Laden von {filepath.name}: {log_exc(e)}")
         log.warning("Fehler beim Laden von %s: %s", filepath.name, log_exc(e))
         return default_value
     # Aufrufer verlassen sich darauf, dass der Typ zum Standardwert passt (Liste bzw. Dict)
@@ -771,7 +1622,7 @@ def save_json(filepath, data):
         os.replace(tmp_path, target)
         return True
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Speichern von {Path(filepath).name}: {e}", file=sys.stderr)
+        _eprint(f"Fehler beim Speichern von {Path(filepath).name}: {log_exc(e)}")
         log.warning("Fehler beim Speichern von %s: %s", Path(filepath).name, log_exc(e))
         if tmp_path:
             try:
@@ -831,7 +1682,7 @@ def clear_discord_session():
         if DISCORD_SESSION_FILE.exists():
             DISCORD_SESSION_FILE.unlink()
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Löschen der Discord-Sitzung: {e}")
+        _eprint(f"Fehler beim Löschen der Discord-Sitzung: {log_exc(e)}")
         log.warning("Fehler beim Löschen der Discord-Sitzung: %s", log_exc(e))
 
 
@@ -872,7 +1723,7 @@ def download_discord_avatar(user_id, avatar_hash):
     # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
     if data and _write_bytes_atomic(cache_path, data):
         return str(cache_path)
-    print("[YPlayer] Discord-Avatar Download fehlgeschlagen.")
+    _eprint("Discord-Avatar Download fehlgeschlagen.")
     log.debug("Discord-Avatar Download fehlgeschlagen")
     if cache_path.exists():
         return str(cache_path)
@@ -1119,15 +1970,31 @@ def _cookie_expiry_unix(cookie):
     return expires
 
 
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}")      # "token" nach RFC 6265/7230
+_COOKIE_VALUE_RE = re.compile(r"[\x21-\x3a\x3c-\x7e]{0,4096}")          # sichtbares ASCII ohne ";"
+
+
 def _is_safe_cookie(cookie):
-    """Abgelaufene Cookies und solche mit Steuer-/Trennzeichen (Header-Injection) verwerfen."""
-    name, value = cookie.name or "", cookie.value or ""
-    if not isinstance(name, str) or not isinstance(value, str) or not name:
+    """Abgelaufene Cookies und solche mit unzulässigen Zeichen verwerfen.
+
+    Der Name muss ein Token nach RFC 6265 sein, der Wert aus sichtbaren ASCII-Zeichen
+    ohne ";" bestehen. Das schließt Header-Injection (CR, LF, NUL) aus, ebenso Tab und
+    andere Steuerzeichen - und alles außerhalb von Latin-1: Ein "€" im Wert ließe
+    http.client sonst erst beim Senden mit UnicodeEncodeError scheitern, also bei jeder
+    Anfrage nach einer scheinbar gelungenen Anmeldung.
+    """
+    name, value = cookie.name, cookie.value
+    value = "" if value is None else value
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not _COOKIE_NAME_RE.fullmatch(name) or not _COOKIE_VALUE_RE.fullmatch(value):
         return False
     expiry = _cookie_expiry_unix(cookie)
-    if cookie.is_expired() or (expiry is not None and expiry <= time.time()):
-        return False
-    return not any(ch in ";\r\n\x00" for ch in name + value)
+    try:
+        expired = cookie.is_expired()
+    except Exception:
+        return False            # Ablaufzeit von unbrauchbarem Typ
+    return not (expired or (expiry is not None and expiry <= time.time()))
 
 
 def _sapisid_or_none(cookie_str):
@@ -1190,7 +2057,7 @@ def _session_log(message):
     """Meldet ein Problem der Sitzungsablage einmal pro Programmlauf (nie mit Inhalten)."""
     if message not in _session_log_seen:
         _session_log_seen.add(message)
-        print(f"[YPlayer] {message}", file=sys.stderr)
+        _eprint(message)
         log.warning("Sitzungsablage: %s", message)
 
 
@@ -1236,7 +2103,7 @@ def _remove_session_files(*bases):
             f.unlink(missing_ok=True)
         except OSError as e:
             ok = False
-            print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}", file=sys.stderr)
+            _eprint(f"Fehler beim Löschen von {f.name}: {log_exc(e)}")
             log.warning("Fehler beim Löschen von %s: %s", f.name, log_exc(e))
     return ok
 
@@ -1255,7 +2122,7 @@ def _write_private_bytes(filepath, data):
         os.replace(tmp_path, target)
         return True
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Speichern von {Path(filepath).name}: {e}", file=sys.stderr)
+        _eprint(f"Fehler beim Speichern von {Path(filepath).name}: {log_exc(e)}")
         log.warning("Fehler beim Speichern von %s: %s", Path(filepath).name, log_exc(e))
         if tmp_path:
             try:
@@ -1633,12 +2500,17 @@ def clear_google_session_storage(timeout=KEYRING_UI_TIMEOUT):
 #   "google_browser"          "auto" (Standard) oder eine Kennung aus GOOGLE_BROWSERS
 #   "google_browser_profile"  optional: Profilname oder Profilpfad (nur bei fester
 #                             Browserwahl; so lassen sich auch Firefox-Ableger nutzen)
+#   "google_browser_container" optional, nur Firefox/LibreWolf: Name eines Containers
+#                             ("Arbeit"). Standard "none": nur die Anmeldung außerhalb
+#                             aller Container - nie ein Gemisch mehrerer Konten.
 #   "google_browser_last"     von YPlayer gepflegt: Browser der letzten Anmeldung
 #
 # "auto" probiert die Browser der Reihe nach und nimmt den ersten, in dem
 # tatsächlich jemand bei YouTube angemeldet ist - nicht den ersten, der existiert.
-# Es verlassen nur Cookies der Domain youtube.com diese Funktionen; der Rest des
-# Cookie-Bestands wird sofort verworfen. Cookie-Werte werden nie protokolliert.
+# Es verlassen nur Cookies diese Funktionen, die ein Browser an
+# https://music.youtube.com/ senden würde (Domain, Pfad, Secure-Präfixe, nicht
+# partitioniert); der Rest des Cookie-Bestands wird sofort verworfen. Cookie-Werte
+# werden nie protokolliert.
 # -----------------------------------------------------------------------------
 GOOGLE_BROWSERS = {
     "firefox": "Firefox",
@@ -1654,6 +2526,9 @@ GOOGLE_BROWSERS = {
 GOOGLE_BROWSER_AUTO = "auto"
 GOOGLE_BROWSER_FIREFOX_BASED = frozenset({"firefox", "librewolf"})
 GOOGLE_BROWSER_PROFILE_MAX_LEN = 1024
+GOOGLE_BROWSER_NO_CONTAINER = "none"            # Firefox: nur Cookies außerhalb aller Container (Standard)
+GOOGLE_BROWSER_CONTAINER_MAX_LEN = 64
+YTM_COOKIE_HOST = "music.youtube.com"           # an diesen Host gehen die Cookies (siehe _cookie_matches_ytmusic)
 GOOGLE_SESSION_COOKIE = "__Secure-3PAPISID"   # daraus leitet ytmusicapi den Authorization-Header ab
 # Je Browser: yt-dlp kann auf den Schlüsselbund bzw. kwallet-query warten (kein eigenes Zeitlimit)
 BROWSER_COOKIE_TIMEOUT = 30.0
@@ -1678,15 +2553,21 @@ class _BrowserCookieError(Exception):
 class _CookieExtractLog:
     """Logger für yt-dlp: sammelt Hinweise zur Einordnung, gibt nichts aus."""
 
+    _DATABASE_RE = re.compile(r'Extracting cookies from: "([^"\n]{1,4096})"')
+
     def __init__(self):
         self.notes = []
+        self.database = None        # Pfad der Cookie-Datenbank, die yt-dlp gewählt hat
 
     def _note(self, message, *args, **kwargs):
         if len(self.notes) < 50:
             self.notes.append(str(message).lower())
 
     def debug(self, message, *args, **kwargs):
-        pass
+        if self.database is None and isinstance(message, str):
+            match = self._DATABASE_RE.search(message[:8192])
+            if match:
+                self.database = match.group(1)
 
     info = warning = error = _note
 
@@ -1708,6 +2589,31 @@ def sanitize_google_browser_profile(value):
     if len(value) > GOOGLE_BROWSER_PROFILE_MAX_LEN or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return ""
     return value
+
+
+def sanitize_google_browser_container(value):
+    """Firefox-Container aus den Einstellungen (Name wie in Firefox); alles Unbrauchbare wird zu "none".
+
+    "none" (Standard) liest nur Cookies, die zu keinem Container gehören - also die
+    Anmeldung im normalen Fenster. Ein Name wählt genau diesen Container.
+    """
+    if not isinstance(value, str):
+        return GOOGLE_BROWSER_NO_CONTAINER
+    value = value.strip()
+    if (not value or len(value) > GOOGLE_BROWSER_CONTAINER_MAX_LEN or not value.isprintable()
+            or value.lower() == GOOGLE_BROWSER_NO_CONTAINER):
+        return GOOGLE_BROWSER_NO_CONTAINER
+    return value
+
+
+def google_browser_container_setting():
+    """Liest "google_browser_container" aus settings.json (optional, ohne Eintrag in der Oberfläche)."""
+    try:
+        settings = load_json(SETTINGS_FILE, {})
+        value = settings.get("google_browser_container") if isinstance(settings, dict) else None
+    except Exception:
+        value = None
+    return sanitize_google_browser_container(value)
 
 
 def google_browser_label(browser):
@@ -1753,10 +2659,183 @@ def _librewolf_roots():
     )]
 
 
-def _extract_browser_jar(browser, profile, log):
+def _browser_profile_roots(browser):
+    """Ordner, unter denen die Profile eines Browsers üblicherweise liegen (laut yt-dlp)."""
+    roots = []
+    try:
+        if browser == "librewolf":
+            roots = list(_librewolf_roots())
+        elif browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            roots = list(_ytdlp_cookies._firefox_browser_dirs())
+        else:
+            roots = [_ytdlp_cookies._get_chromium_based_browser_settings(browser)["browser_dir"]]
+    except Exception:
+        roots = []
+    return [root for root in roots if isinstance(root, str) and root]
+
+
+def _is_unc_path(path):
+    return path.startswith(("\\\\", "//"))
+
+
+def _checked_profile_path(browser, profile):
+    """Prüft einen eingestellten Profil-PFAD und liefert ihn aufgelöst; sonst _BrowserCookieError("profile").
+
+    yt-dlp durchsucht bei Chromium-Browsern den ganzen Baum unter dem Pfad nach einer
+    Datei "Cookies". Mit "/" oder "~" liefe das über die gesamte Platte - und der Thread
+    dafür lässt sich nicht abbrechen. Zulässig ist deshalb nur ein vorhandener Ordner,
+    der die Cookie-Datenbank direkt enthält oder unter einem bekannten Profilordner des
+    Browsers liegt. Netzwerkpfade (UNC) sind ausgeschlossen: schon das Auflösen spräche
+    einen fremden Server an.
+    """
+    path = _expand_profile_path(profile)
+    if _is_unc_path(path) or _is_unc_path(profile):
+        raise _BrowserCookieError("profile")
+    try:
+        real = os.path.realpath(path)
+        if _is_unc_path(real) or not os.path.isdir(real):
+            raise _BrowserCookieError("profile")
+        databases: tuple[str, ...] = ("Cookies", os.path.join("Network", "Cookies"))
+        if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            databases = ("cookies.sqlite",)
+        if any(os.path.isfile(os.path.join(real, name)) for name in databases):
+            return real
+        for root in _browser_profile_roots(browser):
+            root = os.path.realpath(root)
+            if real == root or real.startswith(root.rstrip("/\\") + os.sep):
+                return real
+    except (OSError, ValueError):
+        pass
+    raise _BrowserCookieError("profile")
+
+
+# Privates Arbeitsverzeichnis für yt-dlp: Es kopiert die Cookie-Datenbank des Browsers
+# (bei Chromium alle Websites, bei Firefox im Klartext), bevor es sie liest - sonst nach
+# $TMPDIR. Dort bliebe die Kopie liegen, wenn der Lesevorgang am Schlüsselbund hängt
+# und die App beendet wird. Hier liegt sie unter dem 0700-Datenverzeichnis, wird nach
+# jedem Lesen, beim Zeitlimit und beim Beenden entfernt, und Reste eines abgestürzten
+# Laufs räumt der nächste Start weg.
+BROWSER_TMP_DIR = DATA_DIR / "browser-tmp"
+BROWSER_TMP_MAX_AGE = 600.0             # ältere Reste gehören keinem laufenden Lesevorgang mehr
+_cookie_tmp_local = threading.local()
+_cookie_tmp_lock = threading.Lock()
+_cookie_tmp_active: set[str] = set()
+_cookie_tmp_state = {"shim": False, "atexit": False}
+# Verlassene Lesevorgänge (Zeitlimit/Abbruch), die noch laufen: Browser-Kennung -> Thread
+_cookie_abandoned: dict[str, threading.Thread] = {}
+
+
+class _CookieTempfile:
+    """Stellvertreter für das Modul `tempfile` innerhalb von yt_dlp.cookies.
+
+    Reicht alles durch; nur TemporaryDirectory() legt sein Verzeichnis im privaten
+    Ordner des aufrufenden Threads an. Das ist je Thread getrennt - anders als
+    tempfile.tempdir oder TMPDIR, die für den ganzen Prozess gälten und nebenläufige
+    Downloads träfen.
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def TemporaryDirectory(self, *args, **kwargs):
+        private = getattr(_cookie_tmp_local, "dir", None)
+        if private and len(args) < 3 and kwargs.get("dir") is None:
+            kwargs["dir"] = private
+        return self._real.TemporaryDirectory(*args, **kwargs)
+
+
+def _install_cookie_tempfile():
+    """Hängt _CookieTempfile einmalig in yt_dlp.cookies ein; False, wenn yt-dlp anders gebaut ist."""
+    with _cookie_tmp_lock:
+        if not _cookie_tmp_state["shim"]:
+            current = getattr(_ytdlp_cookies, "tempfile", None)
+            if current is tempfile:
+                _ytdlp_cookies.tempfile = _CookieTempfile(tempfile)     # type: ignore[attr-defined]
+                _cookie_tmp_state["shim"] = True
+            elif isinstance(current, _CookieTempfile):
+                _cookie_tmp_state["shim"] = True
+        return _cookie_tmp_state["shim"]
+
+
+def _remove_tree(path):
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def sweep_browser_tmp(max_age=BROWSER_TMP_MAX_AGE):
+    """Entfernt liegen gebliebene Arbeitsverzeichnisse früherer Läufe; liefert deren Anzahl."""
+    removed = 0
+    try:
+        entries = list(BROWSER_TMP_DIR.iterdir())
+    except OSError:
+        return 0
+    now = time.time()
+    for entry in entries:
+        try:
+            with _cookie_tmp_lock:
+                if str(entry) in _cookie_tmp_active:
+                    continue
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            elif now - entry.lstat().st_mtime >= max_age:
+                _remove_tree(entry)
+            else:
+                continue
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _remove_active_browser_tmp():
+    with _cookie_tmp_lock:
+        active = list(_cookie_tmp_active)
+    for path in active:
+        _remove_tree(path)
+
+
+def _create_browser_tmp():
+    """Legt das private Arbeitsverzeichnis eines Lesevorgangs an (0700); None, wenn das nicht geht."""
+    if not _install_cookie_tempfile():
+        log.debug("Browser-Cookies: yt-dlp nutzt kein umlenkbares tempfile; Kopie entsteht im System-Temp")
+        return None
+    try:
+        BROWSER_TMP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if BROWSER_TMP_DIR.is_symlink():
+            raise OSError("browser-tmp ist ein Symlink")
+        _restrict_permissions(BROWSER_TMP_DIR, 0o700)
+        path = tempfile.mkdtemp(prefix="read-", dir=str(BROWSER_TMP_DIR))
+    except OSError as e:
+        log.debug("Browser-Cookies: kein privates Arbeitsverzeichnis: %s", log_exc(e))
+        return None
+    with _cookie_tmp_lock:
+        _cookie_tmp_active.add(path)
+        if not _cookie_tmp_state["atexit"]:
+            _cookie_tmp_state["atexit"] = True
+            atexit.register(_remove_active_browser_tmp)
+    return path
+
+
+def _discard_browser_tmp(path):
+    if not path:
+        return
+    _remove_tree(path)
+    if not os.path.lexists(path):
+        with _cookie_tmp_lock:
+            _cookie_tmp_active.discard(path)
+
+
+def _extract_browser_jar(browser, profile, log, container=GOOGLE_BROWSER_NO_CONTAINER):
     """Ruft yt-dlp für einen Browser auf; liefert dessen (ungefilterten) Cookie-Bestand."""
     if profile and _is_profile_path(profile):
-        profile = _expand_profile_path(profile)
+        profile = _checked_profile_path(browser, profile)
+    elif profile in (".", ".."):
+        raise _BrowserCookieError("profile")
     if browser == "librewolf":
         # Firefox-Ableger: gleiche Datenbank, anderer Ordner -> als Profilpfad übergeben
         if profile and _is_profile_path(profile):
@@ -1766,8 +2845,129 @@ def _extract_browser_jar(browser, profile, log):
         roots = [root for root in roots if os.path.isdir(root)]
         if not roots:
             raise FileNotFoundError("kein LibreWolf-Profil")
-        return extract_cookies_from_browser("firefox", roots[0], log)
+        return extract_cookies_from_browser("firefox", roots[0], log, container=container)
+    if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+        # Ohne `container` mischt yt-dlp die Cookies aller Firefox-Container (letzte Zeile
+        # gewinnt): privates Konto und Arbeitskonto ergäben eine zufällige Identität.
+        return extract_cookies_from_browser(browser, profile or None, log, container=container)
     return extract_cookies_from_browser(browser, profile or None, log)
+
+
+def _origin_attributes(value):
+    """Zerlegt Firefox' originAttributes ("^userContextId=2&partitionKey=…") in ein dict."""
+    if not isinstance(value, str):
+        return {}
+    return dict(urllib.parse.parse_qsl(value.lstrip("^"), keep_blank_values=True))
+
+
+def _unpartitioned_cookie_keys(browser, database, tmpdir, container):
+    """Liest, welche Cookies NICHT partitioniert sind: ("allow", Menge) | ("deny", Menge) | None.
+
+    Partitionierte Cookies (CHIPS, Firefox' partitionKey) gehören zu einer Einbettung
+    auf einer fremden Website und wären beim direkten Aufruf von music.youtube.com nie
+    dabei. yt-dlp liest sie mit und unterscheidet sie nicht. Dafür wird die Datenbank
+    ein zweites Mal geöffnet (als Kopie im privaten Arbeitsverzeichnis) und nur nach
+    den Schlüsselspalten gefragt:
+      Firefox   "allow": (Host, Name, Pfad) -> Werte aller unpartitionierten Zeilen
+      Chromium  "deny":  (Host, Name, Pfad) aller partitionierten Zeilen (die Werte
+                sind verschlüsselt und lassen sich nicht vergleichen)
+    None: Datenbank unbekannt oder nicht lesbar - dann bleibt es bei yt-dlps Auswahl.
+    """
+    if not database or not tmpdir or not os.path.isfile(database):
+        return None
+    copy = os.path.join(tmpdir, "partition-check.sqlite")
+    connection = None
+    try:
+        shutil.copyfile(database, copy)
+        connection = sqlite3.connect(copy)
+        cursor = connection.cursor()
+        if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(moz_cookies)")}
+            if "originAttributes" not in columns:
+                return None
+            allowed: dict[tuple[Any, Any, Any], set[Any]] = {}
+            for host, name, path, value, attributes in cursor.execute(
+                    "SELECT host, name, path, value, originAttributes FROM moz_cookies"):
+                attrs = _origin_attributes(attributes)
+                if attrs.get("partitionKey"):
+                    continue
+                if bool(attrs.get("userContextId")) != (container != GOOGLE_BROWSER_NO_CONTAINER):
+                    continue
+                allowed.setdefault((host, name, path), set()).add(value)
+            return "allow", allowed
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(cookies)")}
+        if "top_frame_site_key" not in columns:
+            return None
+        connection.text_factory = lambda raw: raw.decode("utf-8", "replace")
+        return "deny", set(cursor.execute(
+            "SELECT host_key, name, path FROM cookies WHERE top_frame_site_key IS NOT NULL AND top_frame_site_key != ''"))
+    except Exception as e:
+        log.debug("Browser-Cookies: Partitionierung nicht prüfbar (%s)", type(e).__name__)
+        return None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        try:
+            os.unlink(copy)
+        except OSError:
+            pass
+
+
+def _cookie_matches_ytmusic(cookie):
+    """Würde ein Browser dieses Cookie an https://music.youtube.com/ senden? (RFC 6265, Abschnitt 5.4)
+
+    Domain: Ein Cookie mit führendem Punkt gilt für die Domain und ihre Subdomains,
+    eines ohne nur für genau diesen Host ("studio.youtube.com" also nicht). Pfad: nur
+    "/" passt auf jede Anfrage. Secure: Die Verbindung ist HTTPS, also dürfen auch
+    Cookies ohne Secure mit - außer sie tragen ein __Secure-/__Host-Präfix, das ohne
+    Secure-Attribut nur von einer unverschlüsselten Seite untergeschoben sein kann.
+    """
+    domain = getattr(cookie, "domain", None)
+    if not isinstance(domain, str) or not domain:
+        return False
+    domain = domain.lower()
+    host = YTM_COOKIE_HOST
+    if domain.startswith("."):
+        bare = domain.lstrip(".")
+        if not _is_youtube_domain(bare) or not (host == bare or host.endswith("." + bare)):
+            return False
+    elif domain != host:
+        return False
+    if (getattr(cookie, "path", None) or "/") != "/":
+        return False
+    name = cookie.name.lower() if isinstance(cookie.name, str) else ""
+    if name.startswith(("__secure-", "__host-")) and not getattr(cookie, "secure", False):
+        return False
+    if name.startswith("__host-") and domain.startswith("."):
+        return False
+    return True
+
+
+def _select_youtube_cookies(jar, browser="", database=None, tmpdir=None, container=GOOGLE_BROWSER_NO_CONTAINER):
+    """Die Cookies eines Browser-Bestands, die an music.youtube.com gehen dürfen."""
+    partition = _unpartitioned_cookie_keys(browser, database, tmpdir, container)
+    selected = []
+    for cookie in jar:
+        if not _cookie_matches_ytmusic(cookie) or not _is_safe_cookie(cookie):
+            continue
+        if partition is not None:
+            mode, keys = partition
+            key = (cookie.domain, cookie.name, getattr(cookie, "path", None))
+            if mode == "deny" and key in keys:
+                continue
+            if mode == "allow":
+                values = keys.get(key, ())
+                if cookie.value not in values:
+                    # yt-dlp behält je (Host, Name, Pfad) die zuletzt gelesene Zeile - das kann die
+                    # partitionierte gewesen sein. Gibt es genau einen unpartitionierten Wert, gilt der.
+                    if len(values) != 1:
+                        continue
+                    cookie.value = next(iter(values))
+        selected.append(cookie)
+    return selected
 
 
 def _classify_cookie_exception(exc):
@@ -1777,7 +2977,9 @@ def _classify_cookie_exception(exc):
     text = str(exc).lower()
     modules = {cls.__module__.split(".")[0] for cls in type(exc).__mro__}
     if isinstance(exc, FileNotFoundError):
-        return "not_found"
+        return "container" if "containers.json" in text else "not_found"
+    if isinstance(exc, ValueError) and "could not find firefox container" in text:
+        return "container"
     # yt-dlp meldet beides als DownloadError mit Verweis auf seine Issues #7271 bzw. #10927
     if "could not copy chrome cookie database" in text:
         return "locked"
@@ -1794,24 +2996,53 @@ def _classify_cookie_exception(exc):
     return "error"
 
 
-def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None):
+def _abandoned_reader_blocks(browser):
+    """Läuft noch ein verlassener Lesevorgang, der denselben Browser bzw. denselben Schlüsselbund belegt?"""
+    with _cookie_tmp_lock:
+        for other, thread in list(_cookie_abandoned.items()):
+            if not thread.is_alive():
+                del _cookie_abandoned[other]
+            elif other == browser or (browser not in GOOGLE_BROWSER_FIREFOX_BASED
+                                      and other not in GOOGLE_BROWSER_FIREFOX_BASED):
+                return True
+    return False
+
+
+def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None,
+                          container=GOOGLE_BROWSER_NO_CONTAINER):
     """YouTube-Cookies eines Browsers mit Zeitlimit lesen; sonst _BrowserCookieError.
 
     Der Aufruf läuft in einem eigenen Daemon-Thread, weil yt-dlp ohne eigenes
     Zeitlimit auf den Schlüsselbund bzw. kwallet-query warten kann. Gefiltert wird
     noch in diesem Thread: der übrige Cookie-Bestand des Browsers verlässt ihn nie.
+
+    Ein Thread lässt sich nicht abbrechen. Nach Zeitlimit oder Abbruch wird sein
+    Ergebnis verworfen und seine Kopie der Cookie-Datenbank sofort gelöscht; solange
+    er noch lebt, wird für denselben Browser (und für alle Chromium-Browser, die am
+    selben Schlüsselbund hingen) kein weiterer gestartet - sonst sammelten sich mit
+    jedem Versuch wartende Threads an.
     """
+    if _abandoned_reader_blocks(browser):
+        raise _BrowserCookieError("busy")
     lock = threading.Lock()
-    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": ()}
+    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": (),
+                             "tmpdir": None}
 
     def runner():
         log = _CookieExtractLog()
         cookies, error = None, None
+        tmpdir = _create_browser_tmp()
+        with lock:
+            state["tmpdir"] = tmpdir
+        _cookie_tmp_local.dir = tmpdir
         try:
-            jar = _extract_browser_jar(browser, profile, log)
-            cookies = [c for c in jar if _is_youtube_domain(c.domain) and _is_safe_cookie(c)]
+            jar = _extract_browser_jar(browser, profile, log, container)
+            cookies = _select_youtube_cookies(jar, browser, log.database, tmpdir, container)
         except BaseException as e:
             error = e
+        finally:
+            _cookie_tmp_local.dir = None
+            _discard_browser_tmp(tmpdir)
         with lock:
             if not state["abandoned"]:
                 state.update(done=True, cookies=cookies, error=error, notes=tuple(log.notes))
@@ -1828,7 +3059,14 @@ def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, c
         if not state["done"]:
             # Der Thread lässt sich nicht abbrechen: sein Ergebnis wird verworfen
             state["abandoned"] = True
+            tmpdir = state["tmpdir"]
             cancelled = cancel is not None and cancel.is_set()
+            with _cookie_tmp_lock:
+                _cookie_abandoned[browser] = thread
+            # Die Kopie der Cookie-Datenbank nicht liegen lassen, bis der Schlüsselbund antwortet
+            # (unter Windows scheitert das an der offenen Datei; dann räumen der Thread selbst,
+            # das Programmende oder der nächste Start auf).
+            _discard_browser_tmp(tmpdir)
             raise _BrowserCookieError("cancelled" if cancelled else "timeout")
         cookies, error, notes = state["cookies"], state["error"], state["notes"]
     if error is not None:
@@ -1858,6 +3096,12 @@ _BROWSER_FAILURE_TEXT = {
     "no_access": "{b}: kein Lesezugriff auf das Browserprofil.",
     "unreadable": "{b}: Die Cookie-Datenbank ist nicht lesbar. {b} schließen und erneut versuchen.",
     "unsupported": "{b} wird auf diesem System nicht unterstützt.",
+    "busy": "{b}: Ein früherer Leseversuch wartet noch (vermutlich auf den Schlüsselbund bzw. KWallet). "
+            "Die Abfrage dort beantworten oder YPlayer neu starten, dann erneut versuchen.",
+    "profile": "{b}: Der eingestellte Profilpfad (google_browser_profile) ist kein Browserprofil. Er muss "
+               "auf den Profilordner zeigen, der die Cookie-Datenbank enthält, oder ein Profilname sein.",
+    "container": "{b}: Der eingestellte Firefox-Container (google_browser_container) wurde im Profil "
+                 "nicht gefunden.",
     "cancelled": "Anmeldung abgebrochen.",
     "error": "{b}: Die Cookies konnten nicht gelesen werden{d}.",
 }
@@ -1884,8 +3128,9 @@ def _describe_auto_failure(failures):
     return "\n".join(lines)
 
 
-def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None, container=None):
     """Sucht eine YouTube-Anmeldung im Browser; liefert (Browser-Kennung, Cookies, Fehlertext)."""
+    container = google_browser_container_setting() if container is None else sanitize_google_browser_container(container)
     browser = sanitize_google_browser(browser)
     auto = browser == GOOGLE_BROWSER_AUTO
     profile = "" if auto else sanitize_google_browser_profile(profile)
@@ -1897,23 +3142,23 @@ def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", 
         if keyring_stuck and candidate not in GOOGLE_BROWSER_FIREFOX_BASED:
             continue    # die übrigen Chromium-Browser würden am selben Schlüsselbund hängen
         try:
-            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel), None
+            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel, container), None
         except _BrowserCookieError as e:
             if e.code == "cancelled":
                 return None, None, describe_browser_failure(candidate, "cancelled")
-            keyring_stuck = keyring_stuck or e.code == "timeout"
+            keyring_stuck = keyring_stuck or e.code in ("timeout", "busy")
             failures.append((candidate, e.code, e.detail))
             # Nur Browser und Grund protokollieren, nie Inhalte
-            print(f"[YPlayer] Google-Anmeldung: {candidate}: {e.code}", file=sys.stderr)
+            _eprint(f"Google-Anmeldung: {candidate}: {e.code}")
     if auto:
         return None, None, _describe_auto_failure(failures)
     return None, None, describe_browser_failure(*failures[0])
 
 
-def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None, container=None):
     """Meldet über Browser-Cookies an; liefert (YTMusic, Fehlertext, Browser-Kennung)."""
     try:
-        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel)
+        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel, container)
         if not yt_cookies:
             log.warning("Google-Anmeldung: keine nutzbare YouTube-Sitzung im Browser gefunden")
             return None, err, ""
@@ -1939,7 +3184,7 @@ def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferre
         return yt, None, used
     except Exception as e:
         log.warning("Google-Anmeldung fehlgeschlagen: %s", log_exc(e), exc_info=log.isEnabledFor(logging.DEBUG))
-        return None, str(e), ""
+        return None, _short_error(e), ""
 
 
 def build_ytmusic_from_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
@@ -1965,7 +3210,7 @@ def build_ytmusic_from_saved():
         log.info("Gespeicherte Google-Sitzung wiederhergestellt (Ablage: %s)", google_session_storage_kind())
         return yt
     except Exception as e:
-        print(f"[YPlayer] Gespeicherte Google-Sitzung konnte nicht geladen werden: {e}", file=sys.stderr)
+        _eprint(f"Gespeicherte Google-Sitzung konnte nicht geladen werden: {log_exc(e)}")
         log.warning("Gespeicherte Google-Sitzung konnte nicht geladen werden: %s", log_exc(e))
     return None
 
@@ -2397,10 +3642,17 @@ def _short_error(error, limit=ERROR_MAX_LEN):
     steht dort der Name der Ausnahme bzw. "Unbekannter Fehler".
     """
     text = ""
-    for line in _ANSI_ESCAPE_RE.sub("", str(error)).splitlines():
+    try:
+        raw = str(error)[:LOG_EXC_INPUT_MAX_LEN]
+    except Exception:
+        raw = ""
+    for line in _ANSI_ESCAPE_RE.sub("", raw).splitlines():
         line = _ERROR_PREFIX_RE.sub("", _CONTROL_CHARS_RE.sub(" ", line).strip()).strip()
         if line:
-            text = line
+            # Wie im Protokoll: vor der ersten eingebetteten Datenstruktur enden. ytmusicapi hängt
+            # an seine Fehlertexte ganze Server-Antworten an (Titel, Kontoname).
+            # Besteht die Zeile nur aus Daten, nennt die Anzeige unten den Typ der Ausnahme.
+            text = _log_excerpt(line, limit=len(line) + 2)
             break
     if not text:
         text = type(error).__name__ if isinstance(error, BaseException) else "Unbekannter Fehler"
@@ -2811,6 +4063,20 @@ class _WorkerThread(QThread):
                     exc_info=log.isEnabledFor(logging.DEBUG) and not hide)
 
 
+# Einordnung von Suchfehlern fürs Protokoll (log_exc_type): Bezeichnung, Teiltexte in Kleinbuchstaben
+SEARCH_ERROR_KINDS = (
+    ("Zeitüberschreitung", ("timed out", "timeout")),
+    ("keine Namensauflösung", ("getaddrinfo", "name resolution", "name or service not known", "nodename nor servname")),
+    ("Zertifikatsfehler", ("certificate", "ssl:")),
+    ("keine Verbindung", ("connection refused", "connection reset", "network is unreachable", "no route to host",
+                          "connection aborted", "remote end closed", "urlopen error")),
+    ("Anmeldung oder Bestätigung verlangt", ("sign in", "not a bot", "login required", "confirm you")),
+    ("zu viele Anfragen", ("too many requests", "rate limit")),
+    ("Seite nicht abrufbar", ("unable to download",)),
+    ("Antwort nicht auswertbar", ("unable to extract", "failed to parse", "unsupported url")),
+)
+
+
 class SearchWorker(_WorkerThread):
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
@@ -2885,7 +4151,9 @@ class SearchWorker(_WorkerThread):
         try:
             results = self._search()
         except Exception as e:
-            self._log_failure(e, hide=(self.query,))
+            # Der Fehlertext von yt-dlp wiederholt die Suchanfrage (auch gekürzt, kodiert oder
+            # umgebrochen): ins Protokoll gelangen deshalb nur Typ und feste Einordnung.
+            log.warning("%s fehlgeschlagen: %s", type(self).__name__, log_exc_type(e, SEARCH_ERROR_KINDS))
             self.error.emit(_short_error(e))
             return
         self.finished.emit(results)
@@ -2894,10 +4162,12 @@ class SearchWorker(_WorkerThread):
 class GoogleLoginWorker(_WorkerThread):
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
+    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", container=None):
         super().__init__()
         self.browser = sanitize_google_browser(browser)
         self.profile = sanitize_google_browser_profile(profile)
+        # None: login_with_browser_cookies liest "google_browser_container" selbst aus settings.json
+        self.container = None if container is None else sanitize_google_browser_container(container)
         self.preferred = preferred
         self.browser_used = ""      # nach Erfolg: Kennung des Browsers, der die Sitzung geliefert hat
         self._cancel_event = threading.Event()
@@ -2908,8 +4178,9 @@ class GoogleLoginWorker(_WorkerThread):
 
     def run(self):
         try:
+            extra = {} if self.container is None else {"container": self.container}
             yt, err, used = login_with_browser_cookies(
-                self.browser, self.profile, self.preferred, self._cancel_event)
+                self.browser, self.profile, self.preferred, self._cancel_event, **extra)
         except Exception as e:
             self._log_failure(e)
             yt, err, used = None, _short_error(e), ""
@@ -3098,7 +4369,7 @@ class ThumbnailLoader(QRunnable):
         try:
             self._load()
         except Exception as e:
-            print(f"[YPlayer] Thumbnail konnte nicht geladen werden: {e}")
+            _eprint(f"Thumbnail konnte nicht geladen werden: {log_exc(e)}")
             log.debug("Thumbnail konnte nicht geladen werden: %s", log_exc(e))
 
     def _load(self):
@@ -4296,7 +5567,7 @@ class DiscordRPCWorker(QThread):
                     # nicht in einer Schleife erneut senden.
                     err = resp.get("data") if isinstance(resp.get("data"), dict) else {}
                     reason = _discord_clean_text(err.get("message"), 200)
-                    print(f"[YPlayer] Discord hat die Aktivität abgelehnt: {reason}")
+                    _eprint(f"Discord hat die Aktivität abgelehnt: {reason}")
                     log.warning("Discord hat die Aktivität abgelehnt: %s", reason)
             return True
         except Exception as e:
@@ -6021,6 +7292,9 @@ class YPlayerWindow(QMainWindow):
 
     def _clear_google_session(self):
         """Entfernt die Google-Sitzung vollständig: Speicher, Dateien, Avatar und geladene Listen."""
+        # Zuerst die Sitzung im Speicher verwerfen: Scheitert danach das Aufräumen der
+        # Ablagen mit einer Ausnahme, darf die App nicht angemeldet weiterlaufen.
+        self.yt_instance = None
         for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
                      "albums_worker", "adetail_worker", "liked_worker"):
             self._invalidate_worker(attr)
@@ -6043,10 +7317,9 @@ class YPlayerWindow(QMainWindow):
             try:
                 f.unlink(missing_ok=True)
             except OSError as e:
-                print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}")
+                _eprint(f"Fehler beim Löschen von {f.name}: {log_exc(e)}")
 
         log.info("Google-Konto abgemeldet, lokale Kontodaten entfernt")
-        self.yt_instance = None
         self.google_account_info = None
         self.playlists_data = []
         self.albums_data = []
@@ -7750,6 +9023,12 @@ def main():
     debug = debug_logging_requested()
     setup_logging(debug=debug, qt_messages=True)
     log_startup_info(debug)
+    # Reste eines abgestürzten Laufs entfernen (Kopien von Browser-Cookie-Datenbanken)
+    try:
+        if sweep_browser_tmp():
+            log.info("Liegen gebliebene Arbeitskopien von Browser-Cookies entfernt")
+    except Exception as e:
+        log.debug("Aufräumen von %s fehlgeschlagen: %s", BROWSER_TMP_DIR.name, log_exc(e))
 
     if sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
