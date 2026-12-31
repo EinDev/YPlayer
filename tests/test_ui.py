@@ -102,10 +102,10 @@ def dialogs(yp, monkeypatch):
             if kind == "question":
                 return answer["question"]
             return yp.QMessageBox.StandardButton.Ok
-        return staticmethod(_fn)
+        return _fn
 
-    for kind in ("information", "warning", "question", "critical"):
-        monkeypatch.setattr(yp.QMessageBox, kind, record(kind))
+    for kind in ("information", "warning", "question"):
+        monkeypatch.setattr(yp, f"message_{kind}", record(kind))
     return type("Dialogs", (), {"calls": calls, "answer": answer})
 
 

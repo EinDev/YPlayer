@@ -1996,7 +1996,7 @@ def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferre
         return yt, None, used
     except Exception as e:
         log.warning("Google-Anmeldung fehlgeschlagen: %s", log_exc(e), exc_info=log.isEnabledFor(logging.DEBUG))
-        return None, str(e), ""
+        return None, _short_error(e), ""
 
 
 def build_ytmusic_from_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
@@ -2564,6 +2564,67 @@ def normalize_tracks(data, dedupe=True, limit=None):
             seen.add(track["id"])
         result.append(track)
     return result
+
+
+# -----------------------------------------------------------------------------
+# Meldungsdialoge
+#
+# Alle Dialoge laufen über message_information / message_warning / message_question.
+# QMessageBox deutet seinen Text von sich aus als HTML, sobald er danach aussieht
+# (Qt.TextFormat.AutoText) - samt anklickbarer Links und nachgeladener Bilder. Texte
+# enthalten aber Fehlermeldungen fremder Bibliotheken und Server. Deshalb: immer
+# reiner Text, keine Steuerzeichen, begrenzte Länge. Die statischen Funktionen
+# QMessageBox.information/warning/question/critical werden nirgends direkt benutzt.
+# -----------------------------------------------------------------------------
+DIALOG_TEXT_MAX = 2000
+DIALOG_LINE_MAX = 500
+
+
+def dialog_text(text, limit=DIALOG_TEXT_MAX):
+    """Mehrzeiliger Dialogtext: Zeilenumbrüche bleiben, alles andere wie bei clean_text."""
+    raw = str(text if text is not None else "")[:limit * 4]
+    lines = [clean_text(line, DIALOG_LINE_MAX) for line in raw.replace("\r\n", "\n").split("\n")]
+    result = "\n".join(lines).strip("\n")
+    if len(result) > limit:
+        result = result[:limit - 1] + "…"
+    return result
+
+
+def _build_message_box(icon, parent, title, text, buttons, default):
+    box = QMessageBox(parent)
+    box.setIcon(icon)
+    box.setWindowTitle(clean_text(title, 100))
+    # Reihenfolge ist wichtig: erst das Format festlegen, dann den Text setzen
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(dialog_text(text))
+    box.setStandardButtons(buttons)
+    if default != QMessageBox.StandardButton.NoButton:
+        box.setDefaultButton(default)
+    return box
+
+
+def _message_box(icon, parent, title, text, buttons=QMessageBox.StandardButton.Ok,
+                 default=QMessageBox.StandardButton.NoButton):
+    """Zeigt einen modalen Dialog mit reinem Text und liefert die gewählte Schaltfläche."""
+    box = _build_message_box(icon, parent, title, text, buttons, default)
+    try:
+        return QMessageBox.StandardButton(box.exec())
+    finally:
+        box.deleteLater()
+
+
+def message_information(parent, title, text):
+    return _message_box(QMessageBox.Icon.Information, parent, title, text)
+
+
+def message_warning(parent, title, text):
+    return _message_box(QMessageBox.Icon.Warning, parent, title, text)
+
+
+def message_question(parent, title, text,
+                     buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                     default=QMessageBox.StandardButton.No):
+    return _message_box(QMessageBox.Icon.Question, parent, title, text, buttons, default)
 
 
 def _text(value, default=""):
@@ -6144,7 +6205,7 @@ class YPlayerWindow(QMainWindow):
         save_json(SETTINGS_FILE, self.settings)
         self.update_google_status_ui()
         status_txt = "aktiviert" if new_val else "deaktiviert"
-        QMessageBox.information(self, "Automatische Anmeldung", f"Automatische Google-Anmeldung beim Programmstart wurde {status_txt}.")
+        message_information(self, "Automatische Anmeldung", f"Automatische Google-Anmeldung beim Programmstart wurde {status_txt}.")
 
     def fetch_google_account_info(self):
         if not self.yt_instance:
@@ -6219,7 +6280,7 @@ class YPlayerWindow(QMainWindow):
         self._clear_google_session()
         if self.content_stack.currentIndex() in (PAGE_PLAYLISTS, PAGE_PLAYLIST_DETAIL, PAGE_ALBUMS, PAGE_ALBUM_DETAIL, PAGE_LIKED):
             self.switch_view(PAGE_HOME)
-        QMessageBox.warning(
+        message_warning(
             self, "Google-Sitzung abgelaufen",
             "Deine Google-Sitzung ist abgelaufen oder ungültig.\nBitte melde dich erneut an."
         )
@@ -6229,7 +6290,7 @@ class YPlayerWindow(QMainWindow):
             return
 
         if self.yt_instance:
-            reply = QMessageBox.question(
+            reply = message_question(
                 self,
                 "Google-Konto abmelden",
                 "Möchtest du dich wirklich von deinem Google-Konto abmelden?",
@@ -6238,7 +6299,7 @@ class YPlayerWindow(QMainWindow):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self._clear_google_session()
-                QMessageBox.information(self, "Abgemeldet", "Google-Konto wurde getrennt.")
+                message_information(self, "Abgemeldet", "Google-Konto wurde getrennt.")
                 self.switch_view(PAGE_HOME)
             return
 
@@ -6251,7 +6312,7 @@ class YPlayerWindow(QMainWindow):
             self.update_google_status_ui()
             self.fetch_google_account_info()
             self.refresh_home_view()
-            QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
+            message_information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
             return
 
         # Falls keine Sitzung existiert, aus den Browser-Cookies importieren
@@ -6282,7 +6343,7 @@ class YPlayerWindow(QMainWindow):
             # Der Login-Worker ist an dieser Stelle fertig: Button wieder freigeben
             self.btn_google_auth.setEnabled(True)
             self.fetch_google_account_info()
-            QMessageBox.information(
+            message_information(
                 self, "Erfolg",
                 "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar."
                 f"\n\n{google_session_storage_label()}.{source}"
@@ -6291,7 +6352,7 @@ class YPlayerWindow(QMainWindow):
         else:
             self.update_google_status_ui()
             self.btn_google_auth.setEnabled(True)
-            QMessageBox.warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in deinem Browser (am zuverlässigsten: Firefox) auf youtube.com angemeldet bist.")
+            message_warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in deinem Browser (am zuverlässigsten: Firefox) auf youtube.com angemeldet bist.")
 
     # -------------------------------------------------------------------------
     # Discord Authentifizierung & RPC Handhabung
@@ -6413,7 +6474,7 @@ class YPlayerWindow(QMainWindow):
 
     def handle_discord_auth_click(self):
         if self.discord_user:
-            reply = QMessageBox.question(
+            reply = message_question(
                 self,
                 "Discord-Konto abmelden",
                 "Möchtest du dein Discord-Konto wirklich abmelden?",
@@ -7934,7 +7995,7 @@ def main():
     window = YPlayerWindow()
     window.show()
     if STARTUP_WARNINGS:
-        QMessageBox.warning(
+        message_warning(
             window,
             "YPlayer",
             "Einige Daten können nicht gespeichert werden:\n\n" + "\n".join(STARTUP_WARNINGS)

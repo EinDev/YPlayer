@@ -742,7 +742,7 @@ def test_main_starts_window_and_reports_startup_warnings(yp, qapp, monkeypatch):
     monkeypatch.setattr(yp, "QApplication", FakeApp)
     monkeypatch.setattr(yp, "YPlayerWindow", FakeWindow)
     monkeypatch.setattr(yp, "STARTUP_WARNINGS", ["Verzeichnis X konnte nicht angelegt werden"])
-    monkeypatch.setattr(yp.QMessageBox, "warning", lambda parent, title, text: events.append(("warn", text)))
+    monkeypatch.setattr(yp, "message_warning", lambda parent, title, text: events.append(("warn", text)))
     with pytest.raises(SystemExit) as exc:
         yp.main()
     assert exc.value.code == 7

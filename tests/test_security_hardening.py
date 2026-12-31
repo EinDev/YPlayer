@@ -463,3 +463,103 @@ def test_only_rebuilt_youtube_urls_reach_ytdlp(yp, recorded_ydl):
     assert {target for _opts, target in RecordingYDL.calls} == {f"https://www.youtube.com/watch?v={VID}"}
     with pytest.raises(ValueError):
         yp.download_audio_to_cache("https://evil.example/x")
+
+
+# -----------------------------------------------------------------------------
+# Befund 6: Meldungsdialoge zeigen Fehlertexte nie als HTML
+# -----------------------------------------------------------------------------
+HTML_PAYLOAD = "<a href='file:///etc/passwd'>hier klicken</a><img src='/etc/hostname'>"
+
+
+@pytest.fixture
+def shown_boxes(yp, monkeypatch):
+    """Lässt die echten Dialoge aufbauen, fängt nur exec() ab und merkt sich ihre Eigenschaften."""
+    from PyQt6.QtWidgets import QLabel
+
+    boxes = []
+    answers = {"button": yp.QMessageBox.StandardButton.Ok}
+
+    def fake_exec(box):
+        label = box.findChild(QLabel, "qt_msgbox_label")
+        boxes.append({
+            "title": box.windowTitle(), "text": box.text(), "format": box.textFormat(),
+            "label_format": label.textFormat(), "label_text": label.text(), "icon": box.icon(),
+            "buttons": box.standardButtons(), "default": box.defaultButton(),
+            "default_role": box.standardButton(box.defaultButton()) if box.defaultButton() else None,
+        })
+        return answers["button"].value
+
+    monkeypatch.setattr(yp.QMessageBox, "exec", fake_exec)
+    return type("Boxes", (), {"boxes": boxes, "answers": answers})
+
+
+def test_message_boxes_force_plain_text(yp, qapp, shown_boxes):
+    from PyQt6.QtCore import Qt
+
+    assert Qt.mightBeRichText(HTML_PAYLOAD)  # genau das hätte Qt als HTML gedeutet
+    assert yp.message_warning(None, "Anmeldung", f"Konnte nicht anmelden: {HTML_PAYLOAD}\n\nTipp: ...") \
+        == yp.QMessageBox.StandardButton.Ok
+    yp.message_information(None, "Erfolg", HTML_PAYLOAD)
+    yp.message_question(None, "Frage", HTML_PAYLOAD)
+    assert len(shown_boxes.boxes) == 3
+    for box in shown_boxes.boxes:
+        assert box["format"] == Qt.TextFormat.PlainText
+        assert box["label_format"] == Qt.TextFormat.PlainText
+        assert HTML_PAYLOAD in box["label_text"]      # wörtlich, nicht als Markup
+    assert shown_boxes.boxes[0]["text"] == f"Konnte nicht anmelden: {HTML_PAYLOAD}\n\nTipp: ..."
+    assert [b["icon"] for b in shown_boxes.boxes] == [
+        yp.QMessageBox.Icon.Warning, yp.QMessageBox.Icon.Information, yp.QMessageBox.Icon.Question]
+
+
+def test_message_question_keeps_buttons_and_default(yp, qapp, shown_boxes):
+    buttons = yp.QMessageBox.StandardButton
+    shown_boxes.answers["button"] = buttons.Yes
+    assert yp.message_question(None, "Abmelden", "Wirklich?") == buttons.Yes
+    shown_boxes.answers["button"] = buttons.No
+    assert yp.message_question(None, "Abmelden", "Wirklich?") == buttons.No
+    box = shown_boxes.boxes[-1]
+    assert box["buttons"] == buttons.Yes | buttons.No
+    assert box["default_role"] == buttons.No
+    yp.message_information(None, "Info", "Text")
+    assert shown_boxes.boxes[-1]["buttons"] == buttons.Ok
+
+
+def test_dialog_text_is_bounded_and_free_of_control_characters(yp):
+    text = yp.dialog_text("Zeile 1\r\n\x1b[31mZeile\x002\u202e\n\n" + "x" * 100_000)
+    assert text.startswith("Zeile 1\n[31mZeile 2\n\n")
+    assert len(text) <= yp.DIALOG_TEXT_MAX
+    assert yp.dialog_text(None) == ""
+    assert yp.dialog_text("a\nb") == "a\nb"
+
+
+def test_no_static_qmessagebox_calls_remain(yp):
+    """Alle Dialoge laufen über die zentralen Helfer (die das Textformat erzwingen)."""
+    import re
+
+    source = (REPO_ROOT / "YPlayer.py").read_text(encoding="utf-8")
+    assert re.findall(r"QMessageBox\.(?:information|warning|question|critical|about)\(", source) == []
+    assert len(re.findall(r"\bQMessageBox\(", source)) == 1    # nur in _build_message_box
+
+
+def test_failed_login_dialog_shows_library_error_as_plain_short_text(yp, qapp, window, shown_boxes, monkeypatch):
+    from PyQt6.QtCore import Qt
+
+    class Cookie:
+        def __init__(self, name):
+            self.name, self.value, self.domain = name, "abc/def", ".youtube.com"
+
+    def boom(*args, **kwargs):
+        raise Exception(HTML_PAYLOAD + "\nzweite Zeile " + "x" * 5000)
+
+    monkeypatch.setattr(yp, "find_youtube_cookies",
+                        lambda *a, **k: ("firefox", [Cookie("__Secure-3PAPISID"), Cookie("SAPISID")], None))
+    monkeypatch.setattr(yp, "YTMusic", boom)
+    yt, err, used = yp.login_with_browser_cookies()
+    assert yt is None and used == ""
+    assert "\n" not in err and len(err) <= yp.ERROR_MAX_LEN
+
+    window.on_google_login_finished(False, err)
+    box = shown_boxes.boxes[-1]
+    assert box["label_format"] == Qt.TextFormat.PlainText
+    assert box["text"].startswith(f"Konnte nicht anmelden: {HTML_PAYLOAD}")
+    assert "Tipp:" in box["text"]
