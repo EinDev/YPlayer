@@ -452,6 +452,16 @@ _REDACTING_FILTER = RedactingFilter()
 log.addFilter(_REDACTING_FILTER)
 
 
+def _clear_nonblocking(fd):
+    """Stellt einen mit O_NONBLOCK geöffneten Dateideskriptor wieder auf blockierend (nur POSIX)."""
+    # sys.platform, damit die Typprüfung den Zweig unter Windows ausblendet (dort gibt es kein O_NONBLOCK)
+    if sys.platform != "win32":
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            pass
+
+
 class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
     """Rotierende Protokolldatei, die nur der eigene Benutzer lesen darf.
 
@@ -465,12 +475,18 @@ class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
         path = self.baseFilename
         if os.path.islink(path):
             raise OSError(f"{os.path.basename(path)} ist ein Symlink")
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        # O_NONBLOCK: Liegt dort eine FIFO, wartete open() sonst für immer auf einen Leser
+        # und der Programmstart hinge. Nach der Prüfung auf eine normale Datei wird es gelöscht.
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                 | nonblock)
         fd = os.open(path, flags, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{os.path.basename(path)} ist keine normale Datei")
+            if nonblock:
+                _clear_nonblocking(fd)
             # sys.platform zusätzlich, damit die Typprüfung den Zweig unter Windows ausblendet
             if sys.platform != "win32" and os.name == "posix":
                 if st.st_uid != os.geteuid() or st.st_nlink != 1:
