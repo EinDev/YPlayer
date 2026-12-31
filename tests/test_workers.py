@@ -143,7 +143,58 @@ def test_short_error(yp):
     assert yp._short_error(KeyError()) == "KeyError"
     assert yp._short_error(TimeoutError()) == "TimeoutError"
     long = yp._short_error(RuntimeError("x" * 5000))
-    assert len(long) <= yp.ERROR_MAX_LEN
+    assert len(long) == yp.ERROR_MAX_LEN and long.endswith("…")
+    assert not hasattr(yp, "short_error_text")  # es gibt nur noch diese eine Funktion
+
+
+@pytest.mark.parametrize("error,expected", [
+    # Ausnahmen und Texte werden gleich behandelt
+    ("erste Zeile\nzweite Zeile", "erste Zeile"),
+    (ValueError("  \n\n  eigentliche Meldung  \nRest"), "eigentliche Meldung"),
+    # Meldungen von yt-dlp: Farbcodes und das vorangestellte "ERROR:" entfallen
+    ("ERROR: \x1b[0;31mkaputt\x1b[0m\nmehr", "kaputt"),
+    (RuntimeError("\x1b[0;31mERROR:\x1b[0m [youtube] abc: Video unavailable"), "[youtube] abc: Video unavailable"),
+    ("ERROR: ERROR: doppelt", "doppelt"),
+    ("ERROR:\nDetails in Zeile zwei", "Details in Zeile zwei"),
+    ("\x1b[2K\x1b[1;31mrot\x1b[m", "rot"),
+    # "ERROR" mitten im Text oder kleingeschrieben bleibt stehen
+    ("HTTP ERROR: 403", "HTTP ERROR: 403"),
+    ("error: klein", "error: klein"),
+    # Steuerzeichen werden zu Leerzeichen, die Meldung bleibt einzeilig
+    ("a\tb\x00c\rd", "a b c"),
+    ("\x07\x1b[0m", "Unbekannter Fehler"),
+    # Nichts Brauchbares: Name der Ausnahme bzw. fester Text
+    ("", "Unbekannter Fehler"),
+    ("   \n \n", "Unbekannter Fehler"),
+    ("ERROR:", "Unbekannter Fehler"),
+    (None, "None"),
+    (ValueError(""), "ValueError"),
+    (OSError("ERROR: "), "OSError"),
+    (KeyError("schluessel"), "'schluessel'"),
+    (42, "42"),
+])
+def test_short_error_cases(yp, error, expected):
+    result = yp._short_error(error)
+    assert result == expected
+    assert "\n" not in result and "\x1b" not in result
+
+
+@pytest.mark.parametrize("limit", [1, 2, 10, 80, 200])
+def test_short_error_limit(yp, limit):
+    text = yp._short_error("y" * 1000, limit=limit)
+    assert len(text) == limit and text.endswith("…")
+    assert yp._short_error("y" * limit, limit=limit) == "y" * limit
+    # Unsinnige Grenzen führen nicht zu einem Fehler oder leerem Text
+    assert yp._short_error("abc", limit=0) == "…"
+    assert yp._short_error("abc", limit=-5) == "…"
+
+
+def test_short_error_survives_broken_str(yp):
+    class Kaputt(Exception):
+        def __str__(self):
+            return "ok\x1b[31m rot"
+
+    assert yp._short_error(Kaputt()) == "ok rot"
 
 
 @pytest.mark.parametrize("url,ok", [
@@ -302,7 +353,8 @@ def test_search_unexpected_info_emits_empty(yp, ydl, info):
 def test_search_error_emits_single_short_error(yp, ydl):
     ydl.exc = RuntimeError("ERROR: kaputt\n" + "Traceback " * 500)
     events = run_worker(yp.SearchWorker("x"))
-    assert events == [("error", "ERROR: kaputt")]
+    # Das "ERROR:" von yt-dlp entfällt: die Oberfläche setzt selbst "FEHLER:" davor
+    assert events == [("error", "kaputt")]
 
 
 def test_search_error_while_iterating_entries(yp, ydl):

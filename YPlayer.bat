@@ -5,8 +5,9 @@ title YPlayer
 rem ---------------------------------------------------------------------------
 rem  YPlayer aus dem Quellcode starten (Windows).
 rem
-rem    YPlayer.bat            normal starten (ohne Konsolenfenster)
-rem    YPlayer.bat --debug    mit Konsole starten, um Fehlermeldungen zu sehen
+rem    YPlayer.bat          normal starten (ohne Konsolenfenster)
+rem    YPlayer-debug.bat    mit Konsole starten, um Fehlermeldungen zu sehen
+rem                         (setzt YPLAYER_DEBUG=1 und ruft diese Datei auf)
 rem
 rem  Hinweise fuer Aenderungen an dieser Datei:
 rem   - Nur ASCII verwenden (keine Umlaute), die Codepage der Konsole ist unbekannt.
@@ -14,6 +15,19 @@ rem   - Zeilenenden muessen CRLF sein (siehe .gitattributes).
 rem   - Keine Klammerbloecke, sondern goto: so stimmt errorlevel immer, und
 rem     Pfade mit Klammern oder kaufmaennischem Und koennen nichts zerlegen.
 rem   - Nach dem pushd werden nur relative Pfade benutzt.
+rem   - Aufrufargumente (Prozent-1 bis Prozent-9, Prozent-Stern, auch mit Tilde)
+rem     werden NIRGENDS eingesetzt. cmd.exe ersetzt sie als reinen Text, bevor
+rem     die Zeile zerlegt wird: ein Argument mit eingebettetem Anfuehrungs-
+rem     zeichen und Und-Zeichen schliesst dabei die umgebenden Anfuehrungs-
+rem     zeichen, und sein Rest wird als eigener Befehl ausgefuehrt.
+rem     Auch ohne eigene Anfuehrungszeichen waere das Einsetzen unsicher, weil
+rem     ein beim Aufruf mit Zirkumflex maskiertes Und-Zeichen beim zweiten
+rem     Zerlegen unmaskiert ankommt. Reines Batch kann ein Argument nicht
+rem     pruefen, ohne es vorher einzusetzen - deshalb gibt es hier gar keine
+rem     Argumente mehr. Der Debug-Modus wird ueber die Umgebungsvariable
+rem     YPLAYER_DEBUG gewaehlt; "if defined" setzt deren Wert nicht ein.
+rem     Einzige Ausnahme ist der Ordner dieser Datei (Prozent-Tilde-dp0): ein
+rem     Pfad kann kein Anfuehrungszeichen enthalten und steht immer in welchen.
 rem ---------------------------------------------------------------------------
 
 rem pushd statt cd /d: funktioniert auch auf Netzwerkpfaden (UNC).
@@ -21,13 +35,8 @@ pushd "%~dp0"
 if errorlevel 1 goto :err_folder
 
 set "DEBUG="
-rem Hinweis: Das erste Argument wird hier von cmd.exe erneut ausgewertet. Ein
-rem Argument mit eingebettetem Anfuehrungszeichen und Sonderzeichen (kaufm. Und,
-rem senkrechter Strich) kann die Anfuehrungszeichen verlassen. Reines Batch
-rem kennt dafuer keine sichere Schreibweise ohne Klammerblock und Hilfsdatei.
-rem Deshalb: YPlayer.bat niemals mit ungeprueften, fremden Argumenten aufrufen.
-if /i "%~1"=="--debug" set "DEBUG=1"
-if /i "%~1"=="/debug" set "DEBUG=1"
+rem Aufrufargumente werden absichtlich nicht ausgewertet (siehe oben).
+if defined YPLAYER_DEBUG set "DEBUG=1"
 
 set "VENV_PY=venv\Scripts\python.exe"
 set "VENV_PYW=venv\Scripts\pythonw.exe"
@@ -120,7 +129,7 @@ start "" "%VENV_PYW%" "YPlayer.py"
 :started
 if errorlevel 1 goto :err_start
 echo.
-echo Falls kein Fenster erscheint: "YPlayer.bat --debug" zeigt die Fehlermeldung.
+echo Falls kein Fenster erscheint: "YPlayer-debug.bat" zeigt die Fehlermeldung.
 popd
 exit /b 0
 

@@ -272,7 +272,6 @@ def save_json(filepath, data):
 # Discord-IDs (Snowflakes) und Avatar-Hashes landen in URLs und Dateinamen -> strikt prüfen
 _DISCORD_ID_RE = re.compile(r"[0-9]{1,20}")
 _DISCORD_AVATAR_HASH_RE = re.compile(r"(?:a_)?[0-9a-fA-F]{32}")
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_AVATAR_BYTES = 5 * 1024 * 1024
 
 
@@ -353,31 +352,17 @@ def download_discord_avatar(user_id, avatar_hash):
     else:
         url = f"https://cdn.discordapp.com/embed/avatars/{int(user_id) % 5}.png"
 
-    tmp_path = None
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = resp.read(MAX_AVATAR_BYTES + 1)
-        if len(data) > MAX_AVATAR_BYTES:
-            raise ValueError("Avatar ist zu groß")
-        if not data.startswith(_PNG_MAGIC):
-            raise ValueError("Antwort ist kein PNG-Bild")
-        # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
-        fd, tmp_path = tempfile.mkstemp(dir=str(CACHE_THUMBS), prefix=cache_path.name + ".", suffix=".tmp")
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, cache_path)
+    # Derselbe abgesicherte Weg wie für alle anderen Bilder: nur https, Größen- und
+    # Zeitlimit, geprüfte Weiterleitungen und der gehärtete Dekoder (_decode_image).
+    # cdn.discordapp.com ist ausschließlich für diesen Abruf freigegeben.
+    data = _fetch_image_bytes(url, timeout=4, max_bytes=MAX_AVATAR_BYTES, hosts=DISCORD_AVATAR_HOSTS)
+    # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
+    if data and _write_bytes_atomic(cache_path, data):
         return str(cache_path)
-    except Exception as e:
-        print(f"[YPlayer] Discord-Avatar Download fehlgeschlagen: {e}")
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        if cache_path.exists():
-            return str(cache_path)
-        return None
+    print("[YPlayer] Discord-Avatar Download fehlgeschlagen.")
+    if cache_path.exists():
+        return str(cache_path)
+    return None
 
 
 def format_duration(seconds):
@@ -1525,17 +1510,6 @@ def is_download_in_flight(track_id):
         return track_id in _INFLIGHT_DOWNLOADS
 
 
-def short_error_text(message, limit=80):
-    text = re.sub(r'\x1b\[[0-9;]*m', '', str(message)).strip()
-    text = text.splitlines()[0].strip() if text else ""
-    text = re.sub(r'^ERROR:\s*', '', text)
-    if not text:
-        return "Unbekannter Fehler"
-    if len(text) > limit:
-        text = text[:limit - 1] + "…"
-    return text
-
-
 def get_cached_audio_path(track_id, min_size=1):
     # Jede nicht leere, fertige Datei zählt: yt-dlp benennt erst nach vollständigem
     # Download von ".part" um, und unfertige Dateien filtert die Namensprüfung unten aus.
@@ -1813,6 +1787,9 @@ IMAGE_READ_CHUNK = 64 * 1024
 IMAGE_MAX_REDIRECTS = 3
 # Bilder werden nur von diesen Hosts (exakt oder als Subdomain) und nur über https geladen
 IMAGE_HOST_SUFFIXES = ("ytimg.com", "ggpht.com", "googleusercontent.com", "youtube.com", "gstatic.com")
+# Nur für das Discord-Profilbild (download_discord_avatar); bewusst nicht in der Liste oben,
+# damit Suchergebnisse & Co. die App nicht zu Discords CDN schicken können.
+DISCORD_AVATAR_HOSTS = ("cdn.discordapp.com",)
 THUMB_CACHE_MAX_BYTES = 200 * 1024 * 1024   # Obergrenze des Thumbnail-Caches auf der Platte
 THUMB_PRUNE_INTERVAL = 600              # Sekunden zwischen zwei Bereinigungen des Thumbnail-Caches
 ERROR_MAX_LEN = 200
@@ -1832,13 +1809,30 @@ _YT_API_LOCK = threading.RLock()
 _ACTIVE_WORKERS = set()
 
 
-def _short_error(exc):
-    """Kurze, einzeilige Fehlermeldung für die Anzeige in einem Label."""
-    text = str(exc).strip()
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    text = lines[0] if lines else type(exc).__name__
-    if len(text) > ERROR_MAX_LEN:
-        text = text[:ERROR_MAX_LEN - 1] + "…"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_ERROR_PREFIX_RE = re.compile(r"^(?:ERROR:\s*)+")
+
+
+def _short_error(error, limit=ERROR_MAX_LEN):
+    """Kurze, einzeilige Fehlermeldung für die Anzeige in einem Label.
+
+    Nimmt eine Ausnahme oder einen Text (z. B. eine Meldung von yt-dlp) und liefert
+    die erste aussagekräftige Zeile: ohne Farbcodes und Steuerzeichen, ohne das
+    vorangestellte "ERROR:" und auf `limit` Zeichen gekürzt. Bleibt nichts übrig,
+    steht dort der Name der Ausnahme bzw. "Unbekannter Fehler".
+    """
+    text = ""
+    for line in _ANSI_ESCAPE_RE.sub("", str(error)).splitlines():
+        line = _ERROR_PREFIX_RE.sub("", _CONTROL_CHARS_RE.sub(" ", line).strip()).strip()
+        if line:
+            text = line
+            break
+    if not text:
+        text = type(error).__name__ if isinstance(error, BaseException) else "Unbekannter Fehler"
+    limit = max(1, int(limit))
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
     return text
 
 
@@ -1959,15 +1953,15 @@ def _clean_ytm_detail(data, default_title):
     return clean
 
 
-def _is_allowed_image_host(host):
+def _is_allowed_image_host(host, hosts=IMAGE_HOST_SUFFIXES):
     if not isinstance(host, str) or not host:
         return False
     host = host.lower()
-    return any(host == suffix or host.endswith("." + suffix) for suffix in IMAGE_HOST_SUFFIXES)
+    return any(host == suffix or host.endswith("." + suffix) for suffix in hosts)
 
 
-def _normalize_image_url(url):
-    """Nur https-URLs bekannter Bild-Hosts sind erlaubt.
+def _normalize_image_url(url, hosts=IMAGE_HOST_SUFFIXES):
+    """Nur https-URLs bekannter Bild-Hosts (`hosts`: exakt oder als Subdomain) sind erlaubt.
 
     Kein http://, file://, ftp://, data: und keine beliebigen Hosts: sonst könnten
     Suchergebnisse die App Anfragen an localhost / das LAN schicken lassen (SSRF).
@@ -1988,7 +1982,7 @@ def _normalize_image_url(url):
         return ""
     if parts.scheme.lower() != "https" or "@" in parts.netloc:
         return ""
-    if port not in (None, 443) or not _is_allowed_image_host(host):
+    if port not in (None, 443) or not _is_allowed_image_host(host, hosts):
         return ""
     return url
 
@@ -1998,9 +1992,14 @@ class _ImageRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = IMAGE_MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _normalize_image_url(newurl):
+        # Die Host-Liste der ursprünglichen Anfrage gilt für die ganze Weiterleitungskette.
+        hosts = getattr(req, "yplayer_image_hosts", IMAGE_HOST_SUFFIXES)
+        if not _normalize_image_url(newurl, hosts):
             raise urllib.error.HTTPError(req.full_url, code, "Weiterleitung auf nicht erlaubte Adresse", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.yplayer_image_hosts = hosts
+        return new_req
 
 
 def _build_image_opener():
@@ -2064,9 +2063,10 @@ def _is_valid_image(data):
     return _decode_image(data, max_edge=64) is not None
 
 
-def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE_FETCH_DEADLINE):
+def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE_FETCH_DEADLINE,
+                       hosts=IMAGE_HOST_SUFFIXES):
     """Lädt ein Bild über https; None bei Fehler, Übergröße, Zeitüberschreitung oder ungültigen Daten."""
-    url = _normalize_image_url(url)
+    url = _normalize_image_url(url, hosts)
     if not url:
         return None
     # Gesamtfrist: das Socket-Timeout gilt nur je Lesevorgang und würde einen
@@ -2074,12 +2074,13 @@ def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE
     stop_at = time.monotonic() + deadline
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        req.yplayer_image_hosts = hosts
         resp = _IMAGE_OPENER.open(req, timeout=timeout)
         if resp is None:
             return None
         with resp:
             # Weiterleitungen prüft bereits _ImageRedirectHandler; dies ist nur ein Netz darunter
-            if not _normalize_image_url(resp.geturl() or url):
+            if not _normalize_image_url(resp.geturl() or url, hosts):
                 return None
             expected = None
             headers = getattr(resp, "headers", None)
@@ -2545,7 +2546,11 @@ DISCORD_OP_PING = 3
 DISCORD_OP_PONG = 4
 
 DISCORD_IPC_TIMEOUT = 3.0               # Sekunden pro Anfrage/Antwort
-DISCORD_IPC_POLL_INTERVAL = 0.25        # Abbruch-Prüfintervall beim Lesen
+DISCORD_IPC_POLL_INTERVAL = 0.05        # Abbruch-Prüfintervall beim Lesen/Schreiben
+# Frist für das Löschen der Aktivität beim Beenden. Antwortet Discord nicht sofort,
+# wird darauf verzichtet: Mit dem Schließen der Verbindung entfernt Discord die
+# Aktivität ohnehin, und das Beenden der App darf nicht an Discord hängen.
+DISCORD_IPC_EXIT_TIMEOUT = 0.25
 DISCORD_IPC_MAX_PAYLOAD = 1024 * 1024   # Obergrenze für eine Frame-Payload (Bytes)
 
 DISCORD_TEXT_MIN = 2
@@ -2883,14 +2888,19 @@ class _WinPipe:
             raise DiscordIPCError("Discord-Pipe wurde geschlossen.")
         return self._handle
 
-    def _finish(self, ov, err):
-        """Wartet (mit Frist) auf eine überlappte Operation; liefert (Bytes, Fehlercode)."""
+    def _finish(self, ov, err, timeout=None, cancellable=True):
+        """Wartet (mit Frist) auf eine überlappte Operation; liefert (Bytes, Fehlercode).
+
+        Abbruch und Fristablauf beenden die Operation über CancelIoEx (ov.cancel());
+        das Abbruch-Ereignis wird alle DISCORD_IPC_POLL_INTERVAL Sekunden geprüft.
+        Mit cancellable=False zählt nur die Frist (Abschiedsnachricht beim Beenden).
+        """
         try:
             if err == _WIN_ERROR_IO_PENDING:
-                deadline = time.monotonic() + self.timeout
+                deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
                 while True:
                     remaining = deadline - time.monotonic()
-                    cancelled = self._cancel_event is not None and self._cancel_event.is_set()
+                    cancelled = cancellable and self._cancel_event is not None and self._cancel_event.is_set()
                     if cancelled or remaining <= 0:
                         ov.cancel()
                         break
@@ -2918,9 +2928,9 @@ class _WinPipe:
         data = ov.getbuffer() or b""
         return bytes(data[:transferred])
 
-    def write(self, data):
+    def write(self, data, timeout=None, cancellable=True):
         ov, err = self._api.WriteFile(self._require_handle(), bytes(data), overlapped=True)
-        transferred, err = self._finish(ov, err)
+        transferred, err = self._finish(ov, err, timeout=timeout, cancellable=cancellable)
         if err == _WIN_ERROR_OPERATION_ABORTED:
             raise DiscordIPCError("Zeitüberschreitung beim Schreiben auf die Discord-Pipe.")
         return transferred
@@ -3080,23 +3090,36 @@ class DiscordIPCConnection:
             buf += chunk
         return bytes(buf)
 
-    def sendall(self, data):
-        if self.is_win:
-            # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
-            # begrenzt diese Frist die Summe aller Teil-Schreibvorgänge.
-            deadline = time.monotonic() + self.timeout
-            view = memoryview(data)
-            while len(view):
+    def sendall(self, data, timeout=None, cancellable=True):
+        """Schreibt alle Bytes; bricht bei Fristablauf oder gesetztem Abbruch-Ereignis ab.
+
+        Liest die Gegenstelle nicht (voller Puffer), blockiert der Aufruf höchstens
+        DISCORD_IPC_POLL_INTERVAL Sekunden am Stück, bevor Abbruch und Frist erneut
+        geprüft werden. cancellable=False ignoriert das Abbruch-Ereignis – nur für
+        die kurze Abschiedsnachricht beim Beenden, die ihre eigene knappe Frist hat.
+        """
+        timeout = self.timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        view = memoryview(data)
+        while len(view):
+            if cancellable:
                 self._check_cancelled()
-                if time.monotonic() > deadline:
-                    raise DiscordIPCError("Zeitüberschreitung beim Schreiben auf die Discord-Pipe.")
-                written = self.handle.write(view)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscordIPCError("Zeitüberschreitung beim Schreiben an Discord.")
+            if self.is_win:
+                # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
+                # begrenzt die Schleife die Summe aller Teil-Schreibvorgänge.
+                written = self.handle.write(view, timeout=remaining, cancellable=cancellable)
                 if not written:
                     raise DiscordIPCError("Schreiben auf die Discord-Pipe fehlgeschlagen.")
-                view = view[written:]
-        else:
-            self.sock.settimeout(self.timeout)
-            self.sock.sendall(data)
+            else:
+                self.sock.settimeout(max(min(remaining, DISCORD_IPC_POLL_INTERVAL), 0.001))
+                try:
+                    written = self.sock.send(view)
+                except socket.timeout:
+                    continue
+            view = view[written:]
 
     def recv(self, size):
         """Liest bis zu `size` Bytes (mit Timeout)."""
@@ -3134,9 +3157,9 @@ class DiscordIPCConnection:
             self.sock.settimeout(self.timeout)
 
     # --- Frames -------------------------------------------------------------
-    def send_frame(self, opcode, payload):
+    def send_frame(self, opcode, payload, timeout=None, cancellable=True):
         data = json.dumps(payload).encode("utf-8")
-        self.sendall(struct.pack("<II", opcode, len(data)) + data)
+        self.sendall(struct.pack("<II", opcode, len(data)) + data, timeout=timeout, cancellable=cancellable)
 
     def recv_frame(self, timeout=None):
         """Liest genau einen Frame und liefert (Opcode, dict)."""
@@ -3608,9 +3631,12 @@ class DiscordRPCWorker(QThread):
                 self._wake_event.wait(timeout=4.0)
                 self._wake_event.clear()
         finally:
-            # Sauberes Ende: Aktivität löschen (ohne auf Antwort zu warten) und Socket schließen
+            # Sauberes Ende: Aktivität löschen und Socket schließen. Die Nachricht ist
+            # ein Versuch mit knapper Frist und ohne Warten auf die Antwort; nimmt ein
+            # hängendes Discord sie nicht sofort an, entfällt sie (das Schließen der
+            # Verbindung entfernt die Aktivität ebenfalls).
             if self.is_connected:
-                self._set_activity(None, wait_reply=False)
+                self._set_activity(None, wait_reply=False, timeout=DISCORD_IPC_EXIT_TIMEOUT, cancellable=False)
             self._disconnect()
 
     def _find_and_connect(self):
@@ -3652,7 +3678,7 @@ class DiscordRPCWorker(QThread):
         except Exception:
             return False
 
-    def _set_activity(self, activity, wait_reply=True):
+    def _set_activity(self, activity, wait_reply=True, timeout=None, cancellable=True):
         if not self.sock or not self.is_connected:
             return False
         try:
@@ -3665,7 +3691,7 @@ class DiscordRPCWorker(QThread):
                 },
                 "nonce": nonce
             }
-            self.sock.send_frame(DISCORD_OP_FRAME, req)
+            self.sock.send_frame(DISCORD_OP_FRAME, req, timeout=timeout, cancellable=cancellable)
             if wait_reply:
                 resp = self.sock.read_response(nonce=nonce)
                 if resp.get("evt") == "ERROR":
@@ -5525,12 +5551,11 @@ class YPlayerWindow(QMainWindow):
         if cached is None:
             return None
         try:
-            path = str(cached)
-            if not os.path.isfile(path):
-                return None
-            pix = QPixmap(path)
-            if not pix.isNull():
-                return make_circular_pixmap(pix, size)
+            # Wie alle anderen Bilder: Größenlimit und abgesicherter Dekoder
+            data = _read_cached_image(cached)
+            img = _decode_image(data, max_edge=max(256, int(size) * 2)) if data else None
+            if img is not None:
+                return make_circular_pixmap(QPixmap.fromImage(img), size)
         except Exception:
             pass
         return None
@@ -6543,7 +6568,7 @@ class YPlayerWindow(QMainWindow):
     def _handle_track_failure(self, message):
         if self._is_closing():
             return
-        self.lbl_stream_status.setText(f"FEHLER: {short_error_text(message)}")
+        self.lbl_stream_status.setText(f"FEHLER: {_short_error(message, limit=80)}")
         self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
         # Es läuft nichts mehr: Discord nicht auf "spielt" stehen lassen
         self.update_discord_status(is_playing=False)

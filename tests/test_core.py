@@ -4,14 +4,33 @@ import io
 import json
 import os
 import stat
+import struct
 import sys
 import time
+import urllib.error
+import urllib.request
+import zlib
+from email.message import Message
 
 import pytest
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX-Dateirechte")
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+def _png_chunk(kind, payload):
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+
+def _png(width, height, complete=True):
+    """Gültiges einfarbiges PNG; complete=False liefert nur einen Kopf mit behaupteter Größe."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    raw = b"".join(b"\0" + b"\0" * (width * 4) for _ in range(height)) if complete else b"\0" * 64
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(raw)) + _png_chunk(b"IEND", b""))
+
+
+PNG = _png(8, 8)
 VALID_HASH = "0123456789abcdef0123456789abcdef"
 
 
@@ -219,6 +238,14 @@ def test_is_valid_discord_id(yp, value, ok):
 # Discord-Avatar
 # ----------------------------------------------------------------------------
 class _FakeResponse(io.BytesIO):
+    def __init__(self, body, url):
+        super().__init__(body)
+        self._url = url
+        self.headers = {}
+
+    def geturl(self):
+        return self._url
+
     def __enter__(self):
         return self
 
@@ -228,26 +255,30 @@ class _FakeResponse(io.BytesIO):
 
 @pytest.fixture
 def fake_net(yp, monkeypatch, tmp_path):
-    """Ersetzt urlopen; es findet kein echter Netzwerkzugriff statt."""
+    """Ersetzt den Bild-Opener; es findet kein echter Netzwerkzugriff statt."""
     thumbs = tmp_path / "thumbs"
     thumbs.mkdir()
     monkeypatch.setattr(yp, "CACHE_THUMBS", thumbs)
     calls = []
-    state = {"body": PNG, "error": None}
+    state = {"body": PNG, "error": None, "final_url": None}
 
-    def fake_urlopen(req, timeout=None):
+    def fake_open(req, timeout=None):
         calls.append((req.full_url, timeout))
         if state["error"]:
             raise state["error"]
-        return _FakeResponse(state["body"])
+        return _FakeResponse(state["body"], state["final_url"] or req.full_url)
 
-    monkeypatch.setattr(yp.urllib.request, "urlopen", fake_urlopen)
+    def no_urlopen(*args, **kwargs):
+        raise AssertionError("Avatare müssen über den abgesicherten Bild-Opener geladen werden")
+
+    monkeypatch.setattr(yp._IMAGE_OPENER, "open", fake_open)
+    monkeypatch.setattr(yp.urllib.request, "urlopen", no_urlopen)
     state["calls"] = calls
     state["thumbs"] = thumbs
     return state
 
 
-def test_avatar_download_ok(yp, fake_net):
+def test_avatar_download_ok(yp, qapp, fake_net):
     path = yp.download_discord_avatar("123", VALID_HASH)
     assert path == str(fake_net["thumbs"] / "discord_avatar_123.png")
     assert open(path, "rb").read() == PNG
@@ -257,7 +288,7 @@ def test_avatar_download_ok(yp, fake_net):
     assert os.listdir(fake_net["thumbs"]) == ["discord_avatar_123.png"]
 
 
-def test_avatar_animated_hash_and_int_id(yp, fake_net):
+def test_avatar_animated_hash_and_int_id(yp, qapp, fake_net):
     assert yp.download_discord_avatar(123, "a_" + VALID_HASH)
     assert fake_net["calls"][0][0].endswith(f"/avatars/123/a_{VALID_HASH}.png?size=128")
 
@@ -270,12 +301,12 @@ def test_avatar_rejects_unsafe_user_id(yp, fake_net, user_id):
 
 
 @pytest.mark.parametrize("avatar_hash", [None, "", "../../../etc", "abc?x=1#", "zz" * 16, 12345, "a/b"])
-def test_avatar_unsafe_hash_uses_default_avatar(yp, fake_net, avatar_hash):
+def test_avatar_unsafe_hash_uses_default_avatar(yp, qapp, fake_net, avatar_hash):
     assert yp.download_discord_avatar("7", avatar_hash)
     assert fake_net["calls"][0][0] == "https://cdn.discordapp.com/embed/avatars/2.png"
 
 
-def test_avatar_network_error_falls_back_to_cache(yp, fake_net):
+def test_avatar_network_error_falls_back_to_cache(yp, qapp, fake_net):
     fake_net["error"] = OSError("offline")
     assert yp.download_discord_avatar("5", VALID_HASH) is None
     cached = fake_net["thumbs"] / "discord_avatar_5.png"
@@ -283,8 +314,15 @@ def test_avatar_network_error_falls_back_to_cache(yp, fake_net):
     assert yp.download_discord_avatar("5", VALID_HASH) == str(cached)
 
 
-@pytest.mark.parametrize("body", [b"", b"<html>Login</html>"])
-def test_avatar_non_png_does_not_overwrite_cache(yp, fake_net, body):
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'
+
+
+@pytest.mark.parametrize("body", [
+    b"", b"<html>Login</html>", SVG,
+    b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,      # nur die Signatur, kein dekodierbares Bild
+    _png(20000, 20000, complete=False),         # Kopf behauptet riesige Abmessungen
+])
+def test_avatar_undecodable_or_disallowed_image_does_not_overwrite_cache(yp, qapp, fake_net, body):
     cached = fake_net["thumbs"] / "discord_avatar_5.png"
     cached.write_bytes(PNG)
     fake_net["body"] = body
@@ -293,11 +331,51 @@ def test_avatar_non_png_does_not_overwrite_cache(yp, fake_net, body):
     assert os.listdir(fake_net["thumbs"]) == ["discord_avatar_5.png"]
 
 
-def test_avatar_oversized_is_rejected(yp, fake_net, monkeypatch):
+def test_avatar_oversized_is_rejected(yp, qapp, fake_net, monkeypatch):
     monkeypatch.setattr(yp, "MAX_AVATAR_BYTES", 16)
-    fake_net["body"] = PNG  # 40 Bytes > 16
+    fake_net["body"] = PNG  # deutlich mehr als 16 Bytes
+    assert len(PNG) > 16
     assert yp.download_discord_avatar("5", VALID_HASH) is None
     assert os.listdir(fake_net["thumbs"]) == []
+
+
+def test_avatar_response_from_other_host_is_rejected(yp, qapp, fake_net):
+    # Netz unter dem Weiterleitungs-Handler: die endgültige Adresse muss Discords CDN sein
+    for final_url in ("https://i.ytimg.com/x.png", "https://evil.example/x.png", "http://cdn.discordapp.com/x.png"):
+        fake_net["final_url"] = final_url
+        assert yp.download_discord_avatar("5", VALID_HASH) is None
+    assert os.listdir(fake_net["thumbs"]) == []
+
+
+def test_discord_cdn_is_allowed_only_for_the_avatar(yp, qapp, fake_net):
+    url = f"https://cdn.discordapp.com/avatars/5/{VALID_HASH}.png"
+    assert yp._normalize_image_url(url) == ""
+    assert yp._fetch_image_bytes(url) is None
+    assert fake_net["calls"] == []
+    assert yp._normalize_image_url(url, yp.DISCORD_AVATAR_HOSTS) == url
+    for other in ("https://discordapp.com/x.png", "https://cdn.discordapp.com.evil.example/x.png",
+                  "https://evilcdn.discordapp.com.example/x.png", "http://cdn.discordapp.com/x.png",
+                  "https://cdn.discordapp.com:8443/x.png", "https://i.ytimg.com/x.png"):
+        assert yp._normalize_image_url(other, yp.DISCORD_AVATAR_HOSTS) == ""
+
+
+def test_avatar_redirects_stay_on_discord_cdn(yp):
+    handler = yp._ImageRedirectHandler()
+    req = urllib.request.Request("https://cdn.discordapp.com/avatars/5/x.png")
+    req.yplayer_image_hosts = yp.DISCORD_AVATAR_HOSTS
+    for target in ("https://i.ytimg.com/x.png", "https://127.0.0.1/x", "http://cdn.discordapp.com/x.png"):
+        with pytest.raises(urllib.error.HTTPError):
+            handler.redirect_request(req, io.BytesIO(b""), 302, "Found", Message(), target)
+    new = handler.redirect_request(req, io.BytesIO(b""), 302, "Found", Message(), "https://cdn.discordapp.com/b.png")
+    assert new.full_url == "https://cdn.discordapp.com/b.png"
+    # Die Beschränkung gilt auch für den nächsten Sprung der Kette
+    assert new.yplayer_image_hosts == yp.DISCORD_AVATAR_HOSTS
+    with pytest.raises(urllib.error.HTTPError):
+        handler.redirect_request(new, io.BytesIO(b""), 302, "Found", Message(), "https://i.ytimg.com/x.png")
+    # Gewöhnliche Bildabrufe dürfen umgekehrt nicht zu Discords CDN umgeleitet werden
+    plain = urllib.request.Request("https://i.ytimg.com/a.jpg")
+    with pytest.raises(urllib.error.HTTPError):
+        handler.redirect_request(plain, io.BytesIO(b""), 302, "Found", Message(), "https://cdn.discordapp.com/b.png")
 
 
 # ----------------------------------------------------------------------------
