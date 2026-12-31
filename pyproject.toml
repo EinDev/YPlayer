@@ -19,5 +19,9 @@ extend-include = ["YPlayer", "*.pyw"]
 # UP, SIM, RUF, S, BLE - siehe Kommentar in .github/workflows/ci.yml.
 select = ["E4", "E7", "E9", "F", "W", "B", "PLE"]
 
+[tool.ruff.lint.per-file-ignores]
+# Der Venv-Neustart muss vor allen Drittanbieter-Importen stehen.
+"YPlayer.py" = ["E402"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

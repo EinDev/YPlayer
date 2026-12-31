@@ -85,6 +85,7 @@ def _reexec_in_venv():
 _reexec_in_venv()
 
 import json
+import random
 import re
 import tempfile
 import datetime
@@ -100,7 +101,7 @@ from pathlib import Path
 
 # PyQt6 & QtSvg Imports
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, QUrl, QSize, QRunnable, QThreadPool, QByteArray
+    Qt, QThread, pyqtSignal, QUrl, QSize, QRunnable, QThreadPool, QByteArray, QTimer
 )
 from PyQt6.QtGui import (
     QPixmap, QImage, QFont, QKeySequence, QShortcut, QIcon, QPainter, QPainterPath
@@ -637,8 +638,6 @@ def build_ytmusic_from_saved():
 # -----------------------------------------------------------------------------
 # Audio-Cache & Download Engine
 # -----------------------------------------------------------------------------
-import random
-from PyQt6.QtCore import QTimer
 
 # YouTube-Video-IDs bestehen aus genau 11 Zeichen dieses Zeichensatzes.
 TRACK_ID_RE = re.compile(r'[A-Za-z0-9_-]{11}')

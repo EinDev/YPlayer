@@ -56,3 +56,6 @@ YPlayer-Windows-Builds/
 *~
 .DS_Store
 Thumbs.db
+
+# Claude Code (Agent-Worktrees, lokale Einstellungen)
+.claude/
