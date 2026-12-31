@@ -271,11 +271,30 @@ def is_valid_discord_id(value):
 
 
 def load_discord_session():
+    """Liest die gespeicherte Discord-Sitzung; liefert nur geprüfte Felder (oder None).
+
+    Die Datei kann von Hand oder von anderen Programmen verändert worden sein.
+    Deshalb läuft ihr Inhalt durch dieselbe Prüfung wie die Daten aus dem
+    Discord-Handshake; unbekannte Schlüssel (z. B. ein gespeicherter
+    "avatar_path") werden verworfen. Der Avatar-Pfad wird stets aus der
+    geprüften ID abgeleitet (discord_avatar_cache_path).
+    """
     data = load_json(DISCORD_SESSION_FILE, {})
+    if not isinstance(data, dict):
+        return None
     # Die ID wird später in Dateinamen eingesetzt, daher nur gültige Snowflakes akzeptieren
-    if data and is_valid_discord_id(data.get("id")) and data.get("username"):
-        return data
-    return None
+    username = data.get("username")
+    if not (is_valid_discord_id(data.get("id")) and isinstance(username, str) and username.strip()):
+        return None
+    user = sanitize_discord_user(data)
+    if not user:
+        return None
+    # Optionale Felder, die in der Datei fehlen, nicht als None hinzuerfinden.
+    user = {key: value for key, value in user.items() if value is not None or key in data}
+    logged_in_at = data.get("logged_in_at")
+    if isinstance(logged_in_at, int) and not isinstance(logged_in_at, bool) and 0 < logged_in_at < 10 ** 11:
+        user["logged_in_at"] = logged_in_at
+    return user
 
 
 def save_discord_session(user_data):
@@ -1519,6 +1538,38 @@ def _safe_int(value, default=0):
         return default
 
 
+# Nur Vorschaubilder von YouTube/Google werden an Discord weitergereicht. Jede
+# andere Adresse würde Discord (und damit die Clients aller Betrachter) zu einem
+# fremden Server schicken.
+_DISCORD_IMAGE_HOSTS = ("i.ytimg.com",)
+_DISCORD_IMAGE_HOST_SUFFIXES = (".ytimg.com", ".googleusercontent.com", ".ggpht.com")
+
+
+def _is_discord_image_url(url):
+    """True für https-Vorschaubilder von YouTube/Google (Prüfung des Hostnamens)."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    if len(url) > DISCORD_IMAGE_KEY_MAX or not url.isascii() or not url.isprintable():
+        return False
+    if any(ch in url for ch in " \\\"<>"):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username is not None or parts.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+    # Der Hostname muss exakt so in der Adresse stehen (keine Tricks mit "@" o. Ä.)
+    netloc = parts.netloc.lower()
+    if netloc not in (host, f"{host}:443"):
+        return False
+    return host in _DISCORD_IMAGE_HOSTS or host.endswith(_DISCORD_IMAGE_HOST_SUFFIXES)
+
+
 def build_discord_activity(track, is_playing, position_ms=0, duration_ms=0, now=None):
     """Erzeugt eine von Discord akzeptierte Activity-Payload für einen Track."""
     if not isinstance(track, dict):
@@ -1536,8 +1587,7 @@ def build_discord_activity(track, is_playing, position_ms=0, duration_ms=0, now=
         pos_sec = min(pos_sec, dur_sec)
 
     large_image = "youtube_music"
-    if (isinstance(thumb, str) and thumb.startswith(("https://", "http://"))
-            and len(thumb) <= DISCORD_IMAGE_KEY_MAX and thumb.isprintable() and " " not in thumb):
+    if _is_discord_image_url(thumb):
         large_image = thumb
 
     activity = {
@@ -1610,6 +1660,256 @@ def discord_avatar_cache_path(user_id):
     return CACHE_THUMBS / f"discord_avatar_{uid}.png"
 
 
+# --- Windows: Named Pipe ------------------------------------------------------
+# Achtung: Dieser Zweig läuft nur unter Windows (sys.platform == "win32").
+# Konstanten aus winbase.h / winnt.h / winerror.h.
+_WIN_GENERIC_READ = 0x80000000
+_WIN_GENERIC_WRITE = 0x40000000
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_FLAG_OVERLAPPED = 0x40000000
+# Ohne SECURITY_SQOS_PRESENT dürfte der Pipe-Server den Client mit
+# SecurityImpersonation nachahmen (ImpersonateNamedPipeClient). Mit
+# SECURITY_IDENTIFICATION kann er die Identität nur noch abfragen.
+_WIN_SECURITY_SQOS_PRESENT = 0x00100000
+_WIN_SECURITY_IDENTIFICATION = 0x00010000
+_WIN_PIPE_OPEN_FLAGS = _WIN_FILE_FLAG_OVERLAPPED | _WIN_SECURITY_SQOS_PRESENT | _WIN_SECURITY_IDENTIFICATION
+_WIN_ERROR_IO_PENDING = 997
+_WIN_ERROR_OPERATION_ABORTED = 995
+_WIN_WAIT_TIMEOUT = 0x102
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_TOKEN_QUERY = 0x0008
+_WIN_TOKEN_USER_CLASS = 1               # TOKEN_INFORMATION_CLASS.TokenUser
+_WIN_TOKEN_USER_BUFFER = 256            # > sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE (68)
+
+_win_security_dll_cache = None
+
+
+def _win_security_dlls():
+    """kernel32/advapi32 mit vollständig deklarierten Signaturen (nur Windows)."""
+    global _win_security_dll_cache
+    if _win_security_dll_cache is None:
+        import ctypes
+        from ctypes import wintypes
+
+        # Eigene WinDLL-Instanzen: die Deklarationen verändern ctypes.windll nicht.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+        kernel32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+        kernel32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        advapi32.EqualSid.restype = wintypes.BOOL
+        _win_security_dll_cache = (kernel32, advapi32)
+    return _win_security_dll_cache
+
+
+def _win_process_user_sid(process, kernel32, advapi32):
+    """Liest die Benutzer-SID eines Prozesses.
+
+    Liefert (Puffer, SID-Zeiger) oder None. Die SID liegt *im* Puffer – er muss
+    so lange referenziert bleiben, wie der Zeiger benutzt wird.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(process, _WIN_TOKEN_QUERY, ctypes.byref(token)):
+        return None
+    if not token.value:
+        return None
+    try:
+        buf = ctypes.create_string_buffer(_WIN_TOKEN_USER_BUFFER)
+        needed = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token, _WIN_TOKEN_USER_CLASS, buf, _WIN_TOKEN_USER_BUFFER, ctypes.byref(needed)
+        ):
+            return None
+        # TOKEN_USER beginnt mit SID_AND_ATTRIBUTES.Sid (PSID an Offset 0).
+        sid = ctypes.c_void_p.from_buffer(buf).value
+        if not sid:
+            return None
+        return buf, sid
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _win_pipe_server_is_current_user(pipe_handle, kernel32=None, advapi32=None):
+    """True, wenn der Serverprozess der Pipe dem aktuellen Benutzer gehört.
+
+    Unter Windows darf jeder lokale Benutzer eine Pipe namens "discord-ipc-N"
+    anlegen. Bevor irgendetwas gesendet wird, wird deshalb der Besitzer des
+    Serverprozesses mit dem eigenen Benutzer verglichen. Jeder Fehler (auch
+    "Zugriff verweigert" beim Öffnen des fremden Prozesses) gilt als "nein".
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        if kernel32 is None or advapi32 is None:
+            kernel32, advapi32 = _win_security_dlls()
+
+        pid = wintypes.ULONG(0)
+        if not kernel32.GetNamedPipeServerProcessId(pipe_handle, ctypes.byref(pid)):
+            return False
+        if not pid.value:
+            return False
+
+        process = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not process:
+            return False
+        try:
+            server = _win_process_user_sid(process, kernel32, advapi32)
+        finally:
+            kernel32.CloseHandle(process)
+        if server is None:
+            return False
+
+        # GetCurrentProcess liefert ein Pseudo-Handle, das nicht geschlossen wird.
+        own = _win_process_user_sid(kernel32.GetCurrentProcess(), kernel32, advapi32)
+        if own is None:
+            return False
+        return bool(advapi32.EqualSid(server[1], own[1]))
+    except Exception:
+        return False
+
+
+class _WinPipe:
+    """Client-Ende einer Named Pipe mit überlappter E/A (nur Windows).
+
+    - Geöffnet mit SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION.
+    - Der Serverprozess muss dem eigenen Benutzer gehören (sonst DiscordIPCError).
+    - Lesen und Schreiben haben eine Frist; ein Server, der nie liest, kann
+      den Thread nicht dauerhaft in WriteFile festhalten (CancelIoEx).
+
+    Die E/A läuft über das CPython-Modul _winapi – dieselben Aufrufe, die auch
+    multiprocessing.connection.PipeConnection verwendet.
+    """
+
+    def __init__(self, path, timeout=DISCORD_IPC_TIMEOUT, cancel_event=None, winapi=None, owner_check=None):
+        if winapi is None:
+            import _winapi as winapi
+        self._api = winapi
+        self.timeout = timeout
+        self._cancel_event = cancel_event
+        self._handle = None
+        # Wirft OSError, wenn die Pipe fehlt oder belegt ist (INVALID_HANDLE_VALUE).
+        self._handle = winapi.CreateFile(
+            path, _WIN_GENERIC_READ | _WIN_GENERIC_WRITE, 0, 0, _WIN_OPEN_EXISTING, _WIN_PIPE_OPEN_FLAGS, 0
+        )
+        try:
+            check = _win_pipe_server_is_current_user if owner_check is None else owner_check
+            if not check(self._handle):
+                raise DiscordIPCError("Discord-Pipe gehört einem anderen Benutzer.")
+        except BaseException:
+            self.close()
+            raise
+
+    def _require_handle(self):
+        if self._handle is None:
+            raise DiscordIPCError("Discord-Pipe wurde geschlossen.")
+        return self._handle
+
+    def _finish(self, ov, err):
+        """Wartet (mit Frist) auf eine überlappte Operation; liefert (Bytes, Fehlercode)."""
+        try:
+            if err == _WIN_ERROR_IO_PENDING:
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    cancelled = self._cancel_event is not None and self._cancel_event.is_set()
+                    if cancelled or remaining <= 0:
+                        ov.cancel()
+                        break
+                    wait_ms = max(1, int(min(remaining, DISCORD_IPC_POLL_INTERVAL) * 1000))
+                    if self._api.WaitForMultipleObjects([ov.event], False, wait_ms) != _WIN_WAIT_TIMEOUT:
+                        break
+        except BaseException:
+            ov.cancel()
+            raise
+        finally:
+            # Erst zurückkehren, wenn der Kernel die Operation wirklich beendet
+            # (oder abgebrochen) hat – vorher dürfen die Puffer nicht freigegeben werden.
+            transferred, err = ov.GetOverlappedResult(True)
+        return transferred, err
+
+    def bytes_available(self):
+        """Anzahl der ohne Blockieren lesbaren Bytes (OSError, wenn die Pipe zu ist)."""
+        return self._api.PeekNamedPipe(self._require_handle(), 0)[0]
+
+    def read(self, size):
+        ov, err = self._api.ReadFile(self._require_handle(), size, overlapped=True)
+        transferred, err = self._finish(ov, err)
+        if err == _WIN_ERROR_OPERATION_ABORTED:
+            raise DiscordIPCError("Zeitüberschreitung beim Lesen von der Discord-Pipe.")
+        data = ov.getbuffer() or b""
+        return bytes(data[:transferred])
+
+    def write(self, data):
+        ov, err = self._api.WriteFile(self._require_handle(), bytes(data), overlapped=True)
+        transferred, err = self._finish(ov, err)
+        if err == _WIN_ERROR_OPERATION_ABORTED:
+            raise DiscordIPCError("Zeitüberschreitung beim Schreiben auf die Discord-Pipe.")
+        return transferred
+
+    def close(self):
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                self._api.CloseHandle(handle)
+            except Exception:
+                pass
+
+
+# --- POSIX: Besitzer der Gegenstelle -------------------------------------------
+def _getpeereid_uid(fd, libc=None):
+    """Effektive UID der Gegenstelle über getpeereid(3) (macOS/BSD); sonst None."""
+    import ctypes
+
+    try:
+        if libc is None:
+            libc = ctypes.CDLL(None, use_errno=True)
+        getpeereid = libc.getpeereid
+    except (OSError, AttributeError):
+        return None
+    # int getpeereid(int s, uid_t *euid, gid_t *egid); uid_t/gid_t sind dort 32 Bit ohne Vorzeichen.
+    uid = ctypes.c_uint32(0)
+    gid = ctypes.c_uint32(0)
+    try:
+        getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+        getpeereid.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        pass
+    try:
+        if getpeereid(fd, ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            return None
+    except Exception:
+        return None
+    return uid.value
+
+
+def _is_private_directory(path):
+    """True, wenn das Verzeichnis dem Benutzer gehört und nur er darin schreiben darf."""
+    import stat
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError, TypeError):
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not (st.st_mode & 0o022)
+
+
 class DiscordIPCConnection:
     def __init__(self, path, timeout=DISCORD_IPC_TIMEOUT, cancel_event=None):
         self.path = path
@@ -1619,7 +1919,8 @@ class DiscordIPCConnection:
         self.handle = None
         self.sock = None
         if self.is_win:
-            self.handle = open(path, "r+b", buffering=0)
+            # Prüft vor dem Handshake, dass der Pipe-Server dem eigenen Benutzer gehört.
+            self.handle = _WinPipe(path, timeout=timeout, cancel_event=cancel_event)
         else:
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
@@ -1644,18 +1945,36 @@ class DiscordIPCConnection:
 
     # --- Sicherheit ---------------------------------------------------------
     def _peer_uid(self):
-        so_peercred = getattr(socket, "SO_PEERCRED", None)
-        if so_peercred is None:
-            return None
-        creds = self.sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
-        _pid, uid, _gid = struct.unpack("3i", creds)
-        return uid
+        """UID des Prozesses am anderen Ende; None, wenn das System sie nicht verrät."""
+        if sys.platform.startswith("linux"):
+            so_peercred = getattr(socket, "SO_PEERCRED", None)
+            if so_peercred is None:
+                return None
+            # struct ucred (Linux): pid_t pid; uid_t uid; gid_t gid – uid/gid ohne
+            # Vorzeichen, sonst würden UIDs ab 2^31 nie übereinstimmen.
+            fmt = "iII"
+            try:
+                creds = self.sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize(fmt))
+                _pid, uid, _gid = struct.unpack(fmt, creds)
+            except (OSError, struct.error):
+                return None
+            return uid
+        # macOS/BSD: SO_PEERCRED fehlt oder hat ein anderes Layout -> getpeereid(3).
+        return _getpeereid_uid(self.sock.fileno())
 
     def _verify_peer(self):
         # Die Gegenstelle muss dem eigenen Benutzer gehören. Sonst könnte ein
         # anderer lokaler Benutzer z. B. in /tmp einen gefälschten Socket ablegen.
         uid = self._peer_uid()
-        if uid is not None and uid != os.getuid():
+        if uid is None:
+            # Ohne Auskunft des Kernels zählt nur der Ort: Der Socket muss in einem
+            # Verzeichnis liegen, in dem ausschließlich der eigene Benutzer Dateien
+            # anlegen darf (z. B. $XDG_RUNTIME_DIR oder das private $TMPDIR von
+            # macOS). In /tmp könnte jeder den Socket untergeschoben haben.
+            if not (self.path and _is_private_directory(os.path.dirname(os.path.abspath(self.path)))):
+                raise DiscordIPCError("Besitzer des Discord-Sockets lässt sich nicht prüfen.")
+            return
+        if uid != os.getuid():
             raise DiscordIPCError("Discord-Socket gehört einem anderen Benutzer.")
 
     # --- Rohdaten -----------------------------------------------------------
@@ -1664,18 +1983,10 @@ class DiscordIPCConnection:
             raise DiscordIPCError("Abgebrochen.")
 
     def _win_bytes_available(self):
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        avail = wintypes.DWORD(0)
-        os_handle = msvcrt.get_osfhandle(self.handle.fileno())
-        ok = ctypes.windll.kernel32.PeekNamedPipe(
-            wintypes.HANDLE(os_handle), None, 0, None, ctypes.byref(avail), None
-        )
-        if not ok:
-            raise DiscordIPCError("Discord-Pipe wurde geschlossen.")
-        return avail.value
+        try:
+            return self.handle.bytes_available()
+        except OSError as e:
+            raise DiscordIPCError("Discord-Pipe wurde geschlossen.") from e
 
     def _recv_some(self, size, wait):
         """Liest bis zu `size` Bytes; None bei Zeitablauf, b"" bei Verbindungsende."""
@@ -1710,8 +2021,14 @@ class DiscordIPCConnection:
 
     def sendall(self, data):
         if self.is_win:
+            # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
+            # begrenzt diese Frist die Summe aller Teil-Schreibvorgänge.
+            deadline = time.monotonic() + self.timeout
             view = memoryview(data)
             while len(view):
+                self._check_cancelled()
+                if time.monotonic() > deadline:
+                    raise DiscordIPCError("Zeitüberschreitung beim Schreiben auf die Discord-Pipe.")
                 written = self.handle.write(view)
                 if not written:
                     raise DiscordIPCError("Schreiben auf die Discord-Pipe fehlgeschlagen.")
@@ -1737,8 +2054,23 @@ class DiscordIPCConnection:
         if self.is_win:
             return self._win_bytes_available() > 0
         import select
-        readable, _, _ = select.select([self.sock], [], [], 0)
-        return bool(readable)
+        if hasattr(select, "poll"):
+            # select.select() scheitert mit ValueError, sobald die Deskriptor-Nummer
+            # FD_SETSIZE (1024) erreicht; poll() kennt diese Grenze nicht.
+            poller = select.poll()
+            poller.register(self.sock.fileno(), select.POLLIN | select.POLLPRI)
+            return bool(poller.poll(0))
+        # Ohne poll(): einen Blick in den Empfangspuffer werfen, ohne zu blockieren.
+        self.sock.setblocking(False)
+        try:
+            self.sock.recv(1, socket.MSG_PEEK)
+            return True
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True  # Verbindungsfehler: der nächste Lesevorgang meldet ihn
+        finally:
+            self.sock.settimeout(self.timeout)
 
     # --- Frames -------------------------------------------------------------
     def send_frame(self, opcode, payload):
@@ -1816,11 +2148,15 @@ class DiscordIPCConnection:
 
 
 def _is_own_discord_socket(path):
-    """Nur Sockets akzeptieren, die dem aktuellen Benutzer gehören."""
+    """Nur echte Sockets akzeptieren, die dem aktuellen Benutzer gehören.
+
+    lstat statt stat: ein Symlink namens "discord-ipc-N" (den in /tmp jeder
+    anlegen kann) wird nicht verfolgt und damit nie akzeptiert.
+    """
     import stat
     try:
-        st = os.stat(path)
-    except OSError:
+        st = os.lstat(path)
+    except (OSError, ValueError):
         return False
     return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
 
@@ -1890,6 +2226,51 @@ def open_discord_connection(client_id, cancel_event=None):
     return None
 
 
+def _is_path_inside(path, root):
+    try:
+        path = os.path.realpath(path)
+        root = os.path.realpath(root)
+        return path == root or os.path.commonpath([path, root]) == root
+    except (OSError, ValueError):
+        return False
+
+
+def _child_process_env(environ=None, frozen=None):
+    """Umgebung für fremde Programme (z. B. Discord); None = unverändert erben.
+
+    Im PyInstaller-Build/AppImage zeigt LD_LIBRARY_PATH auf die mitgelieferten
+    Bibliotheken. Ein damit gestartetes System-Programm würde diese statt
+    seiner eigenen laden und abstürzen (oder Fremdcode laden). PyInstaller
+    sichert den ursprünglichen Wert in LD_LIBRARY_PATH_ORIG (fehlt, wenn die
+    Variable vorher nicht gesetzt war); AppRun stellt zusätzlich Pfade unter
+    $APPDIR voran – beide Anteile werden hier entfernt.
+    """
+    environ = os.environ if environ is None else environ
+    frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    appdir = environ.get("APPDIR") or ""
+    if os.name != "posix" or not (frozen or appdir):
+        return None
+
+    env = dict(environ)
+    if frozen:
+        value = env.get("LD_LIBRARY_PATH_ORIG")
+    else:
+        value = env.get("LD_LIBRARY_PATH")
+    entries = []
+    for entry in (value or "").split(":"):
+        # Leere Einträge bedeuten "aktuelles Verzeichnis" und werden nie weitergegeben.
+        if not entry:
+            continue
+        if appdir and os.path.isabs(appdir) and _is_path_inside(entry, appdir):
+            continue
+        entries.append(entry)
+    if entries:
+        env["LD_LIBRARY_PATH"] = ":".join(entries)
+    else:
+        env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def _spawn_detached(args):
     """Startet einen Prozess losgelöst von YPlayer, ohne auf ihn zu warten."""
     kwargs = {
@@ -1898,6 +2279,9 @@ def _spawn_detached(args):
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
     }
+    child_env = _child_process_env()
+    if child_env is not None:
+        kwargs["env"] = child_env
     if sys.platform == "win32":
         kwargs["creationflags"] = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -2449,7 +2833,9 @@ class YPlayerWindow(QMainWindow):
 
         # Discord Rich Presence Engine
         self.discord_worker = DiscordRPCWorker()
-        self.discord_worker.set_enabled(self.settings.get("discord_rpc", True))
+        # Nur mit eingeschalteter Rich Presence UND angemeldetem Discord-Konto
+        # verbinden - im Gast-Modus wird Discord gar nicht erst angesprochen.
+        self._sync_discord_worker_enabled()
         self.discord_worker.connection_changed.connect(self.on_discord_connection_changed)
         self.discord_worker.user_authenticated.connect(self.on_discord_user_authenticated)
         self.discord_worker.start()
@@ -4025,24 +4411,21 @@ class YPlayerWindow(QMainWindow):
         # Liest ausschließlich aus dem lokalen Cache – kein Netzwerkzugriff im UI-Thread.
         if not isinstance(user_data, dict):
             return None
-        candidates = []
-        av_path = user_data.get("avatar_path")
-        if isinstance(av_path, str) and av_path:
-            candidates.append(av_path)
+        # Ein in den Daten mitgeliefertes "avatar_path" wird bewusst ignoriert: der
+        # Pfad wird immer aus der geprüften ID abgeleitet, damit weder die
+        # Sitzungsdatei noch Discord eine beliebige Datei laden lassen können.
         cached = discord_avatar_cache_path(user_data.get("id"))
-        if cached is not None:
-            candidates.append(str(cached))
-
-        for path in candidates:
-            try:
-                if not os.path.isfile(path):
-                    continue
-                pix = QPixmap(path)
-                if not pix.isNull():
-                    return make_circular_pixmap(pix, size)
-            except Exception:
-                pass
-
+        if cached is None:
+            return None
+        try:
+            path = str(cached)
+            if not os.path.isfile(path):
+                return None
+            pix = QPixmap(path)
+            if not pix.isNull():
+                return make_circular_pixmap(pix, size)
+        except Exception:
+            pass
         return None
 
     def on_discord_user_authenticated(self, user):
@@ -4057,9 +4440,6 @@ class YPlayerWindow(QMainWindow):
             return
 
         same_user = str(self.discord_user.get("id")) == user["id"]
-        cached = discord_avatar_cache_path(user["id"])
-        if cached is not None and cached.exists():
-            user["avatar_path"] = str(cached)
         logged_in_at = self.discord_user.get("logged_in_at") if same_user else None
         user["logged_in_at"] = logged_in_at if isinstance(logged_in_at, int) else int(time.time())
 
@@ -4227,9 +4607,6 @@ class YPlayerWindow(QMainWindow):
             message = "Ungültige Antwort beim Discord-Handshake."
 
         if success:
-            cached = discord_avatar_cache_path(clean["id"])
-            if cached is not None and cached.exists():
-                clean["avatar_path"] = str(cached)
             clean["logged_in_at"] = int(time.time())
             save_discord_session(clean)
             self.discord_user = clean

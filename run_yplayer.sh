@@ -15,14 +15,14 @@ set -euo pipefail
 # (z. B. ~/.local/bin/yplayer -> <Repo>/run_yplayer.sh).
 source_path="${BASH_SOURCE[0]}"
 while [ -L "$source_path" ]; do
-    link_dir="$(cd -P -- "$(dirname -- "$source_path")" && pwd)"
+    link_dir="$(CDPATH='' cd -P -- "$(dirname -- "$source_path")" && pwd)"
     source_path="$(readlink -- "$source_path")"
     case "$source_path" in
         /*) ;;
         *) source_path="$link_dir/$source_path" ;;
     esac
 done
-script_dir="$(cd -P -- "$(dirname -- "$source_path")" && pwd)"
+script_dir="$(CDPATH='' cd -P -- "$(dirname -- "$source_path")" && pwd)"
 app="$script_dir/YPlayer.py"
 
 if [ ! -f "$app" ]; then
@@ -52,8 +52,14 @@ fi
 # Fehlende Abhaengigkeiten frueh und verstaendlich melden, statt mit einem
 # Python-Traceback abzubrechen (der beim Start ueber das Menue unsichtbar bliebe).
 if ! "$python" - <<'PY'
-import importlib.util
 import sys
+
+# "python -" setzt das aktuelle Verzeichnis an den Anfang von sys.path. Dort
+# abgelegte Dateien (z. B. importlib.py) duerfen nicht geladen werden - und
+# YPlayer.py selbst sieht das aktuelle Verzeichnis spaeter auch nicht.
+sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+import importlib.util
+
 
 if sys.version_info < (3, 10):
     sys.exit(f"Python {sys.version_info.major}.{sys.version_info.minor} ist zu alt (benötigt: 3.10+).")
