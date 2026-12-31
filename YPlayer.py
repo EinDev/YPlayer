@@ -163,6 +163,7 @@ import urllib.error
 import urllib.request
 import urllib.parse
 from pathlib import Path
+from typing import Any, Callable, TypedDict
 
 # PyQt6 & QtSvg Imports
 from PyQt6.QtCore import (
@@ -319,7 +320,9 @@ def _redact_log_url(match):
     while rest and rest[-1] in ".,;:!)]}":
         trailing = rest[-1] + trailing
         rest = rest[:-1]
-    authority, path, tail = _LOG_URL_PARTS_RE.match(rest).groups()
+    parts = _LOG_URL_PARTS_RE.match(rest)
+    assert parts is not None        # das Muster besteht nur aus *-Gruppen und passt auf jeden Text
+    authority, path, tail = parts.groups()
     host = authority.rpartition("@")[2]         # "benutzer:passwort@" entfernen
     bare_host = host.lower().rsplit(":", 1)[0] if not host.endswith("]") else host.lower()
     if bare_host == "googlevideo.com" or bare_host.endswith(".googlevideo.com"):
@@ -342,7 +345,7 @@ def _redact_cookie_run(match):
     return _LOG_COOKIE_PAIR_RE.sub(lambda pair: f"{pair.group(1)}={LOG_REDACTED}", match.group(0))
 
 
-_log_home_cache = {}
+_log_home_cache: dict[str, list[str]] = {}
 
 
 def _log_home_dirs():
@@ -468,7 +471,8 @@ class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{os.path.basename(path)} ist keine normale Datei")
-            if os.name == "posix":
+            # sys.platform zusätzlich, damit die Typprüfung den Zweig unter Windows ausblendet
+            if sys.platform != "win32" and os.name == "posix":
                 if st.st_uid != os.geteuid() or st.st_nlink != 1:
                     raise OSError(f"{os.path.basename(path)} gehört nicht (allein) dem eigenen Benutzer")
                 # Auch eine ältere, großzügiger angelegte Datei nachziehen
@@ -491,7 +495,18 @@ class _QuietStreamHandler(logging.StreamHandler):
         pass
 
 
-_log_state = {"handlers": [], "sys_hook": None, "thread_hook": None, "qt_handler": False, "qt_count": 0,
+class _LogState(TypedDict):
+    handlers: list[logging.Handler]
+    sys_hook: Callable[..., Any] | None
+    thread_hook: Callable[..., Any] | None
+    qt_handler: bool
+    qt_count: int
+    file: Path | None
+    atexit: bool
+    uncaught: int
+
+
+_log_state: _LogState = {"handlers": [], "sys_hook": None, "thread_hook": None, "qt_handler": False, "qt_count": 0,
               "file": None, "atexit": False, "uncaught": 0}
 
 
@@ -578,7 +593,7 @@ def setup_logging(debug=False, qt_messages=False):
     _log_state["uncaught"] = 0
     level = logging.DEBUG if debug else logging.INFO
     formatter = logging.Formatter(LOG_FORMAT)
-    handlers = []
+    handlers: list[logging.Handler] = []
     file_problem = None
     try:
         handlers.append(PrivateRotatingFileHandler(
@@ -1787,7 +1802,7 @@ def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, c
     noch in diesem Thread: der übrige Cookie-Bestand des Browsers verlässt ihn nie.
     """
     lock = threading.Lock()
-    state = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": ()}
+    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": ()}
 
     def runner():
         log = _CookieExtractLog()
