@@ -13,7 +13,9 @@ Hilfreich sind:
 - eine Beschreibung mit Schritten zum Nachstellen,
 - eine Einschätzung der Auswirkungen.
 
-Bitte hänge **niemals** den Inhalt von `google_session.json`, `google_session.bin` oder anderen Dateien aus dem Datenverzeichnis an – auch nicht in privaten Meldungen.
+Bitte hänge **niemals** den Inhalt von `google_session.json`, `google_session.bin`, `google_account.json`, `discord_session.json` oder anderen Daten-Dateien aus dem Datenverzeichnis an – auch nicht in privaten Meldungen.
+
+Die einzige Ausnahme ist das Diagnoseprotokoll `yplayer.log` (samt `yplayer.log.1` … `.3`): Es ist so gebaut, dass es keine Cookies, Tokens, Titel oder Kontonamen enthält, und darf nach kurzem Durchsehen weitergegeben werden. Die automatische Schwärzung arbeitet mit Mustern und kann Lücken haben – bitte vorher überfliegen. Wer im Protokoll doch ein Geheimnis findet (z. B. einen Cookie-Wert), meldet das bitte als Sicherheitslücke auf dem oben beschriebenen Weg und fügt die betreffende Zeile **nicht** unverändert ein.
 
 YPlayer ist ein Hobbyprojekt ohne zugesicherte Reaktionszeiten. Meldungen werden nach bestem Bemühen bearbeitet. Unterstützt wird jeweils nur die neueste Version (aktueller `main`-Stand bzw. letztes Release).
 

@@ -103,3 +103,11 @@ def window(yp, qapp):
     win = yp.YPlayerWindow()
     yield win
     close_window(win)
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_logging(yp):
+    """Kein Test hinterlässt Protokoll-Handler, Ausnahme-Hooks oder gepufferte Meldungen."""
+    yield
+    yp.shutdown_logging()
+    yp._EARLY_LOG.records.clear()

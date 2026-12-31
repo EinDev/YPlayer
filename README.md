@@ -81,7 +81,7 @@ Get-FileHash .\YPlayer-Setup-x64.exe -Algorithm SHA256             # mit SHA256S
    - Installiert nach einem Update automatisch nach, wenn sich `requirements.txt` geändert hat, und repariert eine abgebrochene Installation beim nächsten Start.
    - Startet YPlayer ohne störendes Konsolenfenster (`pythonw`).
 
-Erscheint kein Fenster, zeigt ein Doppelklick auf `YPlayer-debug.bat` die Fehlermeldung in der Konsole an. (`YPlayer.bat` wertet keine Aufrufargumente aus.)
+Erscheint kein Fenster, zeigt ein Doppelklick auf `YPlayer-debug.bat` die Fehlermeldung in der Konsole an und schreibt ein ausführliches [Diagnoseprotokoll](#diagnoseprotokoll). (`YPlayer.bat` wertet keine Aufrufargumente aus.)
 
 `YPlayer.pyw` lässt sich ebenfalls per Doppelklick starten, benutzt aber das systemweite Python statt der Umgebung `venv` – das funktioniert nur, wenn die Abhängigkeiten dort installiert sind (`pip install -r requirements.txt`).
 
@@ -177,11 +177,12 @@ YPlayer hat keinen eigenen Server und sammelt keine Telemetrie. Alle Daten liege
 
 Dateien im Datenverzeichnis:
 
-- Google-Sitzung – **Zugangsdaten:** die YouTube-Cookies aus dem Browser (nur Domain `youtube.com`). Je nach System liegen sie im Schlüsselbund (Linux), in `google_session.bin` (Windows, verschlüsselt) oder als Rückfallebene in `google_session.json` (Klartext) – siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung). Wer die Klartextdatei lesen kann, kann auf das YouTube-Konto zugreifen. Keine dieser Dateien weitergeben, hochladen oder an Fehlerberichte anhängen; bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
+- Google-Sitzung – **Zugangsdaten:** die YouTube-Cookies aus dem Browser (nur Domain `youtube.com`). Je nach System liegen sie im Schlüsselbund (Linux), in `google_session.bin` (Windows, verschlüsselt) oder als Rückfallebene in `google_session.json` (Klartext) – siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung). Wer die Klartextdatei lesen kann, kann auf das YouTube-Konto zugreifen. Keine dieser Dateien weitergeben, hochladen oder an Fehlerberichte anhängen (dafür gibt es `yplayer.log`); bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
 - `google_account.json` – Name, Handle und Profilbild-Adresse des Google-Kontos.
 - `discord_session.json` – öffentliche Profildaten des Discord-Kontos (ID, Name, Avatar). Enthält **kein** Passwort und kein Token.
 - `favorites.json`, `history.json` – Favoriten und die letzten 100 gehörten Titel.
 - `settings.json` – Schalter für Rich Presence und Auto-Login, die Browserwahl der Google-Anmeldung (`google_browser`, optional `google_browser_profile`, siehe [Google-Anmeldung](#google-anmeldung)) sowie optional `audio_cache_max_mb` (Größe des Audio-Caches).
+- `yplayer.log` (dazu bis zu drei ältere Teile `yplayer.log.1` … `.3`) – das [Diagnoseprotokoll](#diagnoseprotokoll) für Fehlerberichte, ohne Zugangsdaten.
 - Unter Linux liegt hier zusätzlich die von `install.sh` erstellte Python-Umgebung `venv` (keine persönlichen Daten).
 
 **Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht die Google-Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`) sowie `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Firefox-Anmeldung selbst bleibt davon unberührt.
@@ -221,8 +222,51 @@ Alle übrigen **Netzwerkverbindungen** gehen zu YouTube/Google (Suche, Audio, Co
 
 Sicherheitslücken bitte vertraulich melden – siehe [SECURITY.md](SECURITY.md).
 
+## Diagnoseprotokoll
+
+Damit sich Fehler nachvollziehen lassen, schreibt YPlayer ein Protokoll in das Datenverzeichnis:
+
+| | Linux | Windows |
+| --- | --- | --- |
+| Protokolldatei | `~/.local/share/yplayer/yplayer.log` | `%APPDATA%\YPlayer\yplayer.log` |
+
+Die Datei ist nur für den eigenen Benutzer lesbar, wird höchstens 1 MB groß und dann rotiert (`yplayer.log.1` bis `yplayer.log.3`, zusammen also höchstens rund 4 MB). Sie verlässt den Rechner nie von selbst – YPlayer sendet keine Protokolle oder Telemetrie. Zum Zurücksetzen die Dateien einfach löschen.
+
+**Das steht drin:**
+
+- beim Start: Betriebssystem, Versionen von Python, PyQt/Qt, yt-dlp und ytmusicapi, der verwendete Interpreter und die gewählte Ablage der Google-Sitzung (nur die Art: Schlüsselbund, DPAPI oder Datei),
+- Downloads mit YouTube-Video-ID, Dauer, Größe und im Fehlerfall dem Grund (z. B. die Meldung von yt-dlp),
+- An- und Abmeldung bei Google (Erfolg, Fehlschlag, abgelaufene Sitzung), Rückfälle der Sitzungsablage, Bereinigung der Caches,
+- Verbindungsaufbau und -abbruch zu Discord sowie abgelehnte Aktivitäten,
+- Fehler der Hintergrundaufgaben, Warnungen von Qt und unbehandelte Programmfehler samt Traceback.
+
+**Das steht nicht drin:**
+
+- Cookies, der `Authorization`-Wert (SAPISIDHASH), Inhalte der Google-Sitzung, Discord-Tokens oder -Nonces,
+- Titel, Interpreten, Playlist-Namen und Suchanfragen – protokolliert werden nur Video-IDs. Aus einer Video-ID lässt sich allerdings der Titel ermitteln; wer seinen Hörverlauf nicht preisgeben möchte, entfernt diese Zeilen vor dem Weitergeben,
+- Discord-Benutzername und -ID, Name und Handle des Google-Kontos,
+- vollständige Internetadressen: Abfrage-Teile (alles ab `?`) werden entfernt, weil sie Signaturen enthalten können,
+- der Pfad des Home-Verzeichnisses (er erscheint als `~`).
+
+Zusätzlich läuft jede Zeile durch einen Filter, der Cookie-Paare, Tokens, lange zufällig aussehende Zeichenketten und E-Mail-Adressen durch `[geschwärzt]` bzw. `[E-Mail]` ersetzt – auch dann, wenn sie in einer Fehlermeldung einer Bibliothek stecken. Ein solcher Filter arbeitet mit Mustern und kann nicht alles erkennen: **Bitte die Datei vor dem Weitergeben kurz überfliegen.** Das Protokoll ist dafür gedacht, an einen Fehlerbericht angehängt zu werden; alle anderen Dateien des Datenverzeichnisses sind es nicht.
+
+**Ausführliches Protokoll (Debug):** Normalerweise werden nur wichtige Ereignisse festgehalten. Mit dem Schalter `--debug` oder der Umgebungsvariable `YPLAYER_DEBUG=1` kommen Einzelheiten hinzu (z. B. Tracebacks zu Fehlern der Hintergrundaufgaben, einzelne Verbindungsversuche zu Discord), und alle Meldungen erscheinen zusätzlich im Terminal:
+
+```bash
+./run_yplayer.sh --debug             # Linux (auch: YPLAYER_DEBUG=1 ./run_yplayer.sh, ./YPlayer-x86_64.AppImage --debug)
+```
+```cmd
+rem Windows, aus dem Quellcode:
+YPlayer-debug.bat
+rem Windows, Installer/Portable (ohne Konsolenfenster - die Einzelheiten stehen dann nur in der Datei):
+YPlayer.exe --debug
+```
+
+Nach einem Programmfehler in der Oberfläche läuft YPlayer nach Möglichkeit weiter; der Fehler steht dann als „Unbehandelte Ausnahme“ im Protokoll.
+
 ## Fehlerbehebung
 
+- **Fehler melden:** Das [Diagnoseprotokoll](#diagnoseprotokoll) enthält die Angaben, nach denen bei einem Fehlerbericht gefragt wird. Am besten den Fehler mit `--debug` noch einmal auslösen und die Datei `yplayer.log` (nach kurzem Durchsehen) anhängen.
 - **Titel lädt nicht („FEHLER: …“ in der Wiedergabeleiste) oder die Suche bleibt leer:** YouTube ändert sich häufig, yt-dlp muss dann aktualisiert werden:
   ```bash
   ~/.local/share/yplayer/venv/bin/python3 -m pip install -U yt-dlp   # Linux (install.sh)
@@ -243,7 +287,7 @@ Sicherheitslücken bitte vertraulich melden – siehe [SECURITY.md](SECURITY.md)
 - **„Livestreams können nicht abgespielt werden“ oder ein Titel wird abgelehnt:** YPlayer lädt Titel vollständig herunter und lehnt deshalb Livestreams, geplante Premieren sowie Titel über 4 Stunden oder 500 MB ab. Auch Titel ohne gültige YouTube-ID (z. B. eigene Uploads in YouTube Music) werden übersprungen.
 - **Wiedergabe springt weiter oder stoppt mit „FEHLER“:** Nach einem Fehler springt YPlayer automatisch zum nächsten Titel; nach drei Fehlern in Folge (z. B. ohne Internet) hält die Wiedergabe an.
 - **`YPlayer benötigt Python 3.11 oder neuer`:** Das verwendete Python ist zu alt. Neueres Python installieren und unter Linux `./install.sh` erneut ausführen; unter Windows baut `YPlayer.bat` die Umgebung beim nächsten Start selbst neu auf.
-- **Windows: Nach dem Start erscheint kein Fenster:** `YPlayer-debug.bat` starten und die Fehlermeldung lesen. Bei beschädigter Umgebung den Ordner `venv` löschen und `YPlayer.bat` erneut starten.
+- **Windows: Nach dem Start erscheint kein Fenster:** `YPlayer-debug.bat` starten und die Fehlermeldung lesen (sie steht danach auch in `%APPDATA%\YPlayer\yplayer.log`). Bei beschädigter Umgebung den Ordner `venv` löschen und `YPlayer.bat` erneut starten.
 - **Linux: `Could not load the Qt platform plugin "xcb"`:** Es fehlt eine Systembibliothek, unter Debian/Ubuntu meist `libxcb-cursor0` (`sudo apt install libxcb-cursor0`).
 - **Linux: Wayland oder X11 erzwingen:** YPlayer versucht zuerst Wayland, dann X11. Bei Darstellungsproblemen lässt sich das überschreiben: `QT_QPA_PLATFORM=xcb ./run_yplayer.sh` (bzw. `wayland`).
 - **Linux: Kein Ton oder Titel startet nicht, obwohl er geladen wurde:** Qt Multimedia benötigt einen laufenden Audiodienst (PipeWire oder PulseAudio). Wer PyQt6 aus den Paketquellen der Distribution statt von PyPI verwendet, braucht zusätzlich deren Multimedia- und SVG-Pakete samt Codecs (z. B. `python3-pyqt6.qtmultimedia` und `python3-pyqt6.qtsvg` unter Debian/Ubuntu).

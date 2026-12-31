@@ -49,7 +49,8 @@ python tools/typecheck.py     # Typprüfung (mypy)
 - `YPlayer.bat` und `YPlayer-debug.bat` bleiben reines ASCII (keine Umlaute) mit CRLF-Zeilenenden; die Zeilenenden regelt `.gitattributes`. Aufrufargumente (`%1`, `%*`, `%~1` …) dürfen darin nicht eingesetzt werden – `tests/test_launchers.py` prüft das.
 - Neue Abhängigkeiten gehören in `requirements.txt` (Laufzeit) bzw. `requirements-dev.txt` (Entwicklung). Nach jeder Änderung an `requirements.txt` oder `requirements/build.in` die Lock-Dateien der Release-Builds anpassen: `requirements/compile.sh` (benötigt [uv](https://docs.astral.sh/uv/)) und die geänderten Dateien in `requirements/` mit einchecken. Die Lock-Dateien nie von Hand bearbeiten.
 - Die Versionsnummer steht nur in `__version__` in `YPlayer.py`. Sie wird für ein Release angehoben (siehe README, „Release erstellen“), nicht in einzelnen Pull Requests.
-- Niemals Sitzungs- oder Nutzerdaten einchecken (`google_session.json`, `discord_session.json`, `favorites.json`, …) und sie auch nicht in Issues oder Pull Requests einfügen.
+- Niemals Sitzungs- oder Nutzerdaten einchecken (`google_session.json`, `discord_session.json`, `favorites.json`, …) und sie auch nicht in Issues oder Pull Requests einfügen. Einzige Ausnahme ist das Diagnoseprotokoll `yplayer.log` in Fehlerberichten (siehe unten).
+- Neue Protokollzeilen (`log.info(...)` usw.) nennen Video-IDs, Zähler und Fehlertypen – nie Titel, Suchanfragen, Kontonamen, Cookies oder Header. Fehlertexte von Bibliotheken laufen über `log_exc(e)`; der Schwärzungsfilter ist nur das Sicherheitsnetz dahinter.
 
 ## Commits und Pull Requests
 
@@ -61,6 +62,12 @@ python tools/typecheck.py     # Typprüfung (mypy)
 
 ## Fehler melden
 
-Bitte im Issue angeben: Betriebssystem, Startart (Installer, Portable, AppImage oder Quellcode), YPlayer-Version (`python YPlayer.py --version` bzw. `./YPlayer-x86_64.AppImage --version`) bzw. Commit und die Fehlermeldung (unter Windows: Ausgabe von `YPlayer-debug.bat`; unter Linux: Ausgabe von `./run_yplayer.sh` im Terminal).
+Bitte im Issue angeben: Betriebssystem, Startart (Installer, Portable, AppImage oder Quellcode), YPlayer-Version (`python YPlayer.py --version` bzw. `./YPlayer-x86_64.AppImage --version`) bzw. Commit, die Schritte zum Nachstellen und das Diagnoseprotokoll:
+
+1. YPlayer mit ausführlichem Protokoll starten und den Fehler noch einmal auslösen – `./run_yplayer.sh --debug` (Linux), `YPlayer-debug.bat` bzw. `YPlayer.exe --debug` (Windows) oder mit der Umgebungsvariable `YPLAYER_DEBUG=1`.
+2. Die Datei `yplayer.log` aus dem Datenverzeichnis nehmen (Linux: `~/.local/share/yplayer/`, Windows: `%APPDATA%\YPlayer\`).
+3. **Die Datei kurz überfliegen** und dann anhängen oder den passenden Ausschnitt einfügen.
+
+Das Protokoll ist zum Weitergeben gedacht: Cookies, Tokens, Titel, Suchanfragen und Kontonamen werden nicht geschrieben bzw. automatisch geschwärzt (Einzelheiten in der [README](README.md#diagnoseprotokoll)). Die Schwärzung arbeitet aber mit Mustern und ist kein Beweis – deshalb der Blick vorab. Enthalten sind YouTube-Video-IDs der gespielten Titel; wer das nicht möchte, löscht die betreffenden Zeilen. Alle **anderen** Dateien des Datenverzeichnisses (`google_session.*`, `google_account.json`, `discord_session.json`, …) gehören nie in ein Issue.
 
 Sicherheitslücken bitte **nicht** öffentlich melden – siehe [SECURITY.md](SECURITY.md).
