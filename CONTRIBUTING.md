@@ -2,7 +2,7 @@
 
 Danke für dein Interesse! Fehlerberichte, Ideen und Pull Requests sind willkommen.
 
-> Hinweis: Das Repository enthält derzeit keine Lizenzdatei (siehe README, Abschnitt „Lizenz“). Bis das geklärt ist, ist auch die Lizenz von Beiträgen offen.
+> Hinweis: YPlayer steht unter der GPL-3.0-or-later (siehe [`LICENSE`](LICENSE)). Mit einem Beitrag stellst du deine Änderungen unter dieselbe Lizenz.
 
 ## Entwicklungsumgebung
 

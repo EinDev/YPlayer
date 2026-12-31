@@ -36,6 +36,7 @@ AllowNoIcons=yes
 OutputDir=.
 OutputBaseFilename=YPlayer-Setup-x64
 SetupIconFile=yplayer.ico
+LicenseFile=LICENSE
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -63,6 +64,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "dist\YPlayer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "yplayer.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [InstallDelete]
 ; PyInstaller's file set changes between versions (renamed/removed modules and

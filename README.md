@@ -221,4 +221,8 @@ YPlayer lädt Audiodaten über yt-dlp herunter und speichert sie lokal zwischen.
 
 ## Lizenz
 
-Dieses Repository enthält derzeit **keine Lizenzdatei**. Ohne Lizenz gilt das normale Urheberrecht: Der Code ist öffentlich einsehbar, darf aber ohne ausdrückliche Erlaubnis nicht ohne Weiteres kopiert, verändert oder weiterverbreitet werden. Die Entscheidung über eine Lizenz steht noch aus.
+YPlayer steht unter der **GNU General Public License, Version 3 oder später** (GPL-3.0-or-later). Den vollständigen Text enthält die Datei [`LICENSE`](LICENSE).
+
+Copyright © 2026 LunaByteGirl
+
+Hintergrund: YPlayer verwendet PyQt6, das selbst unter der GPL v3 steht; die fertigen Builds enthalten außerdem Qt und FFmpeg-Bibliotheken. Wer YPlayer weitergibt oder verändert weitergibt, muss den Quellcode unter derselben Lizenz zugänglich machen.
