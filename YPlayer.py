@@ -8486,7 +8486,7 @@ class YPlayerWindow(QMainWindow):
             try:
                 background_step()
             except Exception as e:
-                print(f"[YPlayer] {background_step.__name__} fehlgeschlagen: {e}", file=sys.stderr)
+                _eprint(f"[YPlayer] {background_step.__name__} fehlgeschlagen: {e}")
                 log.warning("%s fehlgeschlagen: %s", background_step.__name__, log_exc(e))
         self.update_discord_status(is_playing=True)
 
