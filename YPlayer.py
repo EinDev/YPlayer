@@ -85,6 +85,8 @@ def _reexec_in_venv():
 _reexec_in_venv()
 
 import json
+import ctypes
+import importlib.util
 import math
 import random
 import re
@@ -144,7 +146,8 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 DISCORD_SESSION_FILE = DATA_DIR / "discord_session.json"
 
 # Dateien mit Sitzungs- bzw. Kontodaten: nur für den eigenen Benutzer lesbar
-PRIVATE_FILES = (SESSION_FILE, GOOGLE_ACCOUNT_FILE, DISCORD_SESSION_FILE)
+# (google_session.bin: per DPAPI geschützte Sitzung unter Windows)
+PRIVATE_FILES = (SESSION_FILE, SESSION_FILE.with_suffix(".bin"), GOOGLE_ACCOUNT_FILE, DISCORD_SESSION_FILE)
 
 # Probleme beim Start (z.B. nicht beschreibbares Datenverzeichnis); main() zeigt sie an
 STARTUP_WARNINGS = []
@@ -610,6 +613,480 @@ def _sapisid_or_none(cookie_str):
         return None
 
 
+# -----------------------------------------------------------------------------
+# Ablage der Google-Sitzung (Cookies) - "so sicher wie ohne Passwort möglich"
+#
+#   dpapi    Windows: mit CryptProtectData an das Windows-Konto gebunden,
+#            Ergebnis liegt als google_session.bin im Datenverzeichnis.
+#   keyring  Linux: Schlüsselbund des Desktops (Secret Service / KWallet) über
+#            das optionale Paket "keyring".
+#   file     Rückfallebene überall: google_session.json (0600, Verzeichnis 0700).
+#
+# Das schützt die ruhenden Daten (andere Benutzer, Backups, kopierte Dateien),
+# nicht aber vor Programmen, die unter demselben Benutzer laufen.
+#
+# Regeln, damit nie zwei Kopien gelten und nichts verloren geht:
+#   * Existiert eine gültige google_session.json, ist sie maßgeblich. Sie
+#     entsteht nur als Altbestand oder wenn die stärkere Ablage versagt hat,
+#     und wird gelöscht, sobald die stärkere Ablage den Inhalt nachweislich
+#     (Kontrolllesen) übernommen hat.
+#   * Ließ sich ein Schlüsselbund-Eintrag nicht löschen (gesperrt, kein D-Bus),
+#     merkt sich eine leere Markerdatei google_session.logout, dass er ungültig
+#     ist; er wird dann nie mehr geladen und bei nächster Gelegenheit entfernt.
+#   * Cookie-Werte werden nie protokolliert (Fehlermeldungen nennen nur den Typ).
+# -----------------------------------------------------------------------------
+SESSION_STORE_ENV = "YPLAYER_SESSION_STORE"     # file | keyring | dpapi | auto
+KEYRING_SERVICE = "YPlayer"
+KEYRING_ENTRY = "google-session"
+# Schlüsselbund-Aufrufe können auf eine Entsperr-Abfrage warten. Im UI-Thread
+# wird deshalb nur kurz gewartet, im Login-Worker deutlich länger.
+KEYRING_UI_TIMEOUT = 3.0
+KEYRING_WORKER_TIMEOUT = 60.0
+# Nur echte Schlüsselbunde; "fail", "null", keyrings.alt (Klartext-/Passwortdateien)
+# und unbekannte Backends von Drittanbietern werden abgelehnt.
+_KEYRING_BACKEND_MODULES = frozenset({
+    "keyring.backends.SecretService",
+    "keyring.backends.libsecret",
+    "keyring.backends.kwallet",
+})
+_SESSION_STORE_LABELS = {
+    "keyring": "Sitzung geschützt gespeichert (Schlüsselbund)",
+    "dpapi": "Sitzung geschützt gespeichert (Windows-Datenschutz DPAPI)",
+    "file": "Sitzung als Datei gespeichert (nur für dich lesbar)",
+}
+
+_session_store_last = None      # Ablage, die zuletzt erfolgreich benutzt wurde
+_session_log_seen = set()
+_keyring_lock = threading.Lock()
+_keyring_stuck = None           # Thread eines Aufrufs, der noch auf den Schlüsselbund wartet
+
+
+def _session_log(message):
+    """Meldet ein Problem der Sitzungsablage einmal pro Programmlauf (nie mit Inhalten)."""
+    if message not in _session_log_seen:
+        _session_log_seen.add(message)
+        print(f"[YPlayer] {message}", file=sys.stderr)
+
+
+def _session_blob_file():
+    return SESSION_FILE.with_suffix(".bin")
+
+
+def _session_tombstone_file():
+    return SESSION_FILE.with_suffix(".logout")
+
+
+def _is_session_headers(headers):
+    if not isinstance(headers, dict):
+        return False
+    cookie = headers.get("cookie")
+    return isinstance(cookie, str) and bool(cookie)
+
+
+def _decode_session(payload):
+    """JSON-Text aus einer geschützten Ablage -> Header-Dict oder None."""
+    if not isinstance(payload, str) or not payload:
+        return None
+    try:
+        headers = json.loads(payload)
+    except ValueError:
+        _session_log("Geschützt gespeicherte Google-Sitzung ist unlesbar.")
+        return None
+    return headers if _is_session_headers(headers) else None
+
+
+def _remove_session_files(*bases):
+    """Löscht die Dateien samt Kopien ("<name>.corrupt", "<name>.*.tmp"); True, wenn nichts übrig ist."""
+    files = set()
+    for base in bases:
+        files.add(base)
+        try:
+            files.update(p for p in base.parent.glob(base.name + "*") if p.is_file() or p.is_symlink())
+        except OSError:
+            pass
+    ok = True
+    for f in sorted(files):
+        try:
+            f.unlink(missing_ok=True)
+        except OSError as e:
+            ok = False
+            print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}", file=sys.stderr)
+    return ok
+
+
+def _write_private_bytes(filepath, data):
+    """Schreibt Bytes atomar und nur für den Benutzer lesbar (wie save_json)."""
+    tmp_path = None
+    try:
+        target = Path(os.path.realpath(filepath))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+        return True
+    except Exception as e:
+        print(f"[YPlayer] Fehler beim Speichern von {Path(filepath).name}: {e}", file=sys.stderr)
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
+
+
+def _keyring_installed():
+    try:
+        return importlib.util.find_spec("keyring") is not None
+    except Exception:
+        return False
+
+
+def _preferred_session_store():
+    """Welche Ablage versucht wird: "dpapi", "keyring" oder "file" (ohne den Schlüsselbund anzusprechen)."""
+    choice = (os.environ.get(SESSION_STORE_ENV) or "auto").strip().lower()
+    if choice not in ("auto", "file", "keyring", "dpapi"):
+        _session_log(f"{SESSION_STORE_ENV} hat einen unbekannten Wert; verwende 'auto'.")
+        choice = "auto"
+    if choice == "file":
+        return "file"
+    if sys.platform == "win32":
+        return "dpapi" if choice in ("auto", "dpapi") else "file"
+    if choice in ("auto", "keyring") and _keyring_installed():
+        return "keyring"
+    return "file"
+
+
+def google_session_storage_kind():
+    """Für Anzeige/Protokoll: Ablage der aktuellen Sitzung ("dpapi", "keyring" oder "file")."""
+    return _session_store_last or _preferred_session_store()
+
+
+def google_session_storage_label():
+    return _SESSION_STORE_LABELS.get(google_session_storage_kind(), _SESSION_STORE_LABELS["file"])
+
+
+# --- Windows: DPAPI ----------------------------------------------------------
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+# Zusätzliche "Entropie": bindet den Blob an YPlayer. Kein Geheimnis (steht im
+# Quelltext) - hält nur Werkzeuge ab, die DPAPI-Blobs ohne Entropie entschlüsseln.
+_DPAPI_ENTROPY = b"YPlayer/google-session/v1"
+_DPAPI_DESCRIPTION = "YPlayer Google-Sitzung"
+
+
+class _DataBlob(ctypes.Structure):
+    """DATA_BLOB aus wincrypt.h: { DWORD cbData; BYTE *pbData; }"""
+    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _dpapi_libs():
+    # WinDLL existiert nur unter Windows (sonst AttributeError -> Rückfall auf die Datei)
+    return (ctypes.WinDLL("crypt32", use_last_error=True),
+            ctypes.WinDLL("kernel32", use_last_error=True))
+
+
+def _dpapi_blob(data):
+    buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    # Der Blob hält über den Zeiger eine Referenz auf den Puffer
+    return _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+
+
+def _dpapi_crypt(data, protect, libs=None):
+    """Schützt (protect=True) bzw. entschützt Bytes mit DPAPI für den aktuellen Windows-Benutzer.
+
+    `libs` ist das Paar (crypt32, kernel32); Tests reichen hier Attrappen hinein.
+    Wirft OSError/ValueError bei Fehlern. Der von Windows angelegte Ausgabepuffer
+    wird auf jedem Weg mit LocalFree freigegeben.
+    """
+    if not isinstance(data, bytes) or not data:
+        raise ValueError("keine Daten")
+    crypt32, kernel32 = libs if libs is not None else _dpapi_libs()
+    blob_p = ctypes.POINTER(_DataBlob)
+    if protect:
+        # BOOL CryptProtectData(DATA_BLOB*, LPCWSTR, DATA_BLOB*, PVOID, CRYPTPROTECT_PROMPTSTRUCT*, DWORD, DATA_BLOB*)
+        func = crypt32.CryptProtectData
+        func.argtypes = [blob_p, ctypes.c_wchar_p, blob_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, blob_p]
+        description = _DPAPI_DESCRIPTION
+    else:
+        # BOOL CryptUnprotectData(DATA_BLOB*, LPWSTR*, DATA_BLOB*, PVOID, CRYPTPROTECT_PROMPTSTRUCT*, DWORD, DATA_BLOB*)
+        func = crypt32.CryptUnprotectData
+        func.argtypes = [blob_p, ctypes.c_void_p, blob_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, blob_p]
+        description = None      # Beschreibung nicht anfordern -> nichts weiter freizugeben
+    func.restype = ctypes.c_int
+    # HLOCAL LocalFree(HLOCAL)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    blob_in = _dpapi_blob(data)
+    blob_entropy = _dpapi_blob(_DPAPI_ENTROPY)
+    blob_out = _DataBlob()
+    try:
+        ok = func(ctypes.byref(blob_in), description, ctypes.byref(blob_entropy), None, None,
+                  _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
+        if not ok:
+            code = getattr(ctypes, "get_last_error", lambda: 0)()
+            raise OSError(f"DPAPI-Aufruf fehlgeschlagen (Fehlercode {code})")
+        if not blob_out.pbData or not blob_out.cbData:
+            raise OSError("DPAPI lieferte keine Daten")
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        if blob_out.pbData:
+            kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+def _dpapi_save(payload):
+    """Legt die Sitzung DPAPI-geschützt in google_session.bin ab; True nur nach Kontrolllesen."""
+    blob_file = _session_blob_file()
+    data = payload.encode("utf-8")
+    written = False
+    try:
+        blob = _dpapi_crypt(data, True)
+        if not _write_private_bytes(blob_file, blob):
+            return False    # eine ältere, noch gültige Datei bleibt unangetastet
+        written = True
+        if _dpapi_crypt(blob_file.read_bytes(), False) != data:
+            raise ValueError("Kontrolllesen fehlgeschlagen")
+        return True
+    except Exception as e:
+        _session_log(f"Windows-Datenschutz (DPAPI) nicht nutzbar: {type(e).__name__}")
+        if written:
+            # Eine Datei, die sich nicht zurücklesen lässt, ist wertlos
+            _remove_session_files(blob_file)
+        return False
+
+
+def _dpapi_load():
+    blob_file = _session_blob_file()
+    try:
+        blob = blob_file.read_bytes()
+    except OSError:
+        return None
+    try:
+        return _dpapi_crypt(blob, False).decode("utf-8")
+    except Exception as e:
+        # z.B. Windows-Kennwort zurückgesetzt oder Datei von einem anderen Konto kopiert
+        _session_log(f"Geschützte Google-Sitzung lässt sich nicht entschlüsseln: {type(e).__name__}")
+        return None
+
+
+# --- Linux: Schlüsselbund über das optionale Paket "keyring" ------------------
+def _usable_keyring_backend():
+    """Liefert ein vertrauenswürdiges Keyring-Backend oder None.
+
+    Kann blockieren (D-Bus) und Ausnahmen werfen -> nur über _keyring_call aufrufen.
+    """
+    if sys.platform == "win32":
+        return None     # unter Windows übernimmt DPAPI (Anmeldeinformationsverwaltung: Blob zu klein)
+    import keyring
+    backend = keyring.get_keyring()
+    # Der "Chainer" bündelt mehrere Backends nach Priorität: direkt das beste nehmen
+    chained = getattr(backend, "backends", None)
+    if isinstance(chained, (list, tuple)) and chained:
+        backend = chained[0]
+    if type(backend).__module__ not in _KEYRING_BACKEND_MODULES:
+        return None
+    return backend
+
+
+class _NoKeyringBackend(Exception):
+    pass
+
+
+def _require_keyring_backend():
+    backend = _usable_keyring_backend()
+    if backend is None:
+        raise _NoKeyringBackend()
+    return backend
+
+
+def _keyring_op_load():
+    return _require_keyring_backend().get_password(KEYRING_SERVICE, KEYRING_ENTRY)
+
+
+def _keyring_op_delete():
+    backend = _require_keyring_backend()
+    if backend.get_password(KEYRING_SERVICE, KEYRING_ENTRY) is None:
+        return True
+    backend.delete_password(KEYRING_SERVICE, KEYRING_ENTRY)
+    if backend.get_password(KEYRING_SERVICE, KEYRING_ENTRY) is not None:
+        raise RuntimeError("Eintrag ließ sich nicht löschen")
+    return True
+
+
+def _keyring_op_save(payload):
+    backend = _require_keyring_backend()
+    backend.set_password(KEYRING_SERVICE, KEYRING_ENTRY, payload)
+    try:
+        if backend.get_password(KEYRING_SERVICE, KEYRING_ENTRY) != payload:
+            raise RuntimeError("Kontrolllesen fehlgeschlagen")
+    except Exception:
+        # Nicht bestätigt (z.B. unvollständig gespeichert): nichts Halbes zurücklassen
+        try:
+            backend.delete_password(KEYRING_SERVICE, KEYRING_ENTRY)
+        except Exception:
+            pass
+        raise
+    return True
+
+
+def _keyring_call(func, timeout, undo=None):
+    """Führt einen Schlüsselbund-Aufruf mit Zeitlimit aus; liefert (erfolgreich, Ergebnis).
+
+    Der Aufruf läuft in einem eigenen Daemon-Thread, weil er auf eine
+    Entsperr-Abfrage warten kann. Nach Ablauf des Limits gilt er als
+    fehlgeschlagen; kommt er später doch noch durch, macht `undo` seine Wirkung
+    rückgängig. Solange ein solcher Aufruf hängt, wird der Schlüsselbund nicht
+    erneut angesprochen (keine gestapelten Abfragen, keine weiteren Wartezeiten).
+    """
+    global _keyring_stuck
+    with _keyring_lock:
+        if _keyring_stuck is not None and _keyring_stuck.is_alive():
+            return False, None
+        _keyring_stuck = None
+    state = {"done": False, "abandoned": False, "ok": False, "result": None}
+
+    def runner():
+        ok, result, problem = False, None, None
+        try:
+            result = func()
+            ok = True
+        except _NoKeyringBackend:
+            problem = "kein Schlüsselbund-Dienst gefunden"
+        except BaseException as e:
+            problem = type(e).__name__
+        with _keyring_lock:
+            state.update(done=True, ok=ok, result=result)
+            abandoned = state["abandoned"]
+        if problem:
+            _session_log(f"Schlüsselbund nicht nutzbar: {problem}")
+        if abandoned and ok and undo is not None:
+            try:
+                undo()
+            except Exception:
+                pass
+
+    try:
+        thread = threading.Thread(target=runner, name="yplayer-keyring", daemon=True)
+        thread.start()
+        thread.join(timeout)
+    except Exception as e:
+        _session_log(f"Schlüsselbund nicht nutzbar: {type(e).__name__}")
+        return False, None
+    with _keyring_lock:
+        if not state["done"]:
+            state["abandoned"] = True
+            _keyring_stuck = thread
+            _session_log("Schlüsselbund antwortet nicht (gesperrt?); verwende die Sitzungsdatei.")
+            return False, None
+        return state["ok"], state["result"]
+
+
+def _discard_keyring_entry(timeout, attempt=True):
+    """Entfernt den Schlüsselbund-Eintrag; gelingt das nicht nachweislich, bleibt ein Marker zurück."""
+    tombstone = _session_tombstone_file()
+    if sys.platform == "win32" or not _keyring_installed():
+        _remove_session_files(tombstone)
+        return True
+    if attempt and _keyring_call(_keyring_op_delete, timeout)[0]:
+        _remove_session_files(tombstone)
+        return True
+    # Der Eintrag könnte noch existieren: als ungültig vormerken (siehe load_google_session)
+    if not _write_private_bytes(tombstone, b""):
+        _session_log("Ein veralteter Schlüsselbund-Eintrag konnte nicht als ungültig markiert werden.")
+    return False
+
+
+def _strong_session_save(kind, headers, timeout):
+    """Speichert in der geschützten Ablage `kind`; True nur, wenn der Inhalt zurückgelesen werden konnte."""
+    try:
+        payload = json.dumps(headers, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return False
+    if kind == "dpapi":
+        return _dpapi_save(payload)
+    if kind == "keyring":
+        ok, _ = _keyring_call(lambda: _keyring_op_save(payload), timeout, undo=_keyring_op_delete)
+        if ok:
+            _remove_session_files(_session_tombstone_file())
+        return ok
+    return False
+
+
+def save_google_session(headers, timeout=KEYRING_UI_TIMEOUT):
+    """Speichert die Google-Sitzung in der besten verfügbaren Ablage; True bei Erfolg.
+
+    Reihenfolge: geschützte Ablage (DPAPI bzw. Schlüsselbund), sonst die 0600-Datei.
+    Nach Erfolg existiert die Sitzung nur noch in dieser einen Ablage.
+    """
+    global _session_store_last
+    if not _is_session_headers(headers):
+        return False
+    kind = _preferred_session_store()
+    if kind != "file" and _strong_session_save(kind, headers, timeout):
+        # Klartext-Altbestand und fremde Ablagen entfernen
+        _remove_session_files(SESSION_FILE)
+        if kind != "dpapi":
+            _remove_session_files(_session_blob_file())
+        _session_store_last = kind
+        return True
+    if not save_json(SESSION_FILE, headers):
+        return False
+    _remove_session_files(_session_blob_file())
+    # Ein älterer Schlüsselbund-Eintrag ist jetzt überholt. Hat der Schlüsselbund
+    # eben erst versagt, wird er nicht noch einmal (mit Abfrage) bemüht.
+    _discard_keyring_entry(timeout, attempt=(kind != "keyring"))
+    _session_store_last = "file"
+    return True
+
+
+def load_google_session(timeout=KEYRING_UI_TIMEOUT):
+    """Liefert die gespeicherten Sitzungs-Header oder None.
+
+    Eine vorhandene Klartextdatei (Altbestand oder früherer Rückfall) wird dabei
+    in die geschützte Ablage verschoben und erst nach bestätigtem Schreiben
+    gelöscht. Ist die geschützte Ablage nicht erreichbar, bleibt alles, wie es ist.
+    """
+    global _session_store_last
+    kind = _preferred_session_store()
+    headers = load_json(SESSION_FILE, {}) if SESSION_FILE.exists() else None
+    if _is_session_headers(headers):
+        if kind == "file":
+            _remove_session_files(_session_blob_file())
+            _session_store_last = "file"
+        elif _strong_session_save(kind, headers, timeout):
+            _remove_session_files(SESSION_FILE)
+            _session_store_last = kind
+        else:
+            _session_store_last = "file"
+        return headers
+
+    payload = None
+    if _session_tombstone_file().exists():
+        # Abgemeldet, aber der Schlüsselbund-Eintrag ließ sich damals nicht löschen:
+        # nicht mehr laden, nur das Löschen nachholen.
+        _discard_keyring_entry(timeout)
+    elif kind == "keyring":
+        payload = _keyring_call(_keyring_op_load, timeout)[1]
+    if kind == "dpapi":
+        payload = _dpapi_load()
+    headers = _decode_session(payload)
+    if headers is None:
+        return None
+    _session_store_last = kind
+    return headers
+
+
+def clear_google_session_storage(timeout=KEYRING_UI_TIMEOUT):
+    """Abmelden: entfernt die Sitzung aus allen Ablagen (Dateien samt Kopien, DPAPI-Datei, Schlüsselbund)."""
+    global _session_store_last
+    _session_store_last = None
+    files_gone = _remove_session_files(SESSION_FILE, _session_blob_file())
+    entry_gone = _discard_keyring_entry(timeout)
+    return files_gone and entry_gone
+
+
 def build_ytmusic_from_cookies():
     try:
         jar = extract_cookies_from_browser("firefox")
@@ -630,7 +1107,8 @@ def build_ytmusic_from_cookies():
         headers_dict = dict(headers)
         # Erst prüfen, ob sich die Sitzung aufbauen lässt, dann speichern
         yt = YTMusic(headers_dict)
-        if not save_json(SESSION_FILE, headers_dict):
+        # Läuft im Login-Worker: hier darf eine Entsperr-Abfrage des Schlüsselbunds warten
+        if not save_google_session(headers_dict, timeout=KEYRING_WORKER_TIMEOUT):
             return None, "Google-Sitzung konnte nicht gespeichert werden."
         return yt, None
     except Exception as e:
@@ -638,10 +1116,10 @@ def build_ytmusic_from_cookies():
 
 
 def build_ytmusic_from_saved():
-    if not SESSION_FILE.exists():
-        return None
     try:
-        headers = load_json(SESSION_FILE, {})
+        headers = load_google_session()
+        if not headers:
+            return None
         # Ohne Cookie samt Sitzungsschlüssel ist die gespeicherte Sitzung wertlos
         cookie_str = headers.get("cookie")
         if not isinstance(cookie_str, str) or not cookie_str:
@@ -4527,6 +5005,7 @@ class YPlayerWindow(QMainWindow):
             self.lbl_google_status.setText("● GOOGLE VERBUNDEN")
             self.lbl_google_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #38bdf8; letter-spacing: 0.5px;")
             self.btn_google_auth.setText("ABMELDEN")
+            self.google_card.setToolTip(google_session_storage_label())
             self.btn_nav_playlists.setEnabled(True)
             self.btn_nav_albums.setEnabled(True)
             self.btn_nav_liked.setEnabled(True)
@@ -4538,6 +5017,7 @@ class YPlayerWindow(QMainWindow):
             self.lbl_google_status.setText("○ NICHT ANGEMELDET")
             self.lbl_google_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
             self.btn_google_auth.setText("MIT GOOGLE ANMELDEN")
+            self.google_card.setToolTip("")
             self.btn_nav_playlists.setEnabled(False)
             self.btn_nav_albums.setEnabled(False)
             self.btn_nav_liked.setEnabled(False)
@@ -4583,14 +5063,15 @@ class YPlayerWindow(QMainWindow):
                      "albums_worker", "adetail_worker", "liked_worker"):
             self._invalidate_worker(attr)
 
-        files = {SESSION_FILE, GOOGLE_ACCOUNT_FILE}
-        # Auch Kopien der Sitzungscookies entfernen: "<name>.corrupt" (Quarantäne aus
+        # Sitzung aus allen Ablagen entfernen (Datei samt Kopien, DPAPI-Datei, Schlüsselbund)
+        clear_google_session_storage()
+        files = {GOOGLE_ACCOUNT_FILE}
+        # Auch Kopien der Kontodaten entfernen: "<name>.corrupt" (Quarantäne aus
         # load_json) und liegen gebliebene "<name>.*.tmp" (abgebrochenes save_json).
-        for private_file in (SESSION_FILE, GOOGLE_ACCOUNT_FILE):
-            try:
-                files.update(p for p in private_file.parent.glob(private_file.name + "*") if p.is_file() or p.is_symlink())
-            except OSError:
-                pass
+        try:
+            files.update(p for p in GOOGLE_ACCOUNT_FILE.parent.glob(GOOGLE_ACCOUNT_FILE.name + "*") if p.is_file() or p.is_symlink())
+        except OSError:
+            pass
         # Profilbilder: nur eigene Avatar-Dateien im Cache löschen (nie Pfade aus der JSON-Datei)
         try:
             files.update(p for p in CACHE_THUMBS.glob("google_avatar_*") if p.is_file() or p.is_symlink())
@@ -4643,17 +5124,17 @@ class YPlayerWindow(QMainWindow):
                 self.switch_view(PAGE_HOME)
             return
 
-        # Anmelden: Falls bereits Sitzung gespeichert ist, sofort wiederverwenden
-        if SESSION_FILE.exists():
-            self.lbl_google_status.setText("● VERBINDE...")
-            saved_yt = build_ytmusic_from_saved()
-            if saved_yt:
-                self.yt_instance = saved_yt
-                self.update_google_status_ui()
-                self.fetch_google_account_info()
-                self.refresh_home_view()
-                QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
-                return
+        # Anmelden: Falls bereits Sitzung gespeichert ist (Datei, DPAPI oder
+        # Schlüsselbund), sofort wiederverwenden
+        self.lbl_google_status.setText("● VERBINDE...")
+        saved_yt = build_ytmusic_from_saved()
+        if saved_yt:
+            self.yt_instance = saved_yt
+            self.update_google_status_ui()
+            self.fetch_google_account_info()
+            self.refresh_home_view()
+            QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
+            return
 
         # Falls keine Sitzung existiert, aus Firefox-Cookies importieren
         self.lbl_google_status.setText("● VERBINDE MIT BROWSER...")
@@ -4670,7 +5151,11 @@ class YPlayerWindow(QMainWindow):
             # Der Login-Worker ist an dieser Stelle fertig: Button wieder freigeben
             self.btn_google_auth.setEnabled(True)
             self.fetch_google_account_info()
-            QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
+            QMessageBox.information(
+                self, "Erfolg",
+                "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar."
+                f"\n\n{google_session_storage_label()}."
+            )
             self.refresh_home_view()
         else:
             self.update_google_status_ui()

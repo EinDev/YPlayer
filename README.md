@@ -128,7 +128,7 @@ Ohne Google-Konto funktionieren Suche, Warteschlange, Favoriten und Verlauf unei
 
 ## Datenschutz & Sicherheit
 
-YPlayer hat keinen eigenen Server und sammelt keine Telemetrie. Alle Daten liegen lokal und unverschlüsselt:
+YPlayer hat keinen eigenen Server und sammelt keine Telemetrie. Alle Daten liegen lokal; bis auf die Google-Sitzung (siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung)) sind sie unverschlüsselt:
 
 | Inhalt | Linux | Windows |
 | --- | --- | --- |
@@ -137,14 +137,32 @@ YPlayer hat keinen eigenen Server und sammelt keine Telemetrie. Alle Daten liege
 
 Dateien im Datenverzeichnis:
 
-- `google_session.json` – **Zugangsdaten:** die YouTube-/Google-Cookies aus Firefox. Wer diese Datei lesen kann, kann auf das YouTube-Konto zugreifen. Niemals weitergeben, hochladen oder an Fehlerberichte anhängen; bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
+- Google-Sitzung – **Zugangsdaten:** die YouTube-/Google-Cookies aus Firefox. Je nach System liegen sie im Schlüsselbund (Linux), in `google_session.bin` (Windows, verschlüsselt) oder als Rückfallebene in `google_session.json` (Klartext) – siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung). Wer die Klartextdatei lesen kann, kann auf das YouTube-Konto zugreifen. Keine dieser Dateien weitergeben, hochladen oder an Fehlerberichte anhängen; bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
 - `google_account.json` – Name, Handle und Profilbild-Adresse des Google-Kontos.
 - `discord_session.json` – öffentliche Profildaten des Discord-Kontos (ID, Name, Avatar). Enthält **kein** Passwort und kein Token.
 - `favorites.json`, `history.json` – Favoriten und die letzten 100 gehörten Titel.
 - `settings.json` – Schalter für Rich Presence und Auto-Login.
 - Unter Linux liegt hier zusätzlich die von `install.sh` erstellte Python-Umgebung `venv` (keine persönlichen Daten).
 
-**Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht `google_session.json` und `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl `google_session.json` noch vorhanden ist – zum Löschen erst anmelden und dann abmelden, oder die Datei von Hand löschen. Die Firefox-Anmeldung selbst bleibt davon unberührt.
+**Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht die Google-Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`) sowie `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Firefox-Anmeldung selbst bleibt davon unberührt.
+
+### Schutz der Google-Sitzung
+
+Die Sitzungscookies werden so gut geschützt, wie es ohne eigenes Passwort geht. YPlayer wählt die Ablage selbst; welche gerade gilt, steht in der Meldung nach der Anmeldung und im Tooltip der Google-Karte in der Seitenleiste.
+
+| Ablage | Wann | Wo |
+| --- | --- | --- |
+| Schlüsselbund | Linux, wenn das Python-Paket `keyring` installiert ist und ein Schlüsselbund-Dienst läuft (GNOME Keyring, KWallet, KeePassXC als Secret Service) | Eintrag „YPlayer“ / „google-session“ im Schlüsselbund |
+| DPAPI | Windows, immer | `google_session.bin`, mit dem Windows-Konto verschlüsselt (`CryptProtectData`) |
+| Datei | Rückfallebene, wenn das andere nicht verfügbar ist oder fehlschlägt | `google_session.json` im Klartext, nur für den eigenen Benutzer lesbar (Linux: Datei `0600`, Verzeichnis `0700`) |
+
+`keyring` steht in `requirements.txt` und wird unter Linux mitinstalliert (bestehende Installation: `./install.sh` erneut ausführen). Fehlt das Paket, ist der Schlüsselbund gesperrt und die Abfrage wird abgebrochen, oder gibt es keine Desktop-Sitzung (SSH, kein D-Bus), speichert YPlayer wie bisher in der Datei. Eine vorhandene `google_session.json` wird beim nächsten Laden automatisch in die geschützte Ablage verschoben und danach gelöscht. Ist der Schlüsselbund beim Programmstart noch gesperrt, kann eine Entsperr-Abfrage des Systems erscheinen; YPlayer wartet darauf höchstens wenige Sekunden und gilt sonst als abgemeldet.
+
+**Wovor das schützt:** vor anderen Benutzern des Rechners, vor Backups, Cloud-Synchronisation und versehentlich kopierten oder weitergegebenen Dateien (die Cookies stehen nicht mehr im Klartext im Datenverzeichnis), und bei Diebstahl des Datenträgers, solange Schlüsselbund bzw. Windows-Konto gesperrt und mit einem guten Kennwort geschützt sind.
+
+**Wovor es nicht schützt:** vor Programmen, die unter deinem Benutzerkonto laufen, während du angemeldet bist – sie können den entsperrten Schlüsselbund bzw. DPAPI genauso befragen wie YPlayer. Schadsoftware auf dem eigenen Konto hält das nicht auf. Außerdem liegen dieselben Cookies ohnehin im Firefox-Profil, aus dem YPlayer sie liest. Die Datei-Ablage schützt nur über Dateirechte, also nicht bei Backups oder Datenträgerdiebstahl.
+
+Zur Fehlersuche lässt sich die Ablage mit der Umgebungsvariable `YPLAYER_SESSION_STORE` festlegen: `auto` (Standard), `file` (immer die Datei), `keyring` oder `dpapi`. Ist die gewünschte Ablage nicht verfügbar, gilt die Datei.
 
 **Audio-Cache:** Jeder abgespielte (und der jeweils vorgeladene nächste) Titel bleibt als Audiodatei im Cache und wird beim nächsten Abspielen wiederverwendet. Der Cache wird nicht automatisch geleert und kann mit der Zeit groß werden. Leeren, während YPlayer beendet ist:
 
