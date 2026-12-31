@@ -5,7 +5,7 @@
 # bricht. Release-Builds protokollieren die tatsächlich verwendeten Versionen
 # per `pip freeze` als Build-Artefakt (siehe .github/workflows/release.yml).
 PyQt6>=6.5.0
-yt-dlp[default]>=2024.0.0
+yt-dlp[default]>=2026.10.26
 ytmusicapi>=1.5.0
 # Optional (YPlayer läuft auch ohne): legt die Google-Sitzung unter Linux im
 # Schlüsselbund des Desktops ab. Unter Windows nicht nötig (dort DPAPI).
