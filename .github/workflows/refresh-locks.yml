@@ -3,7 +3,8 @@ name: Refresh lock files
 # Release builds install from the hash-pinned lock files in requirements/.
 # Pinned versions go stale - and a stale yt-dlp stops working with YouTube - so
 # this workflow recompiles the lock files every week and opens (or updates) a
-# pull request when something changed.
+# pull request when something changed. The third lock file, audit.txt (pip-audit
+# for audit.yml), is recompiled along with the two of the builds.
 #
 # Why not Dependabot: its pip-compile support resolves on Dependabot's own
 # Linux runner. The Windows lock file needs a cross-platform resolution
@@ -12,10 +13,10 @@ name: Refresh lock files
 #
 # Two jobs on purpose:
 #   compile  runs the resolver (third-party code: uv) and has NO write access.
-#            Its only output is an artifact with the two lock files.
+#            Its only output is an artifact with the lock files.
 #   propose  holds the write token, runs no third-party code and no script from
-#            the checkout. It accepts nothing but the two lock files, checks
-#            that they contain only "name==version" pins with SHA256 hashes
+#            the checkout. It accepts nothing but the three lock files,
+#            checks that they contain only "name==version" pins with SHA256 hashes
 #            (no pip options, URLs or includes), and then commits them to the
 #            automation branch and opens the pull request.
 # Whatever happens in "compile" can therefore at most propose different pins,
@@ -93,8 +94,8 @@ jobs:
           requirements/compile.sh --upgrade
           git diff --stat -- requirements/
 
-      # Only the two lock files leave this job. They are stored at the top
-      # level of the artifact (their common directory is stripped).
+      # Only the lock files leave this job. They are stored at the top level of
+      # the artifact (their common directory is stripped).
       - name: Hand the lock files to the next job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -104,6 +105,7 @@ jobs:
           path: |
             requirements/build-linux-x86_64.txt
             requirements/build-windows-x64.txt
+            requirements/audit.txt
 
   propose:
     name: Open pull request
@@ -135,7 +137,7 @@ jobs:
           # Outside the checkout: nothing is taken over unchecked.
           path: ${{ runner.temp }}/lock-files
 
-      # Accept exactly the two lock files, and only if every line is a comment,
+      # Accept exactly the three lock files, and only if every line is a comment,
       # a "name==version" pin or a SHA256 hash. That rules out pip options
       # (--index-url, --extra-index-url, -r, -e ...), URLs and direct references,
       # which would let a lock file pull code from somewhere else.
@@ -144,12 +146,12 @@ jobs:
         run: |
           export LC_ALL=C
           LOCK_DIR="$RUNNER_TEMP/lock-files"
-          expected=(build-linux-x86_64.txt build-windows-x64.txt)
+          expected=(build-linux-x86_64.txt build-windows-x64.txt audit.txt)
 
           found="$(find "$LOCK_DIR" -mindepth 1 -printf '%y %P\n' | sort)"
           wanted="$(printf 'f %s\n' "${expected[@]}" | sort)"
           if [ "$found" != "$wanted" ]; then
-            echo "::error::Unexpected content of the lock-files artifact (expected exactly two regular files)."
+            echo "::error::Unexpected content of the lock-files artifact (expected exactly three regular files)."
             printf '%s\n' "$found" | head -n 20 | cat -v
             exit 1
           fi
@@ -183,12 +185,12 @@ jobs:
             echo "$name: $pins pins, $hashes hashes"
           done
 
-          # Belt and braces: nothing but the two lock files may differ now.
+          # Belt and braces: nothing but the three lock files may differ now.
           changes="$(git status --porcelain --untracked-files=all)"
           if [ -z "$changes" ]; then
             echo "Lock files are already up to date."
             echo "changed=false" >> "$GITHUB_OUTPUT"
-          elif printf '%s\n' "$changes" | grep -qvE '^ M requirements/build-(linux-x86_64|windows-x64)\.txt$'; then
+          elif printf '%s\n' "$changes" | grep -qvE '^ M requirements/(build-linux-x86_64|build-windows-x64|audit)\.txt$'; then
             echo "::error::Unexpected changes in the working tree."
             printf '%s\n' "$changes" | head -n 20 | cat -v
             exit 1
@@ -208,7 +210,7 @@ jobs:
             echo "(\`requirements/compile.sh --upgrade\`, nur Veröffentlichungen, die seit"
             echo "mindestens 7 Tagen auf PyPI liegen)."
             echo
-            for file in requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt; do
+            for file in requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt requirements/audit.txt; do
               echo "**${file}**"
               echo
               echo '```diff'
@@ -216,9 +218,10 @@ jobs:
               echo '```'
               echo
             done
-            echo "Die CI installiert beide Dateien mit \`--require-hashes\` und lässt die Tests"
-            echo "damit laufen (Linux und Windows); zusätzlich wurde ein Test-Build gestartet."
-            echo "Bitte vor dem Mergen prüfen, dass beide Läufe für diesen Branch grün sind,"
+            echo "Die CI installiert die beiden Build-Dateien mit \`--require-hashes\` und lässt"
+            echo "die Tests damit laufen (Linux und Windows); zusätzlich wurden die Prüfung auf"
+            echo "bekannte Sicherheitslücken (audit.yml) und ein Test-Build gestartet."
+            echo "Bitte vor dem Mergen prüfen, dass alle drei Läufe für diesen Branch grün sind,"
             echo "und bei unerwarteten Paketen oder Versionssprüngen die Änderungen ansehen."
           } > "$RUNNER_TEMP/pr-body.md"
           cat "$RUNNER_TEMP/pr-body.md"
@@ -231,7 +234,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add -- requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt
+          git add -- requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt requirements/audit.txt
           git commit -m "Refresh release lock files"
           # The token only lives in this command's environment (not in the
           # remote URL or .git/config); the helper is evaluated by git later.
@@ -258,14 +261,15 @@ jobs:
 
       # Pushes and pull requests made with GITHUB_TOKEN do not trigger other
       # workflows (GitHub prevents recursion); workflow_dispatch is the
-      # documented exception. So start CI (tests with both lock files) and a
-      # build by hand. That build cannot publish: the release job of
+      # documented exception. So start CI (tests with both build lock files),
+      # the vulnerability audit and a build by hand. That build cannot publish: the release job of
       # release.yml only runs for pushed tags, never for workflow_dispatch.
-      - name: Start CI and a test build for the branch
+      - name: Start CI, the audit and a test build for the branch
         if: steps.locks.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run audit.yml --ref "$BRANCH"
           gh workflow run release.yml --ref "$BRANCH"

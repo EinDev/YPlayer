@@ -180,6 +180,29 @@ def test_appimage_ships_licenses_and_excludes_build_tools():
         assert f"--exclude-module {module} " in build, module
 
 
+def test_windows_build_excludes_the_same_build_tools_as_the_appimage():
+    """Der PyInstaller-Hook von yt-dlp zöge sonst PyInstaller und setuptools ins Programm."""
+    release = _read(".github/workflows/release.yml")
+    windows = release.split("\n  build-windows:\n", 1)[1].split("\n  build-linux:\n", 1)[0]
+    appimage = re.findall(r"--exclude-module (\S+)", _read("build_appimage.sh").split("-m PyInstaller", 1)[1])
+    assert appimage == ["PyInstaller", "altgraph", "setuptools", "_distutils_hack", "pkg_resources"]
+    command = windows.split("-m PyInstaller\n", 1)[1].split("\n\n", 1)[0]
+    assert re.findall(r"^ +--exclude-module (\S+)$", command, flags=re.M) == appimage
+    assert command.rstrip().endswith("YPlayer.py")
+    # Dieselben Pakete gelten für die Lizenzübersicht als reine Build-Werkzeuge.
+    assert "--collect-all yt_dlp" in command
+
+
+def test_windows_build_collects_license_files_with_the_build_interpreter():
+    release = _read(".github/workflows/release.yml")
+    windows = release.split("\n  build-windows:\n", 1)[1].split("\n  build-linux:\n", 1)[0]
+    assert (
+        r'& "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" tools/third_party_notices.py'
+        r" --lock requirements/build-windows-x64.txt --collect dist\YPlayer\licenses"
+    ) in windows
+    assert r"Copy-Item -LiteralPath LICENSE, THIRD_PARTY_LICENSES.md -Destination dist\YPlayer" in windows
+
+
 def test_installer_ships_licenses():
     text = _read("installer.iss")
     assert 'Source: "LICENSE"; DestDir: "{app}"' in text

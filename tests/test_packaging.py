@@ -321,11 +321,15 @@ def test_release_builds_install_only_from_lock_files():
 # die Eigenschaften fest, auf denen die Sicherheit der Releases beruht - wer
 # eine davon ändert, soll es bewusst tun.
 # -----------------------------------------------------------------------------
-WORKFLOWS = ("ci.yml", "refresh-locks.yml", "release.yml")
+WORKFLOWS = ("audit.yml", "ci.yml", "refresh-locks.yml", "release.yml")
 RELEASE_FILES = (
     "YPlayer-Setup-x64.exe", "YPlayer-Windows-Portable-x64.zip", "YPlayer-x86_64.AppImage",
     "SHA256SUMS.txt", "pip-freeze-windows.txt", "pip-freeze-linux.txt",
+    "bundle-files-windows.txt", "bundle-files-linux.txt",
 )
+# Lock-Datei des Prüfwerkzeugs (pip-audit) - kein Build-Lock, daher nicht in LOCKS.
+AUDIT_LOCK = REPO_ROOT / "requirements" / "audit.txt"
+ALL_LOCK_NAMES = ("build-linux-x86_64.txt", "build-windows-x64.txt", "audit.txt")
 
 
 def _workflow_jobs(text):
@@ -371,7 +375,7 @@ def test_workflow_actions_are_pinned_and_scripts_take_no_expressions(name):
         assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
         assert re.fullmatch(r" # v\d+\.\d+\.\d+", comment), (action, comment)
     bodies = _run_bodies(text)
-    assert len(bodies) >= 5
+    assert len(bodies) >= 4
     for body in bodies:
         # Werte kommen über `env:` in die Skripte, nie per ${{ }} in den Skripttext.
         assert "${{" not in body, body
@@ -433,6 +437,57 @@ def test_release_builds_use_a_fresh_environment_without_cache_or_tests():
     assert "./build_appimage.sh" in jobs["build-linux"]
 
 
+def test_all_workflows_are_covered_by_these_tests():
+    """Ein neuer Workflow muss in WORKFLOWS stehen, sonst prüft ihn hier niemand."""
+    found = sorted(path.name for path in (REPO_ROOT / ".github" / "workflows").iterdir())
+    assert found == sorted(WORKFLOWS)
+
+
+def test_windows_build_ships_licenses_before_packaging():
+    """ZIP und Installer entstehen aus dist\\YPlayer - die Lizenzen müssen vorher dort liegen."""
+    windows = _workflow_jobs(_read(".github/workflows/release.yml"))["build-windows"]
+    collect = (
+        r'& "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" tools/third_party_notices.py'
+        r" --lock requirements/build-windows-x64.txt --collect dist\YPlayer\licenses" "\n"
+        "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+    )
+    assert collect in windows
+    copy = r"Copy-Item -LiteralPath LICENSE, THIRD_PARTY_LICENSES.md -Destination dist\YPlayer" "\n"
+    assert copy in windows
+    order = [windows.index(marker) for marker in (
+        "-m PyInstaller\n", collect, copy, "- name: Record bundle contents\n",
+        "installer.iss\n", "Compress-Archive -Path dist\\YPlayer\\*",
+    )]
+    assert order == sorted(order)
+    # Der Installer übernimmt das ganze Verzeichnis samt Unterordnern (licenses\...).
+    assert (
+        r'Source: "dist\YPlayer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs'
+        in _read("installer.iss")
+    )
+
+
+def test_release_builds_record_the_bundle_contents():
+    """Welche Dateien (auch Bibliotheken des Build-Rechners) im Programm stecken, ist je Release nachlesbar."""
+    jobs = _workflow_jobs(_read(".github/workflows/release.yml"))
+    windows, linux = jobs["build-windows"], jobs["build-linux"]
+    assert "Get-ChildItem -LiteralPath $root -Recurse -File -Force" in windows
+    assert "[Array]::Sort($lines, [StringComparer]::Ordinal)" in windows
+    assert "$lines | Out-File -FilePath bundle-files-windows.txt -Encoding utf8" in windows
+    assert (
+        "find build/AppDir -mindepth 1 \\( -type f -o -type l \\) -printf '%P\\t%s\\n' \\\n"
+        "            | LC_ALL=C sort > bundle-files-linux.txt\n"
+    ) in linux
+    # Die Liste entsteht, nachdem das Programm vollständig ist, und wird mit hochgeladen.
+    assert linux.index("./build_appimage.sh") < linux.index("bundle-files-linux.txt")
+    for job, name in ((windows, "bundle-files-windows.txt"), (linux, "bundle-files-linux.txt")):
+        upload = job.split("actions/upload-artifact@", 1)[1]
+        assert f"            {name}\n" in upload, name
+    # build_appimage.sh baut das AppImage genau aus diesem Verzeichnis.
+    build = _read("build_appimage.sh")
+    assert 'APPDIR="build/AppDir"' in build
+    assert '"$APPIMAGETOOL" --runtime-file "$APPIMAGE_RUNTIME" "$APPDIR" "$OUTPUT"' in build
+
+
 def test_every_release_file_is_published_and_attested():
     publish = _workflow_jobs(_read(".github/workflows/release.yml"))["release"]
     subjects = re.search(r"subject-path: \|\n((?: +release/\S+\n)+)", publish)
@@ -464,9 +519,17 @@ def test_lock_refresh_separates_resolver_from_write_access():
     assert not re.search(r"\b(pip|uv|python3?|setup-python|compile\.sh)\b", propose.replace("requirements/compile.sh --upgrade\\`", ""))
     assert "persist-credentials: false" in propose
     # Übernommen werden genau die zwei Lock-Dateien, und nur mit Pins und SHA256-Prüfsummen.
-    assert "expected=(build-linux-x86_64.txt build-windows-x64.txt)" in propose
+    names = " ".join(ALL_LOCK_NAMES)
+    assert f"expected=({names})" in propose
     assert "--hash=sha256:[0-9a-f]{64}" in propose
-    assert "git add -- requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt" in propose
+    assert "git add -- " + " ".join(f"requirements/{name}" for name in ALL_LOCK_NAMES) + "\n" in propose
+    upload = compile_job.split("actions/upload-artifact@", 1)[1]
+    assert re.findall(r"^ {12}(\S+)$", upload, flags=re.M) == [f"requirements/{name}" for name in ALL_LOCK_NAMES]
+    assert "'^ M requirements/(build-linux-x86_64|build-windows-x64|audit)\\.txt$'" in propose
+    # Pushes mit GITHUB_TOKEN lösen keine Workflows aus - sie werden von Hand gestartet.
+    for workflow in ("ci.yml", "audit.yml", "release.yml"):
+        assert f'gh workflow run {workflow} --ref "$BRANCH"' in propose
+        assert "\n  workflow_dispatch:\n" in _read(f".github/workflows/{workflow}")
     assert "git add -A" not in propose and "git add ." not in propose
 
 
@@ -487,8 +550,11 @@ def test_lock_refresh_validation_pattern_accepts_only_pins_and_hashes(tmp_path):
         assert proc.returncode in (0, 1), proc.stderr
         return proc.stdout.decode("latin-1").splitlines()
 
-    for path in LOCKS.values():
+    for path in (*LOCKS.values(), AUDIT_LOCK):
         assert rejected(path.read_bytes()) == [], path.name
+        # Die Grenzen des Prüfschritts: Größe und Mindestzahl an Pins.
+        assert 1000 <= path.stat().st_size <= 1048576, path.name
+        assert len(_parse_lock(path)) >= 10, path.name
     digest = "0" * 64
     good = f"idna==3.22 \\\n    --hash=sha256:{digest} \\\n    --hash=sha256:{digest}\n    # via requests\n"
     assert rejected(good.encode()) == []
@@ -526,6 +592,143 @@ def test_lock_refresh_and_dependabot_wait_before_adopting_new_releases():
     # Dependabot liest auch *.txt/*.in in Unterordnern von "/": die Lock-Dateien ausnehmen.
     pip_entry = next(entry for entry in entries if entry.startswith("pip\n"))
     assert '    exclude-paths:\n      - "requirements/**"\n' in pip_entry
+
+
+def test_dependabot_leaves_the_reasoned_floors_alone():
+    """`>=`-Untergrenzen haben Gründe - Dependabot hebt sie nicht wöchentlich auf die neueste Version."""
+    dependabot = _read(".github/dependabot.yml")
+    entries = re.split(r"^  - package-ecosystem: ", dependabot, flags=re.M)[1:]
+    pip_entry = next(entry for entry in entries if entry.startswith("pip\n"))
+    assert "\n    versioning-strategy: increase-if-necessary\n" in pip_entry
+    assert "versioning-strategy" not in next(entry for entry in entries if entry.startswith("github-actions\n"))
+    # Ersatz für die entfallenden wöchentlichen Pull Requests: die CI läuft von selbst.
+    ci = _read(".github/workflows/ci.yml")
+    assert re.search(r'^  schedule:\n(?:    #.*\n)*    - cron: "\d+ \d+ \* \* \d"$', ci, flags=re.M)
+
+
+def test_codeowners_names_the_maintainer_for_everything():
+    """Die Branch-Regel verlangt die Freigabe eines Code-Owners (siehe refresh-locks.yml)."""
+    lines = [line for line in _read(".github/CODEOWNERS").splitlines() if line and not line.startswith("#")]
+    assert lines == ["* @LunaByteGirl"]
+    assert "github.repository_owner == 'LunaByteGirl'" in _read(".github/workflows/refresh-locks.yml")
+
+
+# -----------------------------------------------------------------------------
+# Prüfung auf bekannte Sicherheitslücken (audit.yml) und Test der Untergrenzen
+# -----------------------------------------------------------------------------
+def test_audit_lock_file_is_complete_and_generated_like_the_build_locks():
+    pins = _parse_lock(AUDIT_LOCK)
+    assert "pip-audit" in pins
+    assert all(hashes >= 1 for _version, hashes in pins.values())
+    requirement = Requirement(_code(_read("requirements/audit.in")).strip())
+    assert canonicalize_name(requirement.name) == "pip-audit"
+    assert requirement.specifier.contains(Version(pins["pip-audit"][0]))
+    compile_sh = _read("requirements/compile.sh")
+    # Dieselbe Funktion (Prüfsummen, nur Wheels, Karenzzeit) für alle drei Dateien.
+    assert re.findall(r"^compile (\S+) (\S+) (\S+) \"\$@\"$", compile_sh, flags=re.M) == [
+        ("build.in", "x86_64-manylinux_2_35", "build-linux-x86_64.txt"),
+        ("build.in", "x86_64-pc-windows-msvc", "build-windows-x64.txt"),
+        ("audit.in", "x86_64-manylinux_2_35", "audit.txt"),
+    ]
+    assert compile_sh.count("uv pip compile") == 1 and 'uv pip compile "$input"' in compile_sh
+    # pip-audit gehört nicht in die Programme: kein Bezug aus den Build-Eingaben.
+    assert "audit" not in _read("requirements/build.in")
+    assert "pip-audit" not in _parse_lock(LOCKS["linux"]) and "pip-audit" not in _parse_lock(LOCKS["win32"])
+
+
+def test_audit_workflow_only_reads_and_installs_pip_audit_hash_pinned():
+    text = _read(".github/workflows/audit.yml")
+    jobs = _workflow_jobs(text)
+    assert list(jobs) == ["pip-audit"]
+    job = jobs["pip-audit"]
+    # Keine Schreibrechte, kein Token, kein Cache.
+    assert "    permissions:\n      contents: read\n    defaults:" in job
+    assert ": write" not in _code(text)
+    assert "github.token" not in text and "GH_TOKEN" not in text and "secrets." not in text
+    assert "persist-credentials: false" in job
+    assert not re.search(r"^\s*cache(-dependency-path)?:", text, flags=re.M)
+    # pip-audit kommt mit Prüfsummen aus der eigenen Lock-Datei, in ein eigenes Venv.
+    assert _code(text).count("pip install") == 1
+    assert (
+        '"$RUNNER_TEMP/audit-venv/bin/python" -m\n'
+        "          pip install --require-hashes --only-binary=:all: -r\n"
+        "          requirements/audit.txt\n"
+    ) in job
+    compile_sh = re.search(r'^PYTHON_VERSION="([0-9.]+)"', _read("requirements/compile.sh"), flags=re.M)
+    assert f'python-version: "{compile_sh[1]}"\n' in job
+    # Geprüft werden alle Lock-Dateien (ohne Auflösung) und eine frische Auflösung.
+    names = " ".join(f"requirements/{name}" for name in ALL_LOCK_NAMES)
+    assert f"for lock in {names}; do\n" in job
+    assert '/bin/pip-audit" --progress-spinner off --require-hashes --disable-pip -r "$lock"' in job
+    assert re.search(r'/bin/pip-audit" --progress-spinner off -r\n +requirements\.txt\n', job)
+    # Voreingestellter Dienst (PyPI); ein Fund lässt den Lauf scheitern.
+    assert "--vulnerability-service" not in text and "-s osv" not in text
+    assert "continue-on-error" not in text and "|| true" not in text
+    assert "--ignore-vuln" not in text
+
+
+def test_audit_workflow_runs_daily_and_for_requirement_changes():
+    text = _read(".github/workflows/audit.yml")
+    triggers = text.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+    paths = (
+        '    paths:\n      - "requirements*.txt"\n      - "requirements/**"\n'
+        '      - ".github/workflows/audit.yml"\n'
+    )
+    assert f"  push:\n    branches: [main]\n{paths}" in triggers
+    assert f"  pull_request:\n{paths}" in triggers
+    assert re.search(r'^    - cron: "\d+ \d+ \* \* \*"$', triggers, flags=re.M)   # täglich
+    assert "    if: github.event_name != 'schedule' || github.repository_owner == 'LunaByteGirl'\n" in text
+
+
+def test_ci_tests_the_declared_floors():
+    """Die Untergrenzen aus requirements.txt werden wirklich installiert und getestet."""
+    ci = _read(".github/workflows/ci.yml")
+    jobs = _workflow_jobs(ci)
+    assert set(jobs) == {"lint", "typecheck", "test", "floors"}
+    floors = jobs["floors"]
+    assert "    runs-on: ubuntu-latest\n" in floors            # x86_64
+    assert '          python-version: "3.11"\n' in floors       # älteste unterstützte Version
+    assert not re.search(r"^\s*cache(-dependency-path)?:", floors, flags=re.M)
+    # uv mit Prüfsumme, dieselbe Version wie beim Erzeugen der Lock-Dateien.
+    refresh = _read(".github/workflows/refresh-locks.yml")
+    for key, pattern in (("UV_VERSION", r'"\d+\.\d+\.\d+"'), ("UV_SHA256", r"[0-9a-f]{64}")):
+        values = [re.search(rf"^  {key}: ({pattern})$", text, flags=re.M) for text in (ci, refresh)]
+        assert all(values), key
+        assert values[0][1] == values[1][1], key
+    assert "printf 'uv==%s --hash=sha256:%s\\n' \"$UV_VERSION\" \"$UV_SHA256\"" in floors
+    assert "pip install --require-hashes --only-binary=:all: --no-deps -r" in floors
+    install = (
+        "uv pip install --system --resolution lowest-direct\n"
+        '          --only-binary :all: --exclude-newer "7 days"\n'
+        "          -r requirements-dev.txt\n"
+    )
+    assert install in floors
+    # Erst wird geprüft, dass wirklich die Untergrenzen installiert sind, dann getestet.
+    check = 'python -m pip install --dry-run --no-index --no-deps -r "$RUNNER_TEMP/floors.txt"\n'
+    order = [floors.index(marker) for marker in (install, check, "run: python -m pytest -v\n")]
+    assert order == sorted(order)
+
+
+@needs_bash
+def test_floor_check_turns_every_requirement_into_an_exact_pin(tmp_path):
+    """Die sed-Zeile des Floors-Jobs gegen die echte requirements.txt."""
+    floors = _workflow_jobs(_read(".github/workflows/ci.yml"))["floors"]
+    pipeline = re.search(r"^ +(grep -vE .*) \\\n +(\| sed -E '.*') \\\n", floors, flags=re.M)
+    assert pipeline
+    proc = subprocess.run(
+        ["bash", "-c", f"set -eo pipefail; {pipeline[1]} {pipeline[2]}"],
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True,
+    )
+    produced = proc.stdout.splitlines()
+    expected = []
+    for line in _read("requirements.txt").splitlines():
+        line = line.split(" #")[0].strip()
+        if line and not line.startswith("#"):
+            req = Requirement(line)
+            (spec,) = req.specifier
+            assert spec.operator == ">="
+            expected.append(f"{req.name}=={spec.version}")
+    assert produced == expected and len(produced) >= 8
 
 
 def test_ci_takes_the_ruff_version_from_requirements_dev():

@@ -1,0 +1,114 @@
+name: Dependency audit
+
+# Compares the Python dependencies with the known vulnerabilities (pip-audit,
+# advisory data of PyPI):
+#   - the hash-pinned lock files in requirements/ - exactly what a release
+#     build installs (and what the last release contains), plus the lock file
+#     of pip-audit itself;
+#   - a fresh resolution of requirements.txt - what a source installation
+#     (install.sh, YPlayer.bat) gets today.
+#
+# A lock file does not change by itself, but the list of known vulnerabilities
+# does: hence the daily run, in addition to the runs for changes to the
+# requirement files. A finding makes the run fail. The fix is a newer pin
+# (requirements/compile.sh --upgrade-package <name>) and, if requirements.txt
+# still allows the vulnerable version, a higher floor there.
+#
+# The job only reads: no write permission, no secrets, nothing is published.
+# pip-audit is installed from its own hash-pinned lock file
+# (requirements/audit.txt, recompiled weekly by refresh-locks.yml) into a
+# separate venv.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "requirements*.txt"
+      - "requirements/**"
+      - ".github/workflows/audit.yml"
+  pull_request:
+    paths:
+      - "requirements*.txt"
+      - "requirements/**"
+      - ".github/workflows/audit.yml"
+  schedule:
+    # Daily 05:41 UTC (an odd minute avoids the top-of-the-hour queue).
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  pip-audit:
+    name: Known vulnerabilities (pip-audit)
+    # The daily run only in the main repository; forks would just get
+    # notifications about a schedule they never asked for.
+    if: github.event_name != 'schedule' || github.repository_owner == 'LunaByteGirl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Read-only on purpose. Do not add write permissions here: the last step
+    # lets pip resolve requirements.txt, which may run package build scripts.
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Python version the lock files are resolved for (PYTHON_VERSION in
+      # requirements/compile.sh). No dependency cache: it could be poisoned
+      # from another branch.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Create venv for pip-audit
+        run: python -m venv "$RUNNER_TEMP/audit-venv"
+
+      # Exact versions with SHA256 hashes; pip refuses anything that is not in
+      # the lock file or does not match, and builds nothing (--only-binary).
+      - name: Install pip-audit (hash-pinned lock file)
+        run: >-
+          "$RUNNER_TEMP/audit-venv/bin/python" -m
+          pip install --require-hashes --only-binary=:all: -r
+          requirements/audit.txt
+
+      # --require-hashes: pip-audit rejects a file with an unpinned or unhashed
+      # line. --disable-pip: the pins are read as they are, nothing is
+      # resolved, downloaded or installed (possible because the lock files are
+      # complete). The Windows lock file is audited on Linux this way, too.
+      # Every file is audited even if an earlier one has findings.
+      - name: Audit the lock files
+        run: |
+          status=0
+          for lock in requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt requirements/audit.txt; do
+            echo "::group::$lock"
+            if ! "$RUNNER_TEMP/audit-venv/bin/pip-audit" --progress-spinner off --require-hashes --disable-pip -r "$lock"; then
+              echo "::error file=$lock::pip-audit reports known vulnerabilities (or could not audit the file) - see the log."
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+      # What "pip install -r requirements.txt" installs today on Linux:
+      # pip-audit lets pip resolve the newest versions in a temporary venv.
+      # Runs even if the step above found something.
+      - name: Audit a fresh resolution of requirements.txt
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/audit-venv/bin/pip-audit" --progress-spinner off -r
+          requirements.txt
