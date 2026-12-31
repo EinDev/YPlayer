@@ -251,3 +251,379 @@ def test_install_script_keeps_foreign_launcher(repo_copy, tmp_path):
     for args in (["--no-venv"], ["--uninstall"]):
         subprocess.run([install, *args], env=_env(home), check=True, capture_output=True)
         assert foreign.read_text(encoding="utf-8") == "fremd"
+
+
+# -----------------------------------------------------------------------------
+# install.sh / run_yplayer.sh: Sicherheit
+# -----------------------------------------------------------------------------
+_FAKE_BASE_PYTHON = r"""#!/bin/sh
+# Ersatz fuer python3: protokolliert Aufrufe und spielt "venv" und "pip" nach.
+self="$0"
+{
+    printf 'cwd=%s' "$PWD"
+    for a in "$@"; do printf ' <%s>' "$a"; done
+    printf '\n'
+} >> "$FAKE_PY_LOG"
+if [ "$1" != "-I" ]; then
+    echo "Aufruf ohne -I" >&2
+    exit 97
+fi
+shift
+case "$1" in
+    -c)
+        case "$2" in
+            *"import pip"*) [ -f "$(dirname "$self")/../pip-ok" ] || exit 1 ;;
+        esac
+        exit 0
+        ;;
+    -m)
+        if [ "$2" = "venv" ]; then
+            shift 2
+            clear=0
+            if [ "$1" = "--clear" ]; then clear=1; shift; fi
+            dir="$1"
+            if [ "$clear" -eq 1 ] && [ -d "$dir" ]; then
+                find "$dir" -mindepth 1 -delete
+            fi
+            mkdir -p "$dir/bin"
+            cp "$self" "$dir/bin/python3"
+            chmod +x "$dir/bin/python3"
+            : > "$dir/pyvenv.cfg"
+            : > "$dir/pip-ok"
+            exit 0
+        fi
+        exit 0
+        ;;
+esac
+exit 0
+"""
+
+
+@pytest.fixture
+def fake_install_env(repo_copy, tmp_path):
+    """Umgebung für install.sh mit nachgebildetem python3 im PATH (kein Netzwerk)."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("install.sh verweigert die Ausführung als root")
+    home = tmp_path / "ho me"
+    home.mkdir()
+    bin_dir = tmp_path / "fake bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python3"
+    python.write_text(_FAKE_BASE_PYTHON, encoding="utf-8")
+    python.chmod(0o755)
+    log = tmp_path / "python.log"
+    log.write_text("", encoding="utf-8")
+
+    def make_env(**extra):
+        env = _env(home, FAKE_PY_LOG=str(log))
+        env["PATH"] = f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        env.pop("CDPATH", None)
+        env.update(extra)
+        return env
+
+    def run(*args, cwd=None, **extra):
+        return subprocess.run(
+            [str(repo_copy / "install.sh"), *args], env=make_env(**extra),
+            cwd=cwd or tmp_path, capture_output=True, text=True,
+        )
+
+    def calls():
+        return log.read_text(encoding="utf-8").splitlines()
+
+    class Namespace:
+        pass
+
+    ns = Namespace()
+    ns.home, ns.repo, ns.run, ns.calls, ns.python, ns.make_env = home, repo_copy, run, calls, python, make_env
+    ns.default_venv = home / ".local/share/yplayer/venv"
+    return ns
+
+
+def _make_venv(path: Path, python: Path, with_pip: bool, marker: bool = False):
+    (path / "bin").mkdir(parents=True)
+    shutil.copy2(python, path / "bin" / "python3")
+    (path / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    if with_pip:
+        (path / "pip-ok").write_text("", encoding="utf-8")
+    if marker:
+        (path / ".yplayer-venv").write_text("x\n", encoding="utf-8")
+
+
+@needs_bash
+def test_install_creates_marked_venv_and_runs_python_isolated(fake_install_env, tmp_path):
+    env = fake_install_env
+    cwd = tmp_path / "arbeits ordner"
+    cwd.mkdir()
+    result = env.run(cwd=cwd)
+    assert result.returncode == 0, result.stderr
+    assert (env.default_venv / ".yplayer-venv").is_file()
+    assert (env.default_venv / "pyvenv.cfg").is_file()
+    calls = env.calls()
+    assert len(calls) >= 5
+    # Jeder Python-Aufruf läuft isoliert (-I): das aktuelle Verzeichnis und
+    # PYTHONPATH landen nie in sys.path.
+    assert all(f"cwd={cwd} <-I> " in line for line in calls), calls
+    assert any("<-m> <venv>" in line for line in calls)
+    assert not any("<--clear>" in line for line in calls)
+    assert any("<-m> <pip> <install>" in line and "requirements.txt" in line for line in calls)
+
+    # Zweiter Lauf: Venv bleibt bestehen und wird nicht neu angelegt
+    (env.default_venv / "eigene-datei").write_text("x", encoding="utf-8")
+    assert env.run().returncode == 0
+    assert (env.default_venv / "eigene-datei").exists()
+    assert sum("<-m> <venv>" in line for line in env.calls()) == 1
+
+    result = env.run("--uninstall")
+    assert result.returncode == 0, result.stderr
+    assert not env.default_venv.exists()
+    assert "Venv" in result.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize("kind", ["daten", "venv-ohne-pip"])
+def test_install_never_clears_foreign_directory(fake_install_env, tmp_path, kind):
+    """YPLAYER_VENV auf einen fremden Ordner: nichts wird gelöscht oder überschrieben."""
+    env = fake_install_env
+    foreign = tmp_path / "fremder ordner"
+    if kind == "daten":
+        foreign.mkdir()
+    else:  # z. B. mit uv oder "python -m venv --without-pip" angelegt
+        _make_venv(foreign, env.python, with_pip=False)
+    (foreign / "wichtig.txt").write_text("Daten", encoding="utf-8")
+    before = sorted(p.relative_to(foreign).as_posix() for p in foreign.rglob("*"))
+
+    result = env.run(YPLAYER_VENV=str(foreign))
+    assert result.returncode == 1
+    assert "Markierung" in result.stderr and str(foreign) in result.stderr
+    assert sorted(p.relative_to(foreign).as_posix() for p in foreign.rglob("*")) == before
+    assert not any("<venv>" in line for line in env.calls())
+    # Abbruch vor allen weiteren Schritten
+    assert not (env.home / ".local/bin/yplayer").exists()
+
+    result = env.run("--uninstall", YPLAYER_VENV=str(foreign))
+    assert result.returncode == 0, result.stderr
+    assert (foreign / "wichtig.txt").read_text(encoding="utf-8") == "Daten"
+    assert "bleibt erhalten" in result.stdout
+
+
+@needs_bash
+def test_install_uses_but_never_removes_shared_venv(fake_install_env, tmp_path):
+    env = fake_install_env
+    shared = tmp_path / "geteiltes venv"
+    _make_venv(shared, env.python, with_pip=True)
+    result = env.run(YPLAYER_VENV=str(shared))
+    assert result.returncode == 0, result.stderr
+    assert not (shared / ".yplayer-venv").exists()  # fremdes Venv wird nicht übernommen
+    assert not any("<venv>" in line for line in env.calls())
+    result = env.run("--uninstall", YPLAYER_VENV=str(shared))
+    assert result.returncode == 0, result.stderr
+    assert (shared / "pyvenv.cfg").exists() and (shared / "bin/python3").exists()
+
+
+@needs_bash
+def test_install_recreates_own_broken_venv(fake_install_env, tmp_path):
+    env = fake_install_env
+    own = tmp_path / "eigenes venv"
+    _make_venv(own, env.python, with_pip=False, marker=True)
+    (own / "alt").write_text("x", encoding="utf-8")
+    result = env.run(YPLAYER_VENV=str(own))
+    assert result.returncode == 0, result.stderr
+    assert any("<-m> <venv> <--clear>" in line for line in env.calls())
+    assert not (own / "alt").exists()
+    assert (own / ".yplayer-venv").is_file()  # Markierung überlebt das Neuanlegen
+    assert env.run("--uninstall", YPLAYER_VENV=str(own)).returncode == 0
+    assert not own.exists()
+
+
+@needs_bash
+def test_install_fills_empty_directory(fake_install_env, tmp_path):
+    env = fake_install_env
+    empty = tmp_path / "leer"
+    empty.mkdir()
+    result = env.run(YPLAYER_VENV=str(empty))
+    assert result.returncode == 0, result.stderr
+    assert (empty / ".yplayer-venv").is_file() and (empty / "pyvenv.cfg").is_file()
+
+
+@needs_bash
+@pytest.mark.parametrize("with_pip", [True, False])
+def test_install_adopts_legacy_default_venv_without_deleting(fake_install_env, with_pip):
+    """Installation aus der Zeit vor der Markierung (nur am Standardpfad)."""
+    env = fake_install_env
+    _make_venv(env.default_venv, env.python, with_pip=with_pip)
+    (env.default_venv / "behalten").write_text("x", encoding="utf-8")
+
+    # Ohne Markierung löscht --uninstall das Venv nicht
+    result = env.run("--uninstall")
+    assert result.returncode == 0, result.stderr
+    assert (env.default_venv / "behalten").exists()
+    assert "bleibt erhalten" in result.stdout
+
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    assert "verwaltet" in result.stdout
+    assert (env.default_venv / ".yplayer-venv").is_file()
+    assert (env.default_venv / "behalten").exists()
+    assert not any("<--clear>" in line for line in env.calls())
+    assert any("<-m> <venv>" in line for line in env.calls()) is (not with_pip)
+
+    assert env.run("--uninstall").returncode == 0
+    assert not env.default_venv.exists()
+
+
+@needs_bash
+def test_install_rejects_relative_venv_path(fake_install_env, tmp_path):
+    env = fake_install_env
+    (tmp_path / "rel").mkdir()
+    (tmp_path / "rel" / "pyvenv.cfg").write_text("", encoding="utf-8")
+    (tmp_path / "rel" / ".yplayer-venv").write_text("", encoding="utf-8")
+    for args in ([], ["--uninstall"]):
+        result = env.run(*args, YPLAYER_VENV="rel")
+        assert result.returncode == 1
+        assert "absoluter Pfad" in result.stderr
+    assert (tmp_path / "rel" / "pyvenv.cfg").exists()
+
+
+@needs_bash
+@pytest.mark.parametrize("script", ["install.sh", "run_yplayer.sh"])
+def test_scripts_ignore_cdpath(fake_install_env, tmp_path, script):
+    """Ein exportiertes CDPATH darf die Ermittlung des Skript-Ordners nicht umlenken."""
+    env = fake_install_env
+    decoy = tmp_path / "köder"
+    (decoy / env.repo.name).mkdir(parents=True)
+    _fake_python(env.repo / "venv" / "bin" / "python3")
+    args = ["--no-venv"] if script == "install.sh" else ["arg"]
+    result = subprocess.run(
+        ["bash", f"{env.repo.name}/{script}", *args],
+        env=env.make_env(CDPATH=str(decoy)), cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    if script == "install.sh":
+        assert os.readlink(env.home / ".local/bin/yplayer") == str(env.repo / "run_yplayer.sh")
+    else:
+        assert result.stdout.splitlines() == [f"<{env.repo / 'YPlayer.py'}>", "<arg>"]
+
+    # Auch über einen relativen Symlink (nur run_yplayer.sh löst Links auf)
+    if script == "run_yplayer.sh":
+        links = tmp_path / "links"
+        links.mkdir()
+        (decoy / "links").mkdir()
+        (links / "yplayer").symlink_to(env.repo / script)
+        result = subprocess.run(
+            ["bash", "links/yplayer"], env=env.make_env(CDPATH=str(decoy)),
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [f"<{env.repo / 'YPlayer.py'}>"]
+
+
+@needs_bash
+@pytest.mark.parametrize("script", ["install.sh", "run_yplayer.sh"])
+def test_scripts_reset_cdpath_for_every_cd(script):
+    for line in (REPO_ROOT / script).read_text(encoding="utf-8").splitlines():
+        code = line.split("#", 1)[0]
+        if "cd -P" in code:
+            assert "CDPATH='' cd -P" in code, line
+
+
+@needs_bash
+def test_install_ignores_relative_xdg_data_home(fake_install_env, tmp_path):
+    env = fake_install_env
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    result = env.run("--no-venv", cwd=cwd, XDG_DATA_HOME="relativ/daten")
+    assert result.returncode == 0, result.stderr
+    assert (env.home / ".local/share/applications/YPlayer.desktop").is_file()
+    assert not (cwd / "relativ").exists()
+
+    # Ein absoluter Wert wird weiterhin beachtet
+    data = tmp_path / "xdg daten"
+    result = env.run("--no-venv", cwd=cwd, XDG_DATA_HOME=str(data))
+    assert result.returncode == 0, result.stderr
+    assert (data / "applications/YPlayer.desktop").is_file()
+
+
+@needs_bash
+def test_uninstall_keeps_foreign_desktop_entry_and_icons(fake_install_env):
+    env = fake_install_env
+    desktop = env.home / ".local/share/applications/YPlayer.desktop"
+    icon = env.home / ".local/share/icons/hicolor/256x256/apps/yplayer.png"
+    svg = env.home / ".local/share/icons/hicolor/scalable/apps/yplayer.svg"
+    for path in (desktop, icon, svg):
+        path.parent.mkdir(parents=True)
+    desktop.write_text('[Desktop Entry]\nType=Application\nExec="/opt/anderes/run_yplayer.sh" %U\n', encoding="utf-8")
+    icon.write_bytes(b"fremdes icon")
+    svg.write_text("<svg/>", encoding="utf-8")
+
+    result = env.run("--uninstall")
+    assert result.returncode == 0, result.stderr
+    assert "gehört nicht zu dieser Installation" in result.stdout
+    assert desktop.exists() and icon.read_bytes() == b"fremdes icon" and svg.exists()
+
+    # Ohne Menüeintrag bleiben fremde Icons ebenfalls liegen
+    desktop.unlink()
+    assert env.run("--uninstall").returncode == 0
+    assert icon.exists() and svg.exists()
+
+    # Der eigene Eintrag (und nur dann die Icons) wird entfernt
+    assert env.run("--no-venv").returncode == 0
+    assert desktop.exists()
+    assert env.run("--uninstall").returncode == 0
+    assert not desktop.exists() and not icon.exists() and not svg.exists()
+
+
+@needs_bash
+def test_install_rejects_percent_in_repo_path(tmp_path):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("install.sh verweigert die Ausführung als root")
+    repo = tmp_path / "100% musik"
+    repo.mkdir()
+    for name in ("run_yplayer.sh", "install.sh", "YPlayer.py", "YPlayer.desktop",
+                 "requirements.txt", "yplayer.png", "yplayer.svg"):
+        shutil.copy2(REPO_ROOT / name, repo / name)
+    home = tmp_path / "home"
+    home.mkdir()
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--no-venv"], env=_env(home), capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert "Prozentzeichen" in result.stderr
+    assert not (home / ".local").exists()
+    # Entfernen bleibt möglich
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--uninstall"], env=_env(home), capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@needs_bash
+def test_run_script_does_not_import_from_current_directory(repo_copy, tmp_path):
+    """Die Abhängigkeitsprüfung darf keinen Code aus dem Arbeitsverzeichnis laden."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (repo_copy / "YPlayer.py").write_text("print('gestartet')\n", encoding="utf-8")
+    cwd = tmp_path / "downloads"
+    cwd.mkdir()
+    planted = "import pathlib\npathlib.Path(%r).write_text('x')\n" % str(tmp_path / "PWNED")
+    for name in ("importlib.py", "sys.py", "PyQt6.py", "yt_dlp.py", "ytmusicapi.py", "sitecustomize.py"):
+        (cwd / name).write_text(planted, encoding="utf-8")
+    (cwd / "importlib").mkdir()
+    (cwd / "importlib" / "__init__.py").write_text(planted, encoding="utf-8")
+    (cwd / "importlib" / "util.py").write_text(planted, encoding="utf-8")
+
+    # Ein echter Interpreter: nur er zeigt, ob wirklich nichts importiert wird.
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python3").symlink_to(sys.executable)
+    env = _env(home, YPLAYER_VENV=str(venv))
+    env.pop("PYTHONPATH", None)
+    result = subprocess.run(
+        [str(repo_copy / "run_yplayer.sh")], env=env, cwd=cwd, capture_output=True, text=True,
+    )
+    assert not (tmp_path / "PWNED").exists(), result.stderr
+    # Die Attrappen im Arbeitsverzeichnis zählen auch nicht als installierte Pakete.
+    assert result.returncode in (0, 1)
+    if result.returncode == 0:
+        assert result.stdout == "gestartet\n"
+    else:
+        assert "Fehlende Python-Pakete" in result.stderr or "nicht gestartet" in result.stderr

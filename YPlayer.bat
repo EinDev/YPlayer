@@ -21,6 +21,11 @@ pushd "%~dp0"
 if errorlevel 1 goto :err_folder
 
 set "DEBUG="
+rem Hinweis: Das erste Argument wird hier von cmd.exe erneut ausgewertet. Ein
+rem Argument mit eingebettetem Anfuehrungszeichen und Sonderzeichen (kaufm. Und,
+rem senkrechter Strich) kann die Anfuehrungszeichen verlassen. Reines Batch
+rem kennt dafuer keine sichere Schreibweise ohne Klammerblock und Hilfsdatei.
+rem Deshalb: YPlayer.bat niemals mit ungeprueften, fremden Argumenten aufrufen.
 if /i "%~1"=="--debug" set "DEBUG=1"
 if /i "%~1"=="/debug" set "DEBUG=1"
 

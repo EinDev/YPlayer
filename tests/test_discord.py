@@ -387,6 +387,100 @@ def test_connection_rejects_foreign_peer_and_closes_socket(yp, fake_discord, mon
     assert fake_discord.handshakes == 0  # es wurde nichts gesendet
 
 
+def test_find_discord_sockets_ignores_symlinks(yp, runtime_dir, monkeypatch):
+    """Ein Symlink namens discord-ipc-N (in /tmp kann ihn jeder anlegen) zählt nicht."""
+    target = os.path.join(runtime_dir, "anderer-dienst.sock")
+    s = _bind(target)
+    tmpdir = tempfile.mkdtemp(prefix="ypt")
+    monkeypatch.setenv("TMPDIR", tmpdir)
+    link = os.path.join(tmpdir, "discord-ipc-0")
+    os.symlink(target, link)
+    try:
+        assert yp._is_own_discord_socket(target)
+        assert not yp._is_own_discord_socket(link)
+        assert link not in yp.find_discord_sockets()
+        os.symlink(os.path.join(tmpdir, "fehlt"), os.path.join(tmpdir, "discord-ipc-1"))
+        assert not yp._is_own_discord_socket(os.path.join(tmpdir, "discord-ipc-1"))
+    finally:
+        s.close()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_unverifiable_peer_only_accepted_in_private_directory(yp, fake_discord, monkeypatch):
+    """Ohne Peer-Credentials (z. B. kein SO_PEERCRED) entscheidet das Verzeichnis."""
+    created = []
+
+    def unknown(self):
+        created.append(self.sock)
+        return None
+
+    monkeypatch.setattr(yp.DiscordIPCConnection, "_peer_uid", unknown)
+    # mkdtemp legt das Verzeichnis mit 0700 an: nur der eigene Benutzer kann dort Sockets ablegen
+    conn = yp.DiscordIPCConnection(fake_discord.path)
+    try:
+        assert conn.handshake("42") == USER
+    finally:
+        conn.close()
+    assert fake_discord.handshakes == 1
+
+    os.chmod(fake_discord.dir, 0o1777)  # wie /tmp
+    try:
+        with pytest.raises(yp.DiscordIPCError):
+            yp.DiscordIPCConnection(fake_discord.path)
+    finally:
+        os.chmod(fake_discord.dir, 0o700)
+    assert created[-1].fileno() == -1  # Socket wurde geschlossen
+    assert fake_discord.handshakes == 1  # und nichts gesendet
+
+
+def test_has_data_works_with_high_file_descriptors(yp):
+    """select.select() scheitert ab fd 1024 mit ValueError; has_data darf das nicht."""
+    import fcntl
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 1300
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        if hard != resource.RLIM_INFINITY and hard < wanted:
+            pytest.skip("Limit für offene Dateien zu niedrig")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    a, b = socket.socketpair()
+    try:
+        high = socket.socket(fileno=fcntl.fcntl(a.fileno(), fcntl.F_DUPFD, 1100))
+        assert high.fileno() >= 1100
+        conn = yp.DiscordIPCConnection.from_socket(high, timeout=1.0)
+        try:
+            assert conn.has_data() is False
+            b.sendall(frame(3, {"n": 1}))
+            assert wait_for(conn.has_data)
+            conn.drain()
+            assert read_frame(b) == (4, {"n": 1})
+            assert conn.has_data() is False
+            b.close()
+            assert wait_for(conn.has_data)  # Verbindungsende zählt als "lesbar"
+        finally:
+            conn.close()
+    finally:
+        a.close()
+        b.close()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_has_data_without_poll_uses_nonblocking_peek(yp, pair, monkeypatch):
+    import select
+
+    conn, peer = pair
+    monkeypatch.delattr(select, "poll")
+    monkeypatch.setattr(select, "select", lambda *a: pytest.fail("select.select darf nicht benutzt werden"))
+    assert conn.has_data() is False
+    peer.sendall(frame(1, {"a": 1}))
+    assert wait_for(conn.has_data)
+    assert conn.sock.gettimeout() == 1.0  # der Socket blockiert danach wieder mit Timeout
+    assert conn.recv_frame() == (1, {"a": 1})  # der Blick in den Puffer verbraucht nichts
+    peer.close()
+    assert wait_for(conn.has_data)
+
+
 def test_connect_failure_does_not_leak_socket(yp, runtime_dir):
     path = os.path.join(runtime_dir, "discord-ipc-0")
     _bind(path).close()  # verwaister Socket: Datei existiert, niemand hört zu
@@ -818,6 +912,72 @@ def rec(win):
     recorder = RecordingWorker()
     win.discord_worker = recorder
     return recorder
+
+
+def test_guest_mode_never_contacts_discord(yp, qapp, win, monkeypatch):
+    """Ohne Discord-Anmeldung bleibt der RPC-Worker aus – trotz discord_rpc=True."""
+    assert win.settings.get("discord_rpc", True) is True
+    assert win.discord_user is None
+    assert win.discord_worker.enabled is False
+
+    # Mit gespeicherter Sitzung läuft er dagegen sofort
+    yp.save_discord_session(dict(USER, logged_in_at=5))
+    other = yp.YPlayerWindow()
+    try:
+        assert other.discord_user["id"] == USER["id"]
+        assert other.discord_worker.enabled is True
+    finally:
+        other.close()
+
+    # ... außer Rich Presence ist ausgeschaltet
+    yp.save_json(yp.SETTINGS_FILE, {"discord_rpc": False})
+    muted = yp.YPlayerWindow()
+    try:
+        assert muted.discord_user and muted.discord_worker.enabled is False
+    finally:
+        muted.close()
+
+
+def test_guest_mode_worker_does_not_connect(yp, qapp, fake_discord, monkeypatch):
+    monkeypatch.setattr(yp, "find_discord_sockets", lambda: [fake_discord.path])
+    w = yp.YPlayerWindow()
+    try:
+        assert w.discord_user is None
+        time.sleep(0.4)
+        assert fake_discord.handshakes == 0
+        assert w.discord_worker.is_connected is False
+    finally:
+        w.close()
+
+
+def test_discord_labels_render_plain_text(yp, win, rec):
+    plain = yp.Qt.TextFormat.PlainText
+    for label in (win.lbl_discord_username, win.lbl_discord_handle, win.lbl_login_status):
+        assert label.textFormat() == plain
+    win.discord_user = dict(USER, username="<b>x</b>", global_name="<i>y</i>")
+    win.update_discord_account_ui()
+    assert win.lbl_discord_username.text() == "<i>y</i>"
+    assert win.lbl_discord_handle.text() == "@<b>x</b>"
+    win.on_discord_login_finished(False, {}, "<img src=x> Fehler")
+    assert win.lbl_login_status.text() == "<img src=x> Fehler"
+    assert win.lbl_login_status.textFormat() == plain
+
+
+def test_window_loads_only_sanitized_session(yp, qapp, monkeypatch, tmp_path):
+    monkeypatch.setattr(yp, "find_discord_sockets", lambda: [])
+    bild = tmp_path / "fremd.png"
+    pix = yp.QPixmap(8, 8)
+    pix.fill(yp.Qt.GlobalColor.red)
+    assert pix.save(str(bild), "PNG")
+    yp.save_json(yp.DISCORD_SESSION_FILE, dict(USER, avatar_path=str(bild), token="geheim", username="te\u202est"))
+    w = yp.YPlayerWindow()
+    try:
+        assert set(w.discord_user) <= {"id", "username", "global_name", "avatar", "logged_in_at"}
+        assert "\u202e" not in w.discord_user["username"]
+        # Ein gespeicherter (oder von Discord gemeldeter) Pfad wird nie geladen
+        assert w.get_discord_avatar_pixmap(dict(USER, avatar_path=str(bild))) is None
+    finally:
+        w.close()
 
 
 def test_guest_mode_is_not_silently_logged_in(yp, win, rec):
