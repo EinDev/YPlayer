@@ -787,3 +787,81 @@ def test_account_worker_401_is_handled_like_a_view_error(yp, qapp, window, store
     assert pump(qapp, lambda: window.yt_instance is None)
     settle(qapp, window, "google_check_worker")
     assert calls["n"] == 2 and stored_session.exists()
+
+
+# -----------------------------------------------------------------------------
+# Befund 5: ein anderes Discord-Konto ersetzt die gespeicherte Identität nicht
+# -----------------------------------------------------------------------------
+VICTIM = {"id": "42", "username": "victim", "global_name": "Victim"}
+OTHER = {"id": "123456789012345678", "username": "mallory", "global_name": "Mallory", "avatar": "a" * 32}
+
+
+@pytest.fixture
+def discord_window(yp, qapp, data_files, monkeypatch):
+    monkeypatch.setattr(yp, "download_discord_avatar", lambda *a, **k: None)
+    yp.save_discord_session(dict(VICTIM, logged_in_at=1700000000))
+    win = yp.YPlayerWindow()
+    states = []
+    real = win.discord_worker.set_enabled
+    monkeypatch.setattr(win.discord_worker, "set_enabled", lambda on: (states.append(bool(on)), real(on))[1])
+    win.enabled_states = states
+    yield win
+    close_window(win)
+
+
+def test_reconnecting_discord_peer_with_other_id_does_not_replace_identity(yp, qapp, discord_window):
+    win = discord_window
+    before = yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8")
+    win.queue = [{"id": VID, "title": "Lied", "uploader": "Band", "thumbnail": ""}]
+    win.current_index = 0
+    win.update_discord_status(True)
+    assert win.discord_worker.current_activity is not None
+
+    win.on_discord_user_authenticated(dict(OTHER))
+
+    assert win.discord_user["id"] == "42" and win.discord_user["username"] == "victim"
+    assert yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8") == before
+    assert win.lbl_discord_username.text() == "Victim"
+    assert win.lbl_discord_handle.text() == "@victim"
+    # Rich Presence ist angehalten, und zwar erkennbar
+    assert win.enabled_states[-1] is False
+    assert win.discord_worker.current_activity is None
+    assert win.lbl_discord_status.text() == "DISCORD: ANDERES KONTO"
+    assert "anderes Konto" in win.discord_card.toolTip()
+    win.update_discord_status(True)
+    assert win.discord_worker.current_activity is None
+
+
+def test_same_discord_id_still_refreshes_profile(yp, qapp, discord_window):
+    win = discord_window
+    win.on_discord_user_authenticated({"id": "42", "username": "victim_neu", "global_name": "Neu"})
+    assert win.discord_user["username"] == "victim_neu"
+    assert win.discord_user["logged_in_at"] == 1700000000
+    assert json.loads(yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8"))["username"] == "victim_neu"
+    assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"
+    assert win.enabled_states == [] or win.enabled_states[-1] is True
+
+
+def test_late_avatar_of_another_account_is_ignored_without_stopping_presence(yp, qapp, discord_window):
+    win = discord_window
+    win.on_discord_user_authenticated(dict(OTHER, avatar_path="/tmp/x.png"))
+    assert win.discord_user["id"] == "42"
+    assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"
+    assert win.enabled_states == []
+
+
+def test_identity_change_needs_an_explicit_login(yp, qapp, discord_window):
+    win = discord_window
+    win.on_discord_user_authenticated(dict(OTHER))
+    # Aus- und Einschalten von Rich Presence prüft nur erneut - die Identität bleibt
+    win.toggle_discord_rpc()
+    win.toggle_discord_rpc()
+    assert win.enabled_states[-1] is True
+    win.on_discord_user_authenticated(dict(OTHER))
+    assert win.discord_user["id"] == "42" and win.enabled_states[-1] is False
+    # Erst die ausdrückliche Anmeldung übernimmt das neue Konto
+    win.on_discord_login_finished(True, dict(OTHER), "Angemeldet")
+    assert win.discord_user["id"] == OTHER["id"]
+    assert json.loads(yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8"))["id"] == OTHER["id"]
+    assert win.enabled_states[-1] is True
+    assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"

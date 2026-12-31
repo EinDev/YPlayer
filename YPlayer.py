@@ -6463,8 +6463,16 @@ class YPlayerWindow(QMainWindow):
         if not self.discord_user:
             return
 
-        same_user = str(self.discord_user.get("id")) == user["id"]
-        logged_in_at = self.discord_user.get("logged_in_at") if same_user else None
+        if str(self.discord_user.get("id")) != user["id"]:
+            # Der Discord-Client meldet ein anderes Konto als das in YPlayer angemeldete
+            # (Kontowechsel in Discord - oder ein fremder Prozess, der sich als Discord
+            # ausgibt). Die gespeicherte Identität wird nie stillschweigend ersetzt:
+            # Rich Presence anhalten und eine ausdrückliche neue Anmeldung verlangen.
+            # Ein verspätet eintreffendes Profilbild (mit "avatar_path") ist kein Handshake.
+            if not has_avatar:
+                self._on_discord_identity_mismatch()
+            return
+        logged_in_at = self.discord_user.get("logged_in_at")
         user["logged_in_at"] = logged_in_at if isinstance(logged_in_at, int) else int(time.time())
 
         if user != self.discord_user:
@@ -6476,6 +6484,16 @@ class YPlayerWindow(QMainWindow):
         # dieses Signal (dann mit "avatar_path") zurück.
         if not has_avatar and hasattr(self, "discord_worker"):
             self.discord_worker.request_avatar(user)
+
+    def _on_discord_identity_mismatch(self):
+        if getattr(self, "_discord_identity_mismatch", False):
+            return
+        log.warning("Discord meldet ein anderes Konto als das angemeldete; Rich Presence angehalten")
+        self._discord_identity_mismatch = True
+        if hasattr(self, "discord_worker"):
+            self.discord_worker.clear_track()
+        self._sync_discord_worker_enabled()
+        self.update_discord_account_ui()
 
     def update_discord_account_ui(self):
         if not hasattr(self, "discord_card"):
@@ -6506,7 +6524,14 @@ class YPlayerWindow(QMainWindow):
             else:
                 self.discord_avatar_lbl.setPixmap(IconFactory.discord(color="#5865f2", size=20).pixmap(20, 20))
 
-            if not enabled:
+            self.discord_card.setToolTip("")
+            if getattr(self, "_discord_identity_mismatch", False):
+                self.lbl_discord_status.setText("DISCORD: ANDERES KONTO")
+                self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #f43f5e; letter-spacing: 0.5px;")
+                self.discord_card.setToolTip(
+                    "Im Discord-Client ist ein anderes Konto angemeldet als in YPlayer.\n"
+                    "Rich Presence ist angehalten. Zum Wechseln des Kontos hier abmelden und neu anmelden.")
+            elif not enabled:
                 self.lbl_discord_status.setText("DISCORD: STUMM")
                 self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
             elif connected:
@@ -6536,12 +6561,16 @@ class YPlayerWindow(QMainWindow):
     def _sync_discord_worker_enabled(self):
         # Rich Presence läuft nur, wenn sie eingeschaltet UND ein Konto angemeldet ist.
         if hasattr(self, "discord_worker"):
-            self.discord_worker.set_enabled(bool(self.settings.get("discord_rpc", True)) and bool(self.discord_user))
+            self.discord_worker.set_enabled(
+                bool(self.settings.get("discord_rpc", True)) and bool(self.discord_user)
+                and not getattr(self, "_discord_identity_mismatch", False))
 
     def toggle_discord_rpc(self):
         new_state = not self.settings.get("discord_rpc", True)
         self.settings["discord_rpc"] = new_state
         save_json(SETTINGS_FILE, self.settings)
+        # Aus- und wieder Einschalten prüft erneut, welches Konto Discord meldet
+        self._discord_identity_mismatch = False
         self._sync_discord_worker_enabled()
         self.update_discord_account_ui()
         if new_state:
@@ -6634,6 +6663,7 @@ class YPlayerWindow(QMainWindow):
             clean["logged_in_at"] = int(time.time())
             save_discord_session(clean)
             self.discord_user = clean
+            self._discord_identity_mismatch = False
             self._sync_discord_worker_enabled()
             self.update_discord_account_ui()
             self.lbl_login_status.setText(message)
@@ -6667,6 +6697,7 @@ class YPlayerWindow(QMainWindow):
             except OSError:
                 pass
         self.discord_user = None
+        self._discord_identity_mismatch = False
         if hasattr(self, "discord_worker"):
             self.discord_worker.clear_track()
         self._sync_discord_worker_enabled()
@@ -6676,8 +6707,9 @@ class YPlayerWindow(QMainWindow):
     def update_discord_status(self, is_playing=True):
         if not hasattr(self, "discord_worker"):
             return
-        if not self.settings.get("discord_rpc", True) or not self.discord_user:
-            # Stumm oder nicht angemeldet: nichts anzeigen (und Altes entfernen)
+        if (not self.settings.get("discord_rpc", True) or not self.discord_user
+                or getattr(self, "_discord_identity_mismatch", False)):
+            # Stumm, nicht angemeldet oder anderes Konto im Client: nichts anzeigen (und Altes entfernen)
             self.discord_worker.clear_track()
             return
         if self.current_index >= 0 and self.current_index < len(self.queue):
