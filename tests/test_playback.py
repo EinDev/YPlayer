@@ -523,6 +523,9 @@ def test_switching_to_uncached_track_stops_old_playback(yp, pwin, qapp, fake_ydl
 
 def test_download_error_auto_skips_but_not_endlessly(yp, pwin, qapp, fake_ydl, monkeypatch):
     monkeypatch.setattr(yp, "AUTO_SKIP_DELAY_MS", 0)
+    # Ohne Wiederholversuche und ohne Warten auf die Verbindung (siehe test_playback_continuity.py)
+    monkeypatch.setattr(yp, "DOWNLOAD_RETRY_DELAYS_MS", ())
+    monkeypatch.setattr(yp, "NETWORK_WAIT_DELAYS_MS", ())
     fake_ydl.fail = True
     pwin.queue = [make_track(n) for n in range(31, 37)]
     pwin.play_index(0)
@@ -530,7 +533,8 @@ def test_download_error_auto_skips_but_not_endlessly(yp, pwin, qapp, fake_ydl, m
     pump(qapp, 0.3)
     # Nach drei Fehlschlägen in Folge ist Schluss - nicht die ganze Queue durchrasen
     assert pwin.current_index == yp.MAX_CONSECUTIVE_FAILURES - 1
-    assert pwin.lbl_stream_status.text() == "FEHLER: keine Verbindung"
+    # ... und zwar mit einer deutlichen Meldung statt eines stillen Stopps
+    assert pwin.lbl_stream_status.text().startswith("ANGEHALTEN: Laden mehrfach fehlgeschlagen")
     assert played_files(pwin) == []
 
 
@@ -793,7 +797,7 @@ def test_seek_with_zero_duration(pwin):
     pwin.player.setPosition.assert_not_called()
 
 
-def test_seek_and_position_updates(pwin):
+def test_seek_and_position_updates(yp, pwin):
     pwin.player.duration.return_value = 200000
     pwin.on_position_changed(50000)
     assert pwin.slider_progress.value() == 250
@@ -808,7 +812,8 @@ def test_seek_and_position_updates(pwin):
 
     pwin.player.position.return_value = 199000
     pwin.seek_relative(5000)
-    pwin.player.setPosition.assert_called_with(200000)
+    # Nie genau ans Ende: dort meldet der Player bei manchen Dateien kein Titelende mehr
+    pwin.player.setPosition.assert_called_with(200000 - yp.SEEK_END_MARGIN_MS)
     pwin.player.position.return_value = 1000
     pwin.seek_relative(-5000)
     pwin.player.setPosition.assert_called_with(0)
@@ -1084,17 +1089,19 @@ def test_discord_presence_not_playing_while_next_track_downloads(yp, pwin, qapp,
 def test_discord_presence_not_playing_after_failure(yp, pwin, qapp, fake_ydl, presence, monkeypatch):
     make_cached(yp, tid(122))
     monkeypatch.setattr(fake_ydl, "fail", True)
+    monkeypatch.setattr(yp, "DOWNLOAD_RETRY_DELAYS_MS", ())   # ohne Wiederholversuche
     pwin.queue = [make_track(122), make_track(123)]
     pwin.play_index(0)
     assert presence[-1] == (tid(122), True)
     pwin.play_index(1)                           # Download scheitert
     assert wait_until(qapp, lambda: pwin.lbl_stream_status.text().startswith("FEHLER"))
-    assert presence[-1] == (tid(123), False)
+    # Nach einem Fehlschlag verschwindet der Titel aus Discord (nicht dauerhaft "Pausiert")
+    assert presence[-1] == (None, False)
 
     presence.clear()
     pwin.queue = [{"id": "kaputt", "title": "x"}]
     pwin.play_index(0)                           # ungültige ID: ebenfalls kein "spielt"
-    assert presence and presence[-1] == ("kaputt", False)
+    assert presence and presence[-1] == (None, False)
 
 
 # ---------------------------------------------------------------------------
@@ -1106,24 +1113,32 @@ def invalid_media(win):
     win.player.source.return_value.isEmpty.return_value = True
 
 
-def test_unplayable_cached_file_is_deleted_and_not_redownloaded(yp, pwin, qapp, fake_ydl):
+def test_unplayable_cached_file_is_deleted_and_redownloaded_only_once(yp, pwin, qapp, fake_ydl, monkeypatch):
+    monkeypatch.setattr(yp, "DOWNLOAD_RETRY_DELAYS_MS", (0,))
     bad = make_cached(yp, tid(130))
     pwin.queue = [make_track(130)]
     pwin.play_index(0)
     assert played_files(pwin) == [bad.name]
 
+    # Erstes Mal: die Datei kann beschädigt gewesen sein -> löschen und genau einmal neu laden
+    invalid_media(pwin)
+    assert wait_until(qapp, lambda: len(fake_ydl.calls) == 1 and len(played_files(pwin)) == 2)
+    assert tid(130) not in pwin._invalid_media_ids
+
+    # Auch die neue Datei ist nicht abspielbar: jetzt gilt der Titel als defekt
     invalid_media(pwin)
     assert not bad.exists()
     assert yp.get_cached_audio_path(tid(130)) is None
     assert pwin.lbl_stream_status.text().startswith("FEHLER")
+    assert tid(130) in pwin._invalid_media_ids
 
     # Erneutes Abspielen in derselben Sitzung lädt nicht in einer Schleife neu
     pwin.play_index(0)
     pump(qapp)
-    assert fake_ydl.calls == []
+    assert len(fake_ydl.calls) == 1
     assert pwin.download_worker is None
     assert pwin.lbl_stream_status.text().startswith("FEHLER")
-    assert played_files(pwin) == [bad.name]
+    assert len(played_files(pwin)) == 2
 
 
 def test_unplayable_track_is_not_prefetched_again(yp, pwin, qapp, fake_ydl):
