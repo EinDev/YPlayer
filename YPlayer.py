@@ -16,6 +16,13 @@ Features:
 import sys
 import os
 
+# Zu alte Interpreter früh und verständlich abweisen - vor dem Venv-Wechsel und vor
+# allen Drittanbieter-Importen. Bewusst ohne f-String: die Zeile muss auch auf sehr
+# alten Python-Versionen noch laufen.
+if sys.version_info < (3, 11):
+    sys.exit("YPlayer benötigt Python 3.11 oder neuer (gefunden: Python %d.%d). "
+             "Bitte Python aktualisieren: https://www.python.org/downloads/" % sys.version_info[:2])
+
 # -----------------------------------------------------------------------------
 # Automatisch in das YPlayer-Venv wechseln (nur wenn nicht als AppImage/Frozen gebaut)
 # -----------------------------------------------------------------------------

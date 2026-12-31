@@ -2,7 +2,7 @@
 # Paket, deshalb gibt es hier absichtlich keine [project]/[build-system]-Tabelle.
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 140
 # Die Starter "YPlayer" (ohne Endung) und "YPlayer.pyw" sind ebenfalls Python.
 extend-include = ["YPlayer", "*.pyw"]
