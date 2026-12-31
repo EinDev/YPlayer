@@ -3,6 +3,8 @@
 Es wird weder echtes Netzwerk noch ein echtes Audio-Backend benutzt:
 yt_dlp.YoutubeDL und der QMediaPlayer des Fensters werden ersetzt.
 """
+import collections
+import gc
 import os
 import threading
 import time
@@ -44,6 +46,29 @@ def wait_until(qapp, condition, timeout=5.0):
     return condition()
 
 
+def wait_for(condition, timeout=5.0):
+    """Wartet ohne Qt-Event-Verarbeitung auf einen beobachtbaren Zustand."""
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return condition()
+
+
+def watch_inflight_waiters(yp, track_id):
+    """Liefert die (wachsende) Menge der Threads, die auf den laufenden Download warten."""
+    with yp._INFLIGHT_LOCK:
+        event = yp._INFLIGHT_DOWNLOADS[track_id]
+    waiters = set()
+    original_wait = event.wait
+
+    def wait(timeout=None):
+        waiters.add(threading.get_ident())
+        return original_wait(timeout)
+
+    event.wait = wait
+    return waiters
+
+
 def pump(qapp, seconds=0.15):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -58,7 +83,10 @@ def fake_ydl(yp, monkeypatch):
     class FakeYDL:
         calls = []
         gates = {}
+        # Wird gesetzt, sobald download() für die ID läuft (die .part-Datei existiert dann)
+        started = collections.defaultdict(threading.Event)
         fail = False
+        size = 150 * 1024
         lock = threading.Lock()
 
         def __init__(self, params=None):
@@ -81,7 +109,8 @@ def fake_ydl(yp, monkeypatch):
             target = self.params["outtmpl"].replace("%(ext)s", "webm")
             part = target + ".part"
             with open(part, "wb") as fh:
-                fh.write(b"\0" * (150 * 1024))
+                fh.write(b"\0" * type(self).size)
+            type(self).started[track_id].set()
             gate = type(self).gates.get(track_id)
             while gate is not None and not gate.wait(0.01):
                 self._hooks()
@@ -124,9 +153,8 @@ def pwin(window, qapp):
     window.player = player
     window.queue = []
     window.current_index = -1
-    yield window
-    window.close()
-    window.thread_pool.waitForDone(5000)
+    # Schließen (auch des Thread-Pools) übernimmt die window-Fixture - genau einmal
+    return window
 
 
 def played_files(win):
@@ -156,9 +184,13 @@ def test_cached_path_ignores_partial_and_temp_files(yp):
 
 def test_cached_path_size_threshold_and_invalid_ids(yp):
     t = tid(2)
+    empty = make_cached(yp, t, size=0)
+    assert yp.get_cached_audio_path(t) is None           # leere Datei ist nie ein Treffer
+    empty.unlink()
     make_cached(yp, t, size=10)
-    assert yp.get_cached_audio_path(t) is None
-    assert yp.get_cached_audio_path(t, min_size=1) is not None
+    # Auch sehr kleine fertige Dateien sind Treffer (unfertige heißen *.part)
+    assert yp.get_cached_audio_path(t) is not None
+    assert yp.get_cached_audio_path(t, min_size=11) is None
     assert yp.get_cached_audio_path(None) is None
     assert yp.get_cached_audio_path("*") is None
     assert yp.get_cached_audio_path("../../../x") is None
@@ -206,15 +238,15 @@ def test_concurrent_downloads_of_same_id_are_deduplicated(yp, fake_ydl):
     threads = [threading.Thread(target=run) for _ in range(3)]
     for th in threads:
         th.start()
-    deadline = time.monotonic() + 5
-    while not fake_ydl.calls and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert fake_ydl.started[t].wait(5)
     assert yp.is_download_in_flight(t)
     # Solange der Download läuft, gilt der Titel nicht als gecacht (nur .part vorhanden)
     assert yp.get_cached_audio_path(t) is None
     # Prefetch-Modus: nicht warten, sondern sofort zurückkehren
     assert yp.download_audio_to_cache(t, wait_for_inflight=False) is None
-    time.sleep(0.1)
+    # Erst freigeben, wenn die beiden anderen Threads nachweislich auf den ersten warten
+    waiters = watch_inflight_waiters(yp, t)
+    assert wait_for(lambda: len(waiters) == 2)
     gate.set()
     for th in threads:
         th.join(5)
@@ -237,10 +269,15 @@ def test_download_cancel_is_cooperative(yp, fake_ydl):
 
     th = threading.Thread(target=run)
     th.start()
-    time.sleep(0.05)
+    # Der Abbruch kommt nachweislich mitten im Download: yt-dlp läuft und die .part-Datei existiert
+    assert fake_ydl.started[t].wait(5)
+    assert th.is_alive() and yp.is_download_in_flight(t)
+    assert (yp.CACHE_AUDIO / f"{t}.webm.part").exists()
     cancel.set()
     th.join(5)
+    assert not th.is_alive()
     assert outcome == ["cancelled"]
+    assert len(fake_ydl.calls) == 1
     assert not yp.is_download_in_flight(t)
     assert yp.get_cached_audio_path(t) is None
 
@@ -251,15 +288,16 @@ def test_waiting_download_takes_over_after_failure(yp, fake_ydl):
     cancel = threading.Event()
     first = threading.Thread(target=lambda: _swallow(yp, t, cancel.is_set))
     first.start()
-    deadline = time.monotonic() + 5
-    while not fake_ydl.calls and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert fake_ydl.started[t].wait(5)
+    waiters = watch_inflight_waiters(yp, t)
     result = []
     second = threading.Thread(target=lambda: result.append(yp.download_audio_to_cache(t)))
     second.start()
-    time.sleep(0.05)
+    assert wait_for(lambda: len(waiters) == 1)   # der zweite wartet nachweislich auf den ersten
+    assert len(fake_ydl.calls) == 1
     cancel.set()          # erster Download bricht ab ...
     first.join(5)
+    assert not first.is_alive()
     gate.set()            # ... der wartende übernimmt und lädt selbst
     second.join(5)
     assert result and result[0]
@@ -292,11 +330,41 @@ def test_cancelled_worker_emits_nothing(yp, qapp, fake_ydl):
     worker.ready.connect(lambda *a: seen.append("ready"))
     worker.error.connect(lambda *a: seen.append("error"))
     worker.start()
-    time.sleep(0.05)
+    assert fake_ydl.started[t].wait(5)      # Abbruch erst, wenn der Download wirklich läuft
+    assert worker.isRunning()
     worker.cancel()
     assert worker.wait(5000)
     qapp.processEvents()
     assert seen == []
+    assert len(fake_ydl.calls) == 1
+    assert yp.get_cached_audio_path(t) is None
+
+
+def test_cancel_between_start_and_ydl_download_skips_network(yp, fake_ydl):
+    """Wird zwischen Eintragung und yt-dlp-Start abgebrochen, beginnt der Download gar nicht erst."""
+    t = tid(10)
+    checks = []
+
+    def is_cancelled():
+        checks.append(1)
+        return len(checks) > 1      # erste Prüfung (vor der Eintragung) noch nicht abgebrochen
+
+    with pytest.raises(yp.DownloadCancelled):
+        yp.download_audio_to_cache(t, is_cancelled)
+    assert fake_ydl.calls == []
+    assert list(yp.CACHE_AUDIO.iterdir()) == []
+    assert not yp.is_download_in_flight(t)
+
+
+def test_small_finished_file_is_a_cache_hit(yp, fake_ydl):
+    """Eine fertige Datei unter 100 KB darf nicht bei jedem Abspielen neu geladen werden."""
+    t = tid(11)
+    fake_ydl.size = 2048
+    first = yp.download_audio_to_cache(t)
+    assert first and os.path.getsize(first) == 2048
+    assert yp.get_cached_audio_path(t) == first
+    assert yp.download_audio_to_cache(t) == first
+    assert len(fake_ydl.calls) == 1
 
 
 def test_short_error_text(yp):
@@ -369,6 +437,7 @@ def test_cached_track_plays_and_refreshes_queue_highlight(yp, pwin):
     make_cached(yp, tid(20))
     make_cached(yp, tid(21))
     pwin.queue = [make_track(20), make_track(21)]
+    pwin.switch_view(yp.PAGE_QUEUE)
     pwin.play_index(0)
     pwin.play_index(1)
     assert played_files(pwin) == [f"{tid(20)}.webm", f"{tid(21)}.webm"]
@@ -874,3 +943,390 @@ def test_prefetch_next_track_and_cancel_on_skip(yp, pwin, qapp, fake_ydl):
     assert wait_until(qapp, lambda: not yp.is_download_in_flight(tid(95)))
     assert yp.get_cached_audio_path(tid(95)) is None
     assert wait_until(qapp, lambda: yp.get_cached_audio_path(tid(97)) is not None)
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: verspätete Signale zerstörter Worker
+# ---------------------------------------------------------------------------
+def _finish_download_unobserved(pwin, fake_ydl, track_id):
+    """Lässt den aktuellen Download enden, ohne dass der Test den Worker referenziert.
+
+    Die Signale des Workers liegen danach noch unzugestellt in der Event-Queue.
+    """
+    import weakref
+
+    ref = weakref.ref(pwin.download_worker)
+    assert fake_ydl.started[track_id].wait(5)
+    fake_ydl.gates[track_id].set()
+    assert ref().wait(5000)
+    # Die Attrappe merkt sich die yt-dlp-Optionen samt Progress-Hook, und der hält den
+    # Worker fest. Ohne diese Referenz hängt der Worker nur noch am Fenster - wie in echt.
+    fake_ydl.calls.clear()
+    gc.collect()
+    return ref
+
+
+def test_late_error_of_finished_worker_is_not_charged_to_next_track(yp, pwin, qapp, fake_ydl, monkeypatch):
+    """X lädt und scheitert; bevor das Signal zugestellt ist, wählt der Nutzer den gecachten Titel Y."""
+    monkeypatch.setattr(yp, "AUTO_SKIP_DELAY_MS", 0)
+    make_cached(yp, tid(101))
+    make_cached(yp, tid(102))
+    fake_ydl.gates[tid(100)] = threading.Event()
+    monkeypatch.setattr(fake_ydl, "fail", True)
+    pwin.is_shuffle = True
+    pwin.queue = [make_track(100), make_track(101), make_track(102)]
+    pwin.play_index(0)
+    ref = _finish_download_unobserved(pwin, fake_ydl, tid(100))
+
+    pwin.play_index(1)                  # "error" von X ist noch nicht zugestellt
+    assert pwin.download_worker is None
+    pump(qapp, 0.3)
+
+    assert pwin.lbl_stream_status.text() == "SPIELT"
+    assert getattr(pwin, "_consecutive_failures", 0) == 0
+    assert pwin.current_index == 1
+    assert played_files(pwin) == [f"{tid(101)}.webm"]
+    # Nach Zustellung von "finished" wird der alte Worker freigegeben
+    assert wait_until(qapp, lambda: not pwin._retired_downloads)
+    gc.collect()
+    assert ref() is None
+
+
+def test_late_ready_of_finished_worker_is_ignored_when_nothing_is_loading(yp, pwin, qapp, fake_ydl):
+    make_cached(yp, tid(104))
+    fake_ydl.gates[tid(103)] = threading.Event()
+    pwin.is_shuffle = True
+    pwin.queue = [make_track(103), make_track(104)]
+    pwin.play_index(0)
+    _finish_download_unobserved(pwin, fake_ydl, tid(103))
+
+    pwin.play_index(1)
+    pwin.current_index = 0              # selbst wenn der Index wieder passt: Worker ist abgelöst
+    pump(qapp, 0.3)
+    assert played_files(pwin) == [f"{tid(104)}.webm"]
+
+
+def test_retired_worker_stays_referenced_until_finished_is_delivered(yp, pwin, qapp, fake_ydl):
+    make_cached(yp, tid(106))
+    fake_ydl.gates[tid(105)] = threading.Event()
+    pwin.is_shuffle = True
+    pwin.queue = [make_track(105), make_track(106)]
+    pwin.play_index(0)
+    ref = _finish_download_unobserved(pwin, fake_ydl, tid(105))
+    pwin.play_index(1)
+    # Thread ist zu Ende, aber "finished" noch nicht zugestellt: Objekt muss weiterleben
+    assert ref() is not None and ref() in pwin._retired_downloads
+    assert wait_until(qapp, lambda: not pwin._retired_downloads)
+
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: Queue-Ansicht nur bei Bedarf neu aufbauen
+# ---------------------------------------------------------------------------
+def queue_rows(win):
+    return [win.list_queue.itemWidget(win.list_queue.item(i)) for i in range(win.list_queue.count())]
+
+
+def test_track_change_rebuilds_queue_list_only_when_visible(yp, pwin, monkeypatch):
+    for n in (110, 111, 112):
+        make_cached(yp, tid(n))
+    pwin.queue = [make_track(110), make_track(111), make_track(112)]
+    refreshes = []
+    real_refresh = pwin.refresh_queue_view
+    monkeypatch.setattr(pwin, "refresh_queue_view", lambda: (refreshes.append(1), real_refresh())[1])
+
+    pwin.switch_view(yp.PAGE_HOME)
+    pwin.play_index(0)
+    pwin.play_index(1)
+    assert refreshes == []                       # unsichtbare Liste wird nicht neu aufgebaut
+
+    pwin.switch_view(yp.PAGE_QUEUE)              # beim Öffnen stimmt die Markierung trotzdem
+    assert refreshes == [1]
+    assert [r.is_playing for r in queue_rows(pwin)] == [False, True, False]
+
+    pwin.play_index(2)                           # sichtbar: Markierung wandert sofort mit
+    assert refreshes == [1, 1]
+    assert [r.is_playing for r in queue_rows(pwin)] == [False, False, True]
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: Discord-Status beim Laden und nach Fehlern
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def presence(pwin, monkeypatch):
+    """Zeichnet auf, was an Discord gemeldet würde: (Titel-ID, spielt?)."""
+    seen = []
+    pwin.discord_user = {"id": "1", "username": "tester"}
+    pwin.settings["discord_rpc"] = True
+    monkeypatch.setattr(pwin.discord_worker, "update_track",
+                        lambda track, is_playing, **kw: seen.append((track.get("id"), is_playing)))
+    monkeypatch.setattr(pwin.discord_worker, "clear_track", lambda: seen.append((None, False)))
+    return seen
+
+
+def test_discord_presence_not_playing_while_next_track_downloads(yp, pwin, qapp, fake_ydl, presence):
+    make_cached(yp, tid(120))
+    gate = fake_ydl.gates[tid(121)] = threading.Event()
+    pwin.is_shuffle = True
+    pwin.queue = [make_track(120), make_track(121)]
+    pwin.play_index(0)
+    assert presence[-1] == (tid(120), True)
+
+    pwin.play_index(1)
+    assert fake_ydl.started[tid(121)].wait(5)
+    assert presence[-1] == (tid(121), False)     # nicht mehr "Titel 120 läuft"
+
+    gate.set()
+    assert wait_until(qapp, lambda: presence[-1] == (tid(121), True))
+
+
+def test_discord_presence_not_playing_after_failure(yp, pwin, qapp, fake_ydl, presence, monkeypatch):
+    make_cached(yp, tid(122))
+    monkeypatch.setattr(fake_ydl, "fail", True)
+    pwin.queue = [make_track(122), make_track(123)]
+    pwin.play_index(0)
+    assert presence[-1] == (tid(122), True)
+    pwin.play_index(1)                           # Download scheitert
+    assert wait_until(qapp, lambda: pwin.lbl_stream_status.text().startswith("FEHLER"))
+    assert presence[-1] == (tid(123), False)
+
+    presence.clear()
+    pwin.queue = [{"id": "kaputt", "title": "x"}]
+    pwin.play_index(0)                           # ungültige ID: ebenfalls kein "spielt"
+    assert presence and presence[-1] == ("kaputt", False)
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: nicht abspielbare Cache-Dateien
+# ---------------------------------------------------------------------------
+def invalid_media(win):
+    win.player.source.return_value.isEmpty.return_value = False
+    win.on_media_status_changed(STATUS.InvalidMedia)
+    win.player.source.return_value.isEmpty.return_value = True
+
+
+def test_unplayable_cached_file_is_deleted_and_not_redownloaded(yp, pwin, qapp, fake_ydl):
+    bad = make_cached(yp, tid(130))
+    pwin.queue = [make_track(130)]
+    pwin.play_index(0)
+    assert played_files(pwin) == [bad.name]
+
+    invalid_media(pwin)
+    assert not bad.exists()
+    assert yp.get_cached_audio_path(tid(130)) is None
+    assert pwin.lbl_stream_status.text().startswith("FEHLER")
+
+    # Erneutes Abspielen in derselben Sitzung lädt nicht in einer Schleife neu
+    pwin.play_index(0)
+    pump(qapp)
+    assert fake_ydl.calls == []
+    assert pwin.download_worker is None
+    assert pwin.lbl_stream_status.text().startswith("FEHLER")
+    assert played_files(pwin) == [bad.name]
+
+
+def test_unplayable_track_is_not_prefetched_again(yp, pwin, qapp, fake_ydl):
+    make_cached(yp, tid(131))
+    pwin._invalid_media_ids.add(tid(132))
+    pwin.queue = [make_track(131), make_track(132)]
+    pwin.play_index(0)
+    assert pwin.thread_pool.waitForDone(5000)
+    assert fake_ydl.calls == []
+
+
+def test_invalid_media_never_deletes_files_outside_the_cache(yp, pwin, tmp_path):
+    outside = tmp_path / f"{tid(133)}.webm"
+    outside.write_bytes(b"x" * 10)
+    other = make_cached(yp, tid(134))
+    pwin.queue = [make_track(133)]
+    pwin.current_index = 0
+
+    pwin._current_audio_path = str(outside)
+    invalid_media(pwin)
+    assert outside.exists()
+
+    pwin._current_audio_path = str(other)          # Datei eines anderen Titels im Cache
+    invalid_media(pwin)
+    assert other.exists()
+    assert tid(133) not in pwin._invalid_media_ids
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: Prefetch-Abbruch
+# ---------------------------------------------------------------------------
+def start_gated_prefetch(yp, pwin, qapp, fake_ydl, first, second):
+    make_cached(yp, tid(first))
+    fake_ydl.gates[tid(second)] = threading.Event()
+    pwin.queue = [make_track(first), make_track(second)]
+    pwin.play_index(0)
+    assert fake_ydl.started[tid(second)].wait(5)
+    assert yp.is_download_in_flight(tid(second))
+
+
+def test_clear_queue_cancels_running_prefetch(yp, pwin, qapp, fake_ydl):
+    start_gated_prefetch(yp, pwin, qapp, fake_ydl, 140, 141)
+    pwin.clear_queue()
+    assert wait_for(lambda: not yp.is_download_in_flight(tid(141)))
+    assert yp.get_cached_audio_path(tid(141)) is None
+
+
+def test_removing_last_playing_track_cancels_running_prefetch(yp, pwin, qapp, fake_ydl):
+    start_gated_prefetch(yp, pwin, qapp, fake_ydl, 142, 143)
+    pwin.queue.pop(1)
+    pwin.remove_from_queue(pwin.queue[0])
+    assert pwin.current_index == -1
+    assert wait_for(lambda: not yp.is_download_in_flight(tid(143)))
+
+
+def test_enabling_shuffle_cancels_running_prefetch(yp, pwin, qapp, fake_ydl):
+    start_gated_prefetch(yp, pwin, qapp, fake_ydl, 144, 145)
+    pwin.player.source.return_value.isEmpty.return_value = False
+    pwin.toggle_shuffle()
+    assert pwin.is_shuffle
+    assert wait_for(lambda: not yp.is_download_in_flight(tid(145)))
+    assert yp.get_cached_audio_path(tid(145)) is None
+
+    # Zufall wieder aus: der Nachfolger wird erneut vorgeladen
+    fake_ydl.gates[tid(145)].set()
+    pwin.toggle_shuffle()
+    assert wait_until(qapp, lambda: yp.get_cached_audio_path(tid(145)) is not None)
+
+
+def test_shuffle_track_start_cancels_stale_prefetch(yp, pwin, qapp, fake_ydl):
+    start_gated_prefetch(yp, pwin, qapp, fake_ydl, 146, 147)
+    pwin.is_shuffle = True               # direkt gesetzt: erst der nächste Titelstart räumt auf
+    pwin.play_index(0)
+    assert wait_for(lambda: not yp.is_download_in_flight(tid(147)))
+    assert yp.get_cached_audio_path(tid(147)) is None
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: Cache-Limit aus beschädigten Einstellungen
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 1e308, "viel", None, [1]])
+def test_broken_cache_limit_falls_back_to_default(yp, pwin, monkeypatch, presence, value):
+    f = make_cached(yp, tid(150))
+    started = []
+    monkeypatch.setattr(pwin.thread_pool, "start", started.append)
+    pwin.settings["audio_cache_max_mb"] = value
+    pwin.queue = [make_track(150)]
+    pwin.play_index(0)
+
+    assert played_files(pwin) == [f.name]
+    assert presence[-1] == (tid(150), True)      # Discord-Update wird nicht übersprungen
+    prunes = [w for w in started if isinstance(w, yp.CachePruneWorker)]
+    assert [w.max_bytes for w in prunes] == [yp.AUDIO_CACHE_MAX_BYTES]
+
+
+def test_failing_prune_or_prefetch_never_breaks_playback_start(yp, pwin, monkeypatch, presence, capsys):
+    f = make_cached(yp, tid(151))
+
+    def boom():
+        raise RuntimeError("Platte voll")
+
+    monkeypatch.setattr(pwin, "start_cache_prune", boom)
+    monkeypatch.setattr(pwin, "prefetch_next_track", boom)
+    pwin.queue = [make_track(151)]
+    pwin.play_index(0)
+    assert played_files(pwin) == [f.name]
+    assert pwin.lbl_stream_status.text() == "SPIELT"
+    assert presence[-1] == (tid(151), True)
+    assert "Platte voll" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: Bibliothek, Speichern, Zeitanzeige
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("kind", ["playlist", "album", "liked"])
+def test_library_play_all_filters_ids_and_resets_shuffle_history(yp, pwin, kind):
+    make_cached(yp, tid(160))
+    pwin._shuffle_history = [tid(1), tid(2)]
+    tracks = [{"id": "kaputt", "title": "x"}, "kein dict", make_track(160), make_track(161)]
+    setattr(pwin, f"current_{kind}_tracks", tracks)
+    getattr(pwin, f"play_all_{kind}_tracks")()
+    assert [t["id"] for t in pwin.queue] == [tid(160), tid(161)]
+    assert pwin.queue is not tracks
+    assert pwin.current_index == 0
+    assert pwin._shuffle_history == []
+    assert played_files(pwin) == [f"{tid(160)}.webm"]
+
+
+@pytest.mark.parametrize("kind", ["playlist", "album", "liked"])
+def test_library_play_all_without_playable_tracks_keeps_queue(yp, pwin, kind):
+    pwin.queue = [make_track(162)]
+    setattr(pwin, f"current_{kind}_tracks", [{"id": "kaputt"}])
+    getattr(pwin, f"play_all_{kind}_tracks")()
+    assert [t["id"] for t in pwin.queue] == [tid(162)]
+
+
+def test_failed_favorites_save_is_reported_once(yp, pwin, monkeypatch):
+    results = [False, False, True, False]
+    monkeypatch.setattr(yp, "save_json", lambda path, data: results.pop(0))
+
+    pwin.toggle_favorite(make_track(170))
+    assert pwin.lbl_stream_status.text() == "FEHLER: Favoriten nicht gespeichert"
+    assert [f["id"] for f in pwin.favorites] == [tid(170)]      # in dieser Sitzung gilt die Änderung
+
+    pwin.lbl_stream_status.setText("SPIELT")
+    pwin.toggle_favorite(make_track(171))                        # weiterer Fehlschlag: nicht erneut melden
+    assert pwin.lbl_stream_status.text() == "SPIELT"
+
+    pwin.toggle_favorite(make_track(172))                        # Erfolg setzt die Meldung zurück
+    assert pwin.lbl_stream_status.text() == "SPIELT"
+    pwin.toggle_favorite(make_track(173))
+    assert pwin.lbl_stream_status.text() == "FEHLER: Favoriten nicht gespeichert"
+
+
+def test_failed_history_save_is_reported(yp, pwin, monkeypatch):
+    monkeypatch.setattr(yp, "save_json", lambda path, data: False)
+    pwin.add_to_history(make_track(174))
+    assert pwin.lbl_stream_status.text() == "FEHLER: Verlauf nicht gespeichert"
+    pwin.lbl_stream_status.setText("BEREIT")
+    pwin.clear_history()
+    assert pwin.lbl_stream_status.text() == "BEREIT"
+    assert pwin.history == []
+
+
+def test_elapsed_label_shows_zero_at_track_start(yp, pwin):
+    assert yp.format_duration(0) == "--:--"       # "unbekannt" bleibt unverändert
+    pwin.player.duration.return_value = 200000
+    pwin.on_position_changed(0)
+    assert pwin.lbl_elapsed.text() == "0:00"
+    pwin.on_position_changed(999)
+    assert pwin.lbl_elapsed.text() == "0:00"
+    pwin.on_position_changed(61000)
+    assert pwin.lbl_elapsed.text() == "1:01"
+    pwin.on_seek_moved(0)
+    assert pwin.lbl_elapsed.text() == "0:00"
+    pwin.is_seeking = False
+    pwin._stop_player()                            # nichts geladen: weiterhin "unbekannt"
+    assert pwin.lbl_elapsed.text() == "--:--"
+    assert pwin.lbl_total.text() == "--:--"
+
+
+# ---------------------------------------------------------------------------
+# Regressionen: Test-Infrastruktur
+# ---------------------------------------------------------------------------
+def test_window_is_closed_only_once_by_fixtures(pwin, monkeypatch):
+    from conftest import close_window
+
+    stops = []
+    real_stop = pwin.discord_worker.stop
+    monkeypatch.setattr(pwin.discord_worker, "stop", lambda: (stops.append(1), real_stop())[1])
+    pwin.close()
+    close_window(pwin)
+    close_window(pwin)
+    assert stops == [1]
+
+
+def test_window_cannot_reach_a_real_discord(yp, pwin, monkeypatch):
+    import conftest
+
+    monkeypatch.setattr(yp, "_is_own_discord_socket", lambda path: True)
+    assert conftest._REAL_DISCORD_DIRS and "/tmp" in conftest._REAL_DISCORD_DIRS
+    found = yp.find_discord_sockets()
+    assert not [p for p in found if os.path.dirname(p) == "/tmp"]
+    assert not [p for p in found if conftest._is_real_discord_endpoint(p)]
+    assert found                                   # testeigene Verzeichnisse bleiben erreichbar
+    assert os.environ["HOME"] == conftest._TMP_HOME
+    assert os.environ["XDG_RUNTIME_DIR"].startswith(conftest._TMP_HOME)

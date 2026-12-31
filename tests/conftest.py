@@ -4,8 +4,10 @@ YPlayer.py legt beim Import Verzeichnisse im Home an und startet sich ggf. im
 eigenen Venv neu. Deshalb wird hier *vor* dem Import ein temporäres Home gesetzt
 und Qt auf die Offscreen-Plattform umgestellt.
 """
+import atexit
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +20,25 @@ os.environ["USERPROFILE"] = _TMP_HOME
 os.environ["APPDATA"] = os.path.join(_TMP_HOME, "AppData", "Roaming")
 os.environ["LOCALAPPDATA"] = os.path.join(_TMP_HOME, "AppData", "Local")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Orte, an denen ein echtes Discord des Entwicklers seinen IPC-Socket ablegt. Sie werden
+# gemerkt, *bevor* die Umgebung umgebogen wird, damit kein Test sie je anspricht.
+_REAL_DISCORD_DIRS = {"/tmp"}
+for _var in ("TMPDIR", "TMP", "TEMP"):
+    if os.environ.get(_var):
+        _REAL_DISCORD_DIRS.add(os.path.normpath(os.environ[_var]))
+_REAL_RUNTIME_DIRS = {os.path.normpath(d) for d in (
+    os.environ.get("XDG_RUNTIME_DIR"),
+    f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else None,
+) if d}
+
+_TMP_RUNTIME = os.path.join(_TMP_HOME, "xdg-runtime")
+os.mkdir(_TMP_RUNTIME, 0o700)
+os.environ["XDG_RUNTIME_DIR"] = _TMP_RUNTIME
+
+# Das temporäre Home am Ende der Sitzung wieder entfernen. Fehler werden ignoriert
+# (unter Windows können Dateien noch gesperrt sein).
+atexit.register(shutil.rmtree, _TMP_HOME, ignore_errors=True)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -44,9 +65,41 @@ def qapp(yp):
     yield app
 
 
+def _is_real_discord_endpoint(path):
+    path = str(path)
+    if path.startswith("\\\\.\\pipe\\"):
+        return True
+    parent = os.path.normpath(os.path.dirname(path))
+    if parent in _REAL_DISCORD_DIRS:
+        return True
+    return any(parent == d or parent.startswith(d + os.sep) for d in _REAL_RUNTIME_DIRS)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_discord(yp, monkeypatch):
+    """Kein Test darf ein echtes, laufendes Discord ansprechen.
+
+    Die Socket-Suche liefert nur noch Endpunkte in testeigenen Verzeichnissen. Tests,
+    die die Suche selbst ersetzen (monkeypatch), überschreiben diesen Filter einfach.
+    """
+    real_find = yp.find_discord_sockets
+
+    def find_test_sockets_only():
+        return [p for p in real_find() if not _is_real_discord_endpoint(p)]
+
+    monkeypatch.setattr(yp, "find_discord_sockets", find_test_sockets_only)
+
+
+def close_window(win):
+    """Schließt ein Testfenster genau einmal (Tests schließen es teils schon selbst)."""
+    if not getattr(win, "_closing", False):
+        win.close()
+    win.thread_pool.waitForDone(5000)
+
+
 @pytest.fixture
 def window(yp, qapp):
     """Ein frisches Hauptfenster; Discord-Hintergrundthread wird danach gestoppt."""
     win = yp.YPlayerWindow()
     yield win
-    win.close()
+    close_window(win)

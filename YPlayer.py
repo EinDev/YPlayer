@@ -85,6 +85,7 @@ def _reexec_in_venv():
 _reexec_in_venv()
 
 import json
+import math
 import random
 import re
 import tempfile
@@ -682,7 +683,10 @@ def short_error_text(message, limit=80):
     return text
 
 
-def get_cached_audio_path(track_id, min_size=MIN_CACHED_AUDIO_BYTES):
+def get_cached_audio_path(track_id, min_size=1):
+    # Jede nicht leere, fertige Datei zählt: yt-dlp benennt erst nach vollständigem
+    # Download von ".part" um, und unfertige Dateien filtert die Namensprüfung unten aus.
+    # (Sonst würde ein sehr kurzer Titel bei jedem Abspielen erneut heruntergeladen.)
     if not is_valid_track_id(track_id):
         return None
     try:
@@ -756,6 +760,8 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
             "progress_hooks": [progress_hook],
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            if cancelled():
+                raise DownloadCancelled()
             ydl.download([f"https://www.youtube.com/watch?v={track_id}"])
         # yt-dlp benennt erst nach vollständigem Download von ".part" um,
         # daher gilt hier auch eine sehr kleine Datei als vollständig.
@@ -4514,9 +4520,7 @@ class YPlayerWindow(QMainWindow):
 
     def play_all_playlist_tracks(self):
         if hasattr(self, "current_playlist_tracks") and self.current_playlist_tracks:
-            self.queue = list(self.current_playlist_tracks)
-            self.update_badge_counts()
-            self.play_index(0)
+            self._replace_queue_and_play(list(self.current_playlist_tracks))
 
     def on_pdetail_item_double_clicked(self, item):
         widget = self.list_pdetail.itemWidget(item)
@@ -4613,9 +4617,7 @@ class YPlayerWindow(QMainWindow):
 
     def play_all_album_tracks(self):
         if hasattr(self, "current_album_tracks") and self.current_album_tracks:
-            self.queue = list(self.current_album_tracks)
-            self.update_badge_counts()
-            self.play_index(0)
+            self._replace_queue_and_play(list(self.current_album_tracks))
 
     def on_adetail_item_double_clicked(self, item):
         widget = self.list_adetail.itemWidget(item)
@@ -4649,9 +4651,7 @@ class YPlayerWindow(QMainWindow):
 
     def play_all_liked_tracks(self):
         if hasattr(self, "current_liked_tracks") and self.current_liked_tracks:
-            self.queue = list(self.current_liked_tracks)
-            self.update_badge_counts()
-            self.play_index(0)
+            self._replace_queue_and_play(list(self.current_liked_tracks))
 
     def on_liked_item_double_clicked(self, item):
         widget = self.list_liked.itemWidget(item)
@@ -4889,13 +4889,24 @@ class YPlayerWindow(QMainWindow):
             return
 
         self.add_to_history(track)
-        # Vor dem Cache-Pfad aktualisieren, damit die Markierung auch bei Cache-Treffern stimmt
-        self.refresh_queue_view()
+        # Vor dem Cache-Pfad aktualisieren, damit die Markierung auch bei Cache-Treffern stimmt.
+        # Nur wenn die Warteschlange sichtbar ist: der Neuaufbau kostet ein Widget pro Eintrag,
+        # und switch_view() baut die Liste beim Öffnen der Seite ohnehin neu auf.
+        if self.content_stack.currentIndex() == PAGE_QUEUE:
+            self.refresh_queue_view()
 
         cached_file = get_cached_audio_path(track_id)
         if cached_file:
             self._retire_download_worker()
             self.on_audio_ready(track, cached_file)
+            return
+
+        if track_id in self._invalid_media_ids:
+            # Die Datei dieses Titels war in dieser Sitzung schon einmal nicht abspielbar
+            # (z.B. fehlender Codec): nicht in einer Schleife immer wieder herunterladen.
+            self._retire_download_worker()
+            self._stop_player()
+            self._handle_track_failure("Audiodatei kann nicht abgespielt werden")
             return
 
         worker = self.download_worker
@@ -4908,51 +4919,98 @@ class YPlayerWindow(QMainWindow):
         # Alten Titel anhalten: sonst läuft er unter neuem Titelnamen weiter und sein
         # Ende würde den gerade ladenden Titel überspringen.
         self._stop_player()
+        # Discord soll nicht weiter den vorherigen Titel als "läuft" anzeigen
+        self.update_discord_status(is_playing=False)
+
+        from functools import partial
 
         worker = AudioDownloadWorker(track)
-        worker.ready.connect(self._on_download_ready)
-        worker.error.connect(self._on_download_error)
-        worker.finished.connect(self._on_download_finished)
+        # Die Signale tragen eine beim Verbinden festgelegte Nummer. self.sender() taugt
+        # nicht zur Zuordnung: es ist None, sobald der Worker bereits zerstört wurde.
+        token = self._download_seq = getattr(self, "_download_seq", 0) + 1
+        worker.ready.connect(partial(self._on_download_ready, token))
+        worker.error.connect(partial(self._on_download_error, token))
+        worker.finished.connect(partial(self._on_download_finished, token))
+        self._download_refs[token] = worker
         self.download_worker = worker
+        self._download_token = token
         worker.start()
+
+    @property
+    def _download_refs(self):
+        # Nummer -> Worker, dessen "finished" noch nicht zugestellt wurde
+        refs = self.__dict__.get("_download_refs_map")
+        if refs is None:
+            refs = self._download_refs_map = {}
+        return refs
+
+    @property
+    def _invalid_media_ids(self):
+        # Titel-IDs, deren Cache-Datei in dieser Sitzung nicht abspielbar war
+        ids = self.__dict__.get("_invalid_media_id_set")
+        if ids is None:
+            ids = self._invalid_media_id_set = set()
+        return ids
 
     def _retire_download_worker(self):
         """Löst den aktuellen Download-Worker ab, ohne den Thread hart zu beenden."""
         retired = getattr(self, "_retired_downloads", None)
         if retired is None:
             retired = self._retired_downloads = set()
-        retired.difference_update([w for w in retired if w.isFinished()])
+        pending = set(self._download_refs.values())
+        retired.difference_update([w for w in retired if w not in pending and w.isFinished()])
 
         worker = self.download_worker
         self.download_worker = None
-        if worker is not None and worker.isRunning():
-            # Kooperativ abbrechen und Referenz halten, bis der Thread wirklich fertig ist
-            # (ein laufender QThread darf nicht vom Garbage Collector zerstört werden).
+        self._download_token = None
+        if worker is None:
+            return
+        if worker.isRunning():
+            # Kooperativ abbrechen (ein laufender QThread wird nie hart beendet)
             worker.cancel()
+        if worker.isRunning() or worker in pending:
+            # Referenz halten, bis der Thread fertig ist UND sein "finished" zugestellt wurde:
+            # ein laufender QThread darf nicht zerstört werden, und bis dahin können noch
+            # "ready"/"error" in der Event-Queue liegen.
             retired.add(worker)
 
     def _stop_player(self):
         self.player.stop()
         self.player.setSource(QUrl())
+        self._current_audio_path = None
         self.slider_progress.setValue(0)
         self.lbl_elapsed.setText(format_duration(0))
         self.lbl_total.setText(format_duration(0))
 
-    def _on_download_ready(self, track, local_audio_path):
-        # Ergebnisse abgelöster (veralteter) Worker ignorieren
-        if self.sender() is not self.download_worker:
+    def _is_current_download(self, token):
+        # Ergebnisse abgelöster (veralteter) Worker ignorieren - auch wenn gerade gar
+        # kein Download läuft (beide None dürfen nie als "gleich" gelten).
+        current = getattr(self, "_download_token", None)
+        if token is None or current is None or self.download_worker is None:
+            return False
+        return token == current
+
+    def _on_download_ready(self, token, track, local_audio_path):
+        if not self._is_current_download(token):
             return
         self.on_audio_ready(track, local_audio_path)
 
-    def _on_download_error(self, err):
-        if self.sender() is not self.download_worker:
+    def _on_download_error(self, token, err):
+        if not self._is_current_download(token):
             return
         self._handle_track_failure(err)
 
-    def _on_download_finished(self):
+    def _on_download_finished(self, token):
+        # "finished" ist das letzte Signal eines Workers: danach steht nichts mehr aus
+        worker = self._download_refs.pop(token, None)
+        if worker is None:
+            return
+        # Das Signal kommt unmittelbar vor dem tatsächlichen Thread-Ende
+        if worker.isRunning() and not worker.wait(1000):
+            return  # bleibt referenziert; wird beim nächsten Ablösen aufgeräumt
         retired = getattr(self, "_retired_downloads", None)
         if retired:
-            retired.discard(self.sender())
+            retired.discard(worker)
 
     def _has_next_track(self):
         count = len(self.queue)
@@ -4969,6 +5027,8 @@ class YPlayerWindow(QMainWindow):
             return
         self.lbl_stream_status.setText(f"FEHLER: {short_error_text(message)}")
         self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
+        # Es läuft nichts mehr: Discord nicht auf "spielt" stehen lassen
+        self.update_discord_status(is_playing=False)
 
         self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
         # Schutz vor Dauerschleife (z.B. offline): nach mehreren Fehlschlägen in Folge anhalten
@@ -4996,28 +5056,48 @@ class YPlayerWindow(QMainWindow):
             pass
 
         self.lbl_stream_status.setText("SPIELT")
+        self._current_audio_path = local_audio_path
         self.player.setSource(QUrl.fromLocalFile(local_audio_path))
         self.player.play()
         self.btn_play_pause.setIcon(IconFactory.pause("#090a0f", 22))
 
-        self.prefetch_next_track()
-        self.start_cache_prune()
+        # Vorladen und Aufräumen sind Beiwerk: ein Fehler dort darf den Start nie stören
+        for background_step in (self.prefetch_next_track, self.start_cache_prune):
+            try:
+                background_step()
+            except Exception as e:
+                print(f"[YPlayer] {background_step.__name__} fehlgeschlagen: {e}", file=sys.stderr)
         self.update_discord_status(is_playing=True)
+
+    def _cancel_prefetch(self, keep_id=None):
+        """Bricht einen laufenden Prefetch ab (außer er lädt gerade `keep_id`)."""
+        previous = getattr(self, "_prefetch_state", None)
+        if previous is None:
+            return
+        prev_id, prev_event = previous
+        if keep_id is not None and prev_id == keep_id:
+            return
+        prev_event.set()
+        self._prefetch_state = None
 
     def prefetch_next_track(self):
         count = len(self.queue)
+        if self._is_closing():
+            return
+        current = self._current_track()
+        current_id = current.get("id") if current else None
         # Bei Zufallswiedergabe ist der nächste Titel nicht vorhersagbar
-        if self._is_closing() or count < 2 or self.is_shuffle:
+        if current is None or count < 2 or self.is_shuffle:
+            self._cancel_prefetch(keep_id=current_id)
             return
         next_index = self.current_index + 1
         if next_index >= count:
             if self.repeat_mode != "all":
+                self._cancel_prefetch(keep_id=current_id)
                 return
             next_index = 0
 
         next_id = self.queue[next_index].get("id")
-        current = self._current_track()
-        current_id = current.get("id") if current else None
 
         cancel_event = None
         previous = getattr(self, "_prefetch_state", None)
@@ -5031,6 +5111,8 @@ class YPlayerWindow(QMainWindow):
 
         if not is_valid_track_id(next_id) or get_cached_audio_path(next_id):
             return
+        if next_id in self._invalid_media_ids:
+            return
 
         if cancel_event is None or cancel_event.is_set():
             cancel_event = threading.Event()
@@ -5042,17 +5124,21 @@ class YPlayerWindow(QMainWindow):
     def start_cache_prune(self):
         """Begrenzt die Größe des Audio-Caches im Hintergrund."""
         try:
-            max_mb = float(self.settings.get("audio_cache_max_mb", AUDIO_CACHE_MAX_BYTES / (1024 * 1024)))
-        except (TypeError, ValueError, AttributeError):
-            max_mb = AUDIO_CACHE_MAX_BYTES / (1024 * 1024)
-        if max_mb <= 0 or self._is_closing():
+            max_bytes = float(self.settings.get("audio_cache_max_mb", AUDIO_CACHE_MAX_BYTES / (1024 * 1024)))
+            max_bytes *= 1024 * 1024
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            max_bytes = AUDIO_CACHE_MAX_BYTES
+        # NaN/Infinity übersteht json.load, lässt sich aber nicht in Bytes umrechnen
+        if not math.isfinite(max_bytes):
+            max_bytes = AUDIO_CACHE_MAX_BYTES
+        if max_bytes <= 0 or self._is_closing():
             return
 
         protected = set()
         for idx in (self.current_index, self.current_index + 1):
             if 0 <= idx < len(self.queue):
                 protected.add(self.queue[idx].get("id"))
-        self.thread_pool.start(CachePruneWorker(int(max_mb * 1024 * 1024), protected))
+        self.thread_pool.start(CachePruneWorker(int(max_bytes), protected))
 
     def toggle_play_pause(self):
         state = self.player.playbackState()
@@ -5125,6 +5211,7 @@ class YPlayerWindow(QMainWindow):
             self._consecutive_failures = 0
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
             if self._current_track() is not None and not self.player.source().isEmpty():
+                self._discard_unplayable_file()
                 self._handle_track_failure("Audiodatei kann nicht abgespielt werden")
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             if self.player.duration() > 0 and self.player.position() >= self.player.duration() - 2500:
@@ -5137,6 +5224,31 @@ class YPlayerWindow(QMainWindow):
                     self.lbl_stream_status.setText("ENDE")
                     self.update_discord_status(is_playing=False)
 
+    def _discard_unplayable_file(self):
+        """Entfernt die nicht abspielbare Cache-Datei des aktuellen Titels.
+
+        Sonst bliebe sie für immer ein Cache-Treffer und der Titel dauerhaft defekt.
+        Die ID wird gemerkt, damit derselbe Titel in dieser Sitzung nicht in einer
+        Schleife (löschen -> laden -> wieder ungültig) erneut heruntergeladen wird.
+        """
+        track = self._current_track()
+        track_id = track.get("id") if isinstance(track, dict) else None
+        path = getattr(self, "_current_audio_path", None)
+        self._current_audio_path = None
+        if not is_valid_track_id(track_id) or not isinstance(path, str) or not path:
+            return
+        try:
+            file_path = Path(path).resolve()
+            # Nur Dateien dieses Titels direkt im Audio-Cache löschen, nie etwas anderes
+            if file_path.parent != CACHE_AUDIO.resolve() or not file_path.name.startswith(track_id + "."):
+                return
+            self._invalid_media_ids.add(track_id)
+            # Quelle lösen, damit die Datei (v.a. unter Windows) nicht mehr gesperrt ist
+            self.player.setSource(QUrl())
+            file_path.unlink()
+        except OSError:
+            pass
+
     def on_playback_state_changed(self, state):
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self.btn_play_pause.setIcon(IconFactory.pause("#090a0f", 22))
@@ -5146,6 +5258,13 @@ class YPlayerWindow(QMainWindow):
     # -------------------------------------------------------------------------
     # Progress & Volume
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _format_elapsed(pos_ms):
+        # format_duration(0) bedeutet "unbekannt" (--:--); die Position 0 ist aber bekannt
+        if not pos_ms:
+            return "0:00"
+        return format_duration(pos_ms / 1000.0)
+
     def on_position_changed(self, pos_ms):
         if not self.is_seeking:
             dur_ms = self.player.duration()
@@ -5155,7 +5274,7 @@ class YPlayerWindow(QMainWindow):
                 # Ohne bekannte Dauer (z.B. beim Laden) nicht auf dem alten Wert stehen bleiben
                 val = 0
             self.slider_progress.setValue(val)
-            self.lbl_elapsed.setText(format_duration(pos_ms / 1000.0))
+            self.lbl_elapsed.setText(self._format_elapsed(pos_ms))
 
     def on_duration_changed(self, dur_ms):
         self.lbl_total.setText(format_duration(dur_ms / 1000.0))
@@ -5167,7 +5286,7 @@ class YPlayerWindow(QMainWindow):
         dur_ms = self.player.duration()
         if dur_ms > 0:
             pos = int((val / 1000.0) * dur_ms)
-            self.lbl_elapsed.setText(format_duration(pos / 1000.0))
+            self.lbl_elapsed.setText(self._format_elapsed(pos))
 
     def on_seek_released(self):
         dur_ms = self.player.duration()
@@ -5211,6 +5330,9 @@ class YPlayerWindow(QMainWindow):
         color = "#38bdf8" if self.is_shuffle else "#8e99ac"
         self.btn_shuffle.setIcon(IconFactory.shuffle(color, 18))
         self.btn_shuffle.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);" if self.is_shuffle else "")
+        # Zufall an: laufenden Prefetch abbrechen; Zufall aus: Nachfolger wieder vorladen
+        if not self.player.source().isEmpty():
+            self.prefetch_next_track()
 
     def toggle_repeat(self):
         if self.repeat_mode == "off":
@@ -5255,7 +5377,7 @@ class YPlayerWindow(QMainWindow):
             self.favorites = [f for f in self.favorites if f.get("id") != track_id]
         else:
             self.favorites.insert(0, track)
-        save_json(FAVORITES_FILE, self.favorites)
+        self._note_save_result(save_json(FAVORITES_FILE, self.favorites), "Favoriten")
         self.update_badge_counts()
 
         current = self._current_track()
@@ -5276,6 +5398,19 @@ class YPlayerWindow(QMainWindow):
             if isinstance(row, TrackRowWidget) and hasattr(row, "fav_btn"):
                 row.update_fav_icon(not bool(existing))
 
+    def _note_save_result(self, ok, what):
+        """Meldet ein fehlgeschlagenes Speichern einmalig in der Statuszeile.
+
+        Die Ursache schreibt save_json nach stderr; hier erfährt der Nutzer, dass seine
+        Änderung den Neustart nicht überlebt - ohne Dialog und ohne Dauerschleife.
+        """
+        failed = self.__dict__.setdefault("_save_failures", set())
+        if ok:
+            failed.discard(what)
+        elif what not in failed:
+            failed.add(what)
+            self.lbl_stream_status.setText(f"FEHLER: {what} nicht gespeichert")
+
     def add_to_history(self, track):
         track_id = track.get("id")
         if not track_id:
@@ -5283,7 +5418,7 @@ class YPlayerWindow(QMainWindow):
         self.history = [h for h in self.history if isinstance(h, dict) and h.get("id") != track_id]
         self.history.insert(0, track)
         self.history = self.history[:100]
-        save_json(HISTORY_FILE, self.history)
+        self._note_save_result(save_json(HISTORY_FILE, self.history), "Verlauf")
         if self.content_stack.currentIndex() == PAGE_HOME:
             self.refresh_home_recent()
 
@@ -5333,6 +5468,7 @@ class YPlayerWindow(QMainWindow):
         self.current_index = -1
         self._invalidate_pending_skip()
         self._retire_download_worker()
+        self._cancel_prefetch()
         self._stop_player()
         self.current_title_lbl.setText("Kein Titel ausgewählt")
         self.current_artist_lbl.setText("Bereit zum Abspielen")
@@ -5372,7 +5508,7 @@ class YPlayerWindow(QMainWindow):
 
     def clear_history(self):
         self.history.clear()
-        save_json(HISTORY_FILE, [])
+        self._note_save_result(save_json(HISTORY_FILE, []), "Verlauf")
         self.refresh_hist_view()
         self.refresh_home_recent()
 
