@@ -400,7 +400,7 @@ def test_stale_download_does_not_start_playback(yp, pwin, qapp, fake_ydl):
     worker_b = pwin.download_worker
     assert worker_a is not worker_b
     assert worker_a.is_cancelled()
-    assert worker_a in pwin._retired_workers  # Referenz bleibt bis zum Thread-Ende erhalten
+    assert worker_a in pwin._retired_downloads  # Referenz bleibt bis zum Thread-Ende erhalten
 
     gate_a.set()
     gate_b.set()
@@ -409,7 +409,7 @@ def test_stale_download_does_not_start_playback(yp, pwin, qapp, fake_ydl):
     pump(qapp)
     assert played_files(pwin) == [f"{tid(25)}.webm"]
     assert pwin.current_index == 1
-    assert worker_a not in pwin._retired_workers
+    assert worker_a not in pwin._retired_downloads
 
 
 def test_late_ready_signal_of_replaced_worker_is_ignored(yp, pwin, qapp, fake_ydl):

@@ -4918,9 +4918,9 @@ class YPlayerWindow(QMainWindow):
 
     def _retire_download_worker(self):
         """Löst den aktuellen Download-Worker ab, ohne den Thread hart zu beenden."""
-        retired = getattr(self, "_retired_workers", None)
+        retired = getattr(self, "_retired_downloads", None)
         if retired is None:
-            retired = self._retired_workers = set()
+            retired = self._retired_downloads = set()
         retired.difference_update([w for w in retired if w.isFinished()])
 
         worker = self.download_worker
@@ -4950,7 +4950,7 @@ class YPlayerWindow(QMainWindow):
         self._handle_track_failure(err)
 
     def _on_download_finished(self):
-        retired = getattr(self, "_retired_workers", None)
+        retired = getattr(self, "_retired_downloads", None)
         if retired:
             retired.discard(self.sender())
 
@@ -5415,7 +5415,8 @@ class YPlayerWindow(QMainWindow):
             pass
 
         # Laufende Downloads kooperativ abbrechen, wartende Pool-Aufgaben verwerfen
-        threads = set(getattr(self, "_retired_workers", ()))
+        threads = set(getattr(self, "_retired_downloads", ()))
+        threads.update(getattr(self, "_retired_workers", ()))
         threads.update(v for v in vars(self).values() if isinstance(v, QThread))
         for thread in threads:
             if hasattr(thread, "cancel"):
