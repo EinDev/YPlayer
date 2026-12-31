@@ -149,7 +149,8 @@ YPlayer fragt **kein** Google-Passwort ab und öffnet kein Anmeldefenster. Statt
 ```
 
 - `google_browser`: `auto` (Standard), `firefox`, `librewolf`, `chrome`, `chromium`, `edge`, `brave`, `vivaldi`, `opera` oder `whale`. Unbekannte Werte gelten als `auto`. Safari wird nicht unterstützt.
-- `google_browser_profile` (optional, nur bei fester Browserwahl): Profilname (z. B. `Profile 1`) oder Pfad zum Profilordner. Ohne Angabe nimmt yt-dlp das zuletzt benutzte Profil. Über einen Pfad lassen sich mit `"google_browser": "firefox"` auch andere Firefox-Ableger sowie Installationen an unüblichen Orten ansprechen.
+- `google_browser_profile` (optional, nur bei fester Browserwahl): Profilname (z. B. `Profile 1`) oder Pfad zum Profilordner. Ein Pfad muss auf den Ordner zeigen, der die Cookie-Datenbank enthält (`cookies.sqlite` bzw. `Cookies`), oder unterhalb des üblichen Profilordners des Browsers liegen; anderes (etwa `/` oder das Home-Verzeichnis) und Netzwerkpfade (`\\server\…`) werden abgelehnt. Ohne Angabe nimmt yt-dlp das zuletzt benutzte Profil. Über einen Pfad lassen sich mit `"google_browser": "firefox"` auch andere Firefox-Ableger sowie Installationen an unüblichen Orten ansprechen.
+- `google_browser_container` (optional, nur Firefox und LibreWolf): Name eines Firefox-Containers, z. B. `"Arbeit"`. Ohne Angabe liest YPlayer nur die Anmeldung außerhalb aller Container (das normale Fenster) – Konten aus verschiedenen Containern werden nie vermischt. Der Eintrag wird nur von Hand in `settings.json` gesetzt.
 - `google_browser_last` pflegt YPlayer selbst (Browser der letzten erfolgreichen Anmeldung).
 
 **Was funktioniert, was nicht** – die Angaben stammen aus dem Quelltext von yt-dlp, das die Cookies liest; getestet wurde mit nachgebildeten Profilen, **nicht mit echten Browser-Installationen**:
@@ -182,7 +183,8 @@ Dateien im Datenverzeichnis:
 - `discord_session.json` – öffentliche Profildaten des Discord-Kontos (ID, Name, Avatar). Enthält **kein** Passwort und kein Token.
 - `favorites.json`, `history.json` – Favoriten und die letzten 100 gehörten Titel.
 - `settings.json` – Schalter für Rich Presence und Auto-Login, die Browserwahl der Google-Anmeldung (`google_browser`, optional `google_browser_profile`, siehe [Google-Anmeldung](#google-anmeldung)) sowie optional `audio_cache_max_mb` (Größe des Audio-Caches).
-- `yplayer.log` (dazu bis zu drei ältere Teile `yplayer.log.1` … `.3`) – das [Diagnoseprotokoll](#diagnoseprotokoll) für Fehlerberichte, ohne Zugangsdaten.
+- `yplayer.log` (dazu bis zu drei ältere Teile `yplayer.log.1` … `.3`) – das [Diagnoseprotokoll](#diagnoseprotokoll) für Fehlerberichte; Zugangsdaten werden darin nach bestem Bemühen geschwärzt.
+- `browser-tmp/` – nur während einer Google-Anmeldung: Arbeitskopie der Cookie-Datenbank des Browsers, die yt-dlp zum Lesen braucht. Der Ordner ist danach leer; Reste eines abgestürzten Laufs entfernt der nächste Start.
 - Unter Linux liegt hier zusätzlich die von `install.sh` erstellte Python-Umgebung `venv` (keine persönlichen Daten).
 
 **Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht die Google-Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`) sowie `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Firefox-Anmeldung selbst bleibt davon unberührt.
@@ -240,15 +242,18 @@ Die Datei ist nur für den eigenen Benutzer lesbar, wird höchstens 1 MB groß u
 - Verbindungsaufbau und -abbruch zu Discord sowie abgelehnte Aktivitäten,
 - Fehler der Hintergrundaufgaben, Warnungen von Qt und unbehandelte Programmfehler samt Traceback.
 
-**Das steht nicht drin:**
+**Das soll nicht drinstehen** (YPlayer schreibt es nicht hinein und schwärzt es, wo es in fremden Fehlertexten auftaucht – nach bestem Bemühen, nicht mit Garantie):
 
 - Cookies, der `Authorization`-Wert (SAPISIDHASH), Inhalte der Google-Sitzung, Discord-Tokens oder -Nonces,
 - Titel, Interpreten, Playlist-Namen und Suchanfragen – protokolliert werden nur Video-IDs. Aus einer Video-ID lässt sich allerdings der Titel ermitteln; wer seinen Hörverlauf nicht preisgeben möchte, entfernt diese Zeilen vor dem Weitergeben,
 - Discord-Benutzername und -ID, Name und Handle des Google-Kontos,
 - vollständige Internetadressen: Abfrage-Teile (alles ab `?`) werden entfernt, weil sie Signaturen enthalten können,
-- der Pfad des Home-Verzeichnisses (er erscheint als `~`).
+- IP-Adressen und E-Mail-Adressen (sie erscheinen als `[IP]` bzw. `[E-Mail]`),
+- der Pfad des Home-Verzeichnisses (er erscheint als `~`, fremde Benutzerordner als `[Benutzer]`).
 
-Zusätzlich läuft jede Zeile durch einen Filter, der Cookie-Paare, Tokens, lange zufällig aussehende Zeichenketten und E-Mail-Adressen durch `[geschwärzt]` bzw. `[E-Mail]` ersetzt – auch dann, wenn sie in einer Fehlermeldung einer Bibliothek stecken. Ein solcher Filter arbeitet mit Mustern und kann nicht alles erkennen: **Bitte die Datei vor dem Weitergeben kurz überfliegen.** Das Protokoll ist dafür gedacht, an einen Fehlerbericht angehängt zu werden; alle anderen Dateien des Datenverzeichnisses sind es nicht.
+Dafür läuft jede Zeile durch einen Filter. Er ersetzt Cookie-Paare, Werte hinter Schlüsselnamen wie `token` oder `visitorData`, zufällig aussehende Zeichenketten ab 12 Zeichen (die 11 Zeichen einer Video-ID bleiben lesbar), IP- und E-Mail-Adressen durch `[geschwärzt]`, `[IP]` bzw. `[E-Mail]`. Von Fehlertexten fremder Bibliotheken bleibt nur ein kurzer Auszug: Text in Anführungszeichen wird zu `[…]`, angehängte Server-Antworten entfallen, von Suchfehlern stehen nur Fehlertyp und Einordnung im Protokoll. Steuerzeichen erscheinen sichtbar als `\x1b`, Folgezeilen eines Tracebacks beginnen mit `  | `. Dieselbe Schwärzung gilt für die Meldungen, die mit `--debug` bzw. `YPlayer-debug.bat` im Terminal erscheinen.
+
+**Das ist ein Sicherheitsnetz, keine Garantie.** Der Filter arbeitet mit Mustern. Was keine erkennbare Form hat, bleibt stehen: ein Titel oder Name mitten in einem Satz ohne Anführungszeichen, ein einzelnes Wort in einer Fehlermeldung, ein kurzes oder zufällig wortähnliches Token ohne Schlüsselnamen davor, Dateinamen eigener Musikdateien. **Bitte die Datei vor dem Weitergeben kurz überfliegen.** Das Protokoll ist dafür gedacht, an einen Fehlerbericht angehängt zu werden; alle anderen Dateien des Datenverzeichnisses sind es nicht.
 
 **Ausführliches Protokoll (Debug):** Normalerweise werden nur wichtige Ereignisse festgehalten. Mit dem Schalter `--debug` oder der Umgebungsvariable `YPLAYER_DEBUG=1` kommen Einzelheiten hinzu (z. B. Tracebacks zu Fehlern der Hintergrundaufgaben, einzelne Verbindungsversuche zu Discord), und alle Meldungen erscheinen zusätzlich im Terminal:
 
