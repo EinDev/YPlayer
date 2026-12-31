@@ -1136,3 +1136,101 @@ def test_audio_cache_ignores_symlinks_and_special_files(yp, audio_dir, tmp_path)
     # Eine echte Datei daneben wird weiterhin gefunden
     (audio_dir / f"{VID}.flac").write_bytes(b"x" * 10)
     assert yp.get_cached_audio_path(VID) == str(audio_dir / f"{VID}.flac")
+
+
+# -----------------------------------------------------------------------------
+# Befund 11: in das Venv im Datenverzeichnis wird nur gewechselt, wenn es dem Benutzer gehört
+# -----------------------------------------------------------------------------
+@pytest.fixture
+def venv_tree(tmp_path, umask_022):
+    """Ein Venv, wie install.sh es anlegt (ohne echten Interpreter)."""
+    venv = tmp_path / "data" / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "lib" / "python3.11" / "site-packages").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / ".yplayer-venv").write_text("Dieses Venv wurde von YPlayer (install.sh) angelegt\n")
+    real = tmp_path / "system-python3"
+    real.write_text("#!/bin/sh\n")
+    real.chmod(0o755)
+    (venv / "bin" / "python3").symlink_to(real)
+    return venv
+
+
+@posix_only
+def test_venv_created_by_install_sh_is_trusted(yp, venv_tree):
+    python = str(venv_tree / "bin" / "python3")
+    assert yp._venv_trust_problem(python) is None
+    assert yp._venv_trust_problem(python, require_marker=True) is None
+    assert yp._venv_is_trustworthy(python) is True
+    # Ältere Installation ohne Markierung: wird weiter benutzt, solange die Markierung nicht Pflicht ist
+    (venv_tree / ".yplayer-venv").unlink()
+    assert yp._venv_trust_problem(python) is None
+    assert "Markierung" in yp._venv_trust_problem(python, require_marker=True)
+    # Kopierter statt verlinkter Interpreter
+    (venv_tree / "bin" / "python3").unlink()
+    (venv_tree / "bin" / "python3").write_text("#!/bin/sh\n")
+    (venv_tree / "bin" / "python3").chmod(0o755)
+    assert yp._venv_trust_problem(python) is None
+
+
+@posix_only
+@pytest.mark.parametrize("target", [".", "bin", "bin/python3", "pyvenv.cfg", "lib/python3.11/site-packages", ".."])
+def test_world_writable_venv_parts_are_rejected(yp, venv_tree, target, capsys):
+    python = venv_tree / "bin" / "python3"
+    if target == "bin/python3":      # ein Symlink hat keine eigenen Rechte: echte Datei hinlegen
+        python.unlink()
+        python.write_text("#!/bin/sh\n")
+        python.chmod(0o755)
+    path = venv_tree / target
+    path.chmod(path.stat().st_mode | 0o002)
+    assert "für alle Benutzer beschreibbar" in yp._venv_trust_problem(str(python))
+    assert yp._venv_is_trustworthy(str(python)) is False
+    assert "Das Venv wird nicht benutzt" in capsys.readouterr().err
+
+
+@posix_only
+def test_group_writable_venv_is_only_accepted_for_the_own_primary_group(yp, venv_tree, monkeypatch):
+    python = str(venv_tree / "bin" / "python3")
+    venv_tree.chmod(0o775)
+    assert yp._venv_trust_problem(python) is None            # umask 002, private Benutzergruppe
+    other = os.getgid() + 12345
+    monkeypatch.setattr(yp.os, "getgid", lambda: other)
+    assert "fremde Gruppe" in yp._venv_trust_problem(python)
+
+
+@posix_only
+def test_venv_of_another_owner_is_rejected(yp, venv_tree, monkeypatch):
+    python = str(venv_tree / "bin" / "python3")
+    other = os.getuid() + 12345
+    monkeypatch.setattr(yp.os, "getuid", lambda: other)
+    assert "anderen Benutzer" in yp._venv_trust_problem(python)
+
+
+@posix_only
+def test_venv_marker_and_config_must_be_regular_files(yp, venv_tree, tmp_path):
+    python = str(venv_tree / "bin" / "python3")
+    marker = venv_tree / ".yplayer-venv"
+    marker.unlink()
+    marker.symlink_to(tmp_path / "irgendwo")
+    assert "keine reguläre Datei" in yp._venv_trust_problem(python)
+    marker.unlink()
+    config = venv_tree / "pyvenv.cfg"
+    config.unlink()
+    config.symlink_to(tmp_path / "fremde.cfg")
+    assert "keine reguläre Datei" in yp._venv_trust_problem(python)
+
+
+@posix_only
+def test_reexec_skips_an_untrusted_venv(yp, venv_tree, monkeypatch):
+    python = str(venv_tree / "bin" / "python3")
+    monkeypatch.setattr(yp, "_venv_python_for_reexec", lambda: python)
+    monkeypatch.delenv(yp._VENV_REEXEC_GUARD, raising=False)
+    calls = []
+    monkeypatch.setattr(yp.os, "execv", lambda path, argv: calls.append(path))
+    venv_tree.chmod(0o777)
+    yp._reexec_in_venv()
+    assert calls == [] and yp._VENV_REEXEC_GUARD not in os.environ
+    venv_tree.chmod(0o755)
+    yp._reexec_in_venv()
+    assert calls == [python]
+    monkeypatch.delenv(yp._VENV_REEXEC_GUARD, raising=False)

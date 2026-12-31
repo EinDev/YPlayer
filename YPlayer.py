@@ -108,9 +108,100 @@ def _venv_python_for_reexec(venv_dir=None, prefix=None, environ=None, entry_poin
     return venv_python
 
 
+# Markierung, die install.sh in ein von ihm angelegtes Venv schreibt
+_VENV_MARKER_NAME = ".yplayer-venv"
+# False: Venvs aus der Zeit vor der Markierung (install.sh seither nicht erneut gelaufen)
+# werden weiter benutzt. Ist die Markierung vorhanden, muss sie in jedem Fall stimmen.
+_VENV_REQUIRE_MARKER = False
+
+
+def _venv_trust_problem(venv_python, require_marker=None):
+    """Grund (deutsch), warum das Venv von `venv_python` nicht gestartet wird; None, wenn nichts dagegen spricht.
+
+    Das Venv liegt im Datenverzeichnis und wird bei jedem Start aus dem Quellcode
+    ausgeführt - sein Inhalt ist also Code. Geprüft wird billig (ein paar stat-Aufrufe),
+    was sich prüfen lässt: Der Ordner, der ihn enthaltende Ordner, bin/, der Interpreter,
+    pyvenv.cfg und die site-packages-Ordner gehören dem eigenen Benutzer (oder root) und
+    sind für andere nicht beschreibbar (für die Gruppe nur, wenn es die eigene
+    Hauptgruppe ist - Systeme mit umask 002 und privater Benutzergruppe). Die Markierung
+    von install.sh muss, wenn vorhanden, eine eigene reguläre Datei sein.
+
+    Das schützt vor anderen Benutzern und vor einem Ordner, der mit fremden Rechten
+    zurückgespielt wurde - nicht vor Programmen, die unter dem eigenen Konto laufen:
+    die können das Venv (und YPlayer.py selbst) ohnehin ändern.
+    """
+    import stat as st_mode
+
+    if sys.platform == "win32" or not hasattr(os, "getuid"):
+        return None     # nur POSIX; unter Windows gibt es den Venv-Wechsel nicht
+    if require_marker is None:
+        require_marker = _VENV_REQUIRE_MARKER
+    uid, gid = os.getuid(), os.getgid()
+    venv_dir = os.path.dirname(os.path.dirname(os.path.abspath(venv_python)))
+
+    def check(path, follow=True, kind=None):
+        try:
+            st = os.stat(path) if follow else os.lstat(path)
+        except OSError as e:
+            return f"{path} ist nicht lesbar ({type(e).__name__})"
+        if kind == "dir" and not st_mode.S_ISDIR(st.st_mode):
+            return f"{path} ist kein Ordner"
+        if kind == "file" and not st_mode.S_ISREG(st.st_mode):
+            return f"{path} ist keine reguläre Datei"
+        if st.st_uid not in (uid, 0):
+            return f"{path} gehört einem anderen Benutzer"
+        if st_mode.S_ISLNK(st.st_mode):
+            return None     # Rechte eines Symlinks sind bedeutungslos; sein Besitzer ist geprüft
+        if st.st_mode & 0o002:
+            return f"{path} ist für alle Benutzer beschreibbar"
+        if st.st_mode & 0o020 and st.st_gid != gid:
+            return f"{path} ist für eine fremde Gruppe beschreibbar"
+        return None
+
+    checks = [
+        (os.path.dirname(venv_dir), True, "dir"),
+        (venv_dir, True, "dir"),
+        (os.path.join(venv_dir, "bin"), True, "dir"),
+        (venv_python, False, None),
+    ]
+    config = os.path.join(venv_dir, "pyvenv.cfg")
+    if os.path.lexists(config):
+        checks.append((config, False, "file"))
+    try:
+        lib_dir = os.path.join(venv_dir, "lib")
+        for name in sorted(os.listdir(lib_dir)) if os.path.isdir(lib_dir) else ():
+            site_packages = os.path.join(lib_dir, name, "site-packages")
+            if os.path.lexists(site_packages):
+                checks.append((site_packages, True, "dir"))
+    except OSError as e:
+        return f"{venv_dir}/lib ist nicht lesbar ({type(e).__name__})"
+    marker = os.path.join(venv_dir, _VENV_MARKER_NAME)
+    if os.path.lexists(marker):
+        checks.append((marker, False, "file"))
+    elif require_marker:
+        return f"die Markierung {_VENV_MARKER_NAME} von install.sh fehlt"
+    for path, follow, kind in checks:
+        problem = check(path, follow, kind)
+        if problem:
+            return problem
+    return None
+
+
+def _venv_is_trustworthy(venv_python):
+    """True, wenn in dieses Venv gewechselt werden darf; sonst wird der Grund gemeldet."""
+    problem = _venv_trust_problem(venv_python)
+    if problem is None:
+        return True
+    print(f"[YPlayer] Das Venv wird nicht benutzt: {problem}. "
+          "Bitte prüfen und ./install.sh erneut ausführen.", file=sys.stderr)
+    log.warning("Start: Venv wird nicht benutzt: %s", problem)
+    return False
+
+
 def _reexec_in_venv():
     after_reexec = bool(os.environ.get(_VENV_REEXEC_GUARD))
     venv_python = _venv_python_for_reexec()
+    venv_python = venv_python if venv_python and _venv_is_trustworthy(venv_python) else None
     if not venv_python:
         log.debug("Start: kein Wechsel ins Venv (nach Neustart im Venv: %s, gepackt: %s, Präfix: %s)",
                   after_reexec, bool(getattr(sys, "frozen", False)), sys.prefix)
