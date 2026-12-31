@@ -191,14 +191,16 @@ EOF
 
 cp "$APPDIR/YPlayer.desktop" "$APPDIR/usr/share/applications/YPlayer.desktop"
 
-# Wichtig: Variablen nie mit leerem Listenelement zusammensetzen. Ein leerer
-# Eintrag in LD_LIBRARY_PATH bedeutet "aktuelles Verzeichnis" - damit könnten
-# Bibliotheken aus dem Arbeitsverzeichnis des Nutzers geladen werden.
+# Wichtig: Listen-Variablen nie mit leerem Element zusammensetzen - ein leerer
+# Eintrag in PATH bedeutet "aktuelles Verzeichnis".
+# LD_LIBRARY_PATH wird hier bewusst NICHT gesetzt: Der PyInstaller-Bootloader
+# stellt _internal selbst voran (und merkt sich den ursprünglichen Wert für
+# Kindprozesse). Ein zusätzlicher Eintrag von hier würde an jedes von YPlayer
+# gestartete Programm weitervererbt.
 cat << 'EOF' > "$APPDIR/AppRun"
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="${HERE}/usr/bin${PATH:+:${PATH}}"
-export LD_LIBRARY_PATH="${HERE}/usr/bin/_internal${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 exec "${HERE}/usr/bin/YPlayer" "$@"
 EOF

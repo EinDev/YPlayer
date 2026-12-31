@@ -135,7 +135,8 @@ def test_release_workflow_takes_version_from_yplayer_py():
     assert "python3 YPlayer.py --version" in text
     # Tag und __version__ werden verglichen, bevor irgendetwas gebaut wird.
     assert '"$GITHUB_REF_NAME" != "v$version"' in text
-    assert text.count("needs: prepare") == 2
+    # Tests und beide Builds warten auf die Versionsprüfung.
+    assert text.count("needs: prepare") == 3
     assert '"/DMyAppVersion=$env:APP_VERSION"' in text
     assert "APP_VERSION: ${{ needs.prepare.outputs.version }}" in text
     assert "YPLAYER_VERSION: ${{ needs.prepare.outputs.version }}" in text
@@ -301,10 +302,256 @@ def test_build_python_version_is_consistent():
 
 def test_release_builds_install_only_from_lock_files():
     release = _read(".github/workflows/release.yml")
-    installs = re.findall(r"pip install[^\n]*(?:\n\s+[^\n]*requirements/[^\n]*)?", release)
+    installs = re.findall(r"pip install[^\n]*(?:\n +[^\n]+)?", release)
     assert len(installs) == 2, installs
     for command in installs:
-        assert "--require-hashes" in command and "requirements/build-" in command, command
+        assert "--require-hashes --only-binary=:all: -r" in command, command
+    jobs = _workflow_jobs(release)
+    assert "requirements/build-windows-x64.txt" in jobs["build-windows"]
+    assert '"$LOCK_FILE"' in jobs["test"] and "LOCK_FILE: ${{ matrix.lock }}" in jobs["test"]
     build = _read("build_appimage.sh")
     assert '--require-hashes --only-binary=:all: -r "$LOCK_FILE"' in build
     assert "pip install --upgrade" not in build
+
+
+# -----------------------------------------------------------------------------
+# Absicherung der Workflows (Build, Veröffentlichung, Lock-Aktualisierung)
+#
+# Die Workflows lassen sich lokal nicht ausführen. Diese Tests halten deshalb
+# die Eigenschaften fest, auf denen die Sicherheit der Releases beruht - wer
+# eine davon ändert, soll es bewusst tun.
+# -----------------------------------------------------------------------------
+WORKFLOWS = ("ci.yml", "refresh-locks.yml", "release.yml")
+RELEASE_FILES = (
+    "YPlayer-Setup-x64.exe", "YPlayer-Windows-Portable-x64.zip", "YPlayer-x86_64.AppImage",
+    "SHA256SUMS.txt", "pip-freeze-windows.txt", "pip-freeze-linux.txt",
+)
+
+
+def _workflow_jobs(text):
+    """Zerlegt den Text eines Workflows in {Job-Name: Text des Jobs}."""
+    body = text.split("\njobs:\n", 1)[1]
+    parts = re.split(r"^  ([A-Za-z][A-Za-z0-9_-]*):\n", body, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def _run_bodies(text):
+    """Liefert die Skripte aller `run:`-Schritte eines Workflows."""
+    bodies = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"( *)(?:- )?run: (.*)$", line)
+        if not match:
+            continue
+        if match[2] not in ("|", ">-"):
+            bodies.append(match[2])
+            continue
+        indent = len(match[1])
+        block = []
+        for following in lines[index + 1:]:
+            if following.strip() and len(following) - len(following.lstrip()) <= indent:
+                break
+            block.append(following)
+        bodies.append("\n".join(block))
+    return bodies
+
+
+def _code(text):
+    """Text ohne Kommentarzeilen (Kommentare dürfen z. B. `--clobber` erwähnen)."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_workflow_actions_are_pinned_and_scripts_take_no_expressions(name):
+    text = _read(f".github/workflows/{name}")
+    uses = re.findall(r"^\s*(?:- )?uses: (\S+)(.*)$", text, flags=re.M)
+    assert uses
+    for action, comment in uses:
+        # Vollständige Commit-SHA statt eines verschiebbaren Tags, Version als Kommentar.
+        assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
+        assert re.fullmatch(r" # v\d+\.\d+\.\d+", comment), (action, comment)
+    bodies = _run_bodies(text)
+    assert len(bodies) >= 5
+    for body in bodies:
+        # Werte kommen über `env:` in die Skripte, nie per ${{ }} in den Skripttext.
+        assert "${{" not in body, body
+    # Ohne ausdrückliche Rechte je Job gilt: nur lesen.
+    assert "\npermissions:\n  contents: read\n" in text
+    assert "pull_request_target" not in text
+
+
+def test_release_is_published_only_for_pushed_tags_and_never_overwritten():
+    release = _read(".github/workflows/release.yml")
+    jobs = _workflow_jobs(release)
+    assert set(jobs) == {"prepare", "test", "build-windows", "build-linux", "release"}
+    # Nur der Veröffentlichungs-Job darf schreiben - und nur bei einem gepushten Tag.
+    for name, job in jobs.items():
+        assert ("contents: write" in job) == (name == "release"), name
+    publish = jobs["release"]
+    assert "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n" in publish
+    assert "    needs: [test, build-windows, build-linux]\n" in publish
+    # Bestehende Releases werden nie verändert.
+    code = _code(release)
+    assert "--clobber" not in code
+    assert "gh release upload" not in code and "gh release edit" not in code and "gh release delete" not in code
+    assert code.count("gh release create") == 1 and "--verify-tag" in publish
+    for job in (jobs["prepare"], publish):
+        assert 'if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then' in job
+    # Der Veröffentlichungs-Job führt keinen Code aus dem Repository oder von PyPI aus.
+    assert "actions/checkout" not in publish
+    assert not re.search(r"pip install|\bpython|pytest|\./", _code(publish))
+
+
+def test_release_tag_must_be_part_of_main():
+    prepare = _workflow_jobs(_read(".github/workflows/release.yml"))["prepare"]
+    assert "fetch-depth: 0" in prepare
+    assert 'branch_ref="refs/remotes/origin/$RELEASE_BRANCH"' in prepare
+    assert 'git merge-base --is-ancestor "$commit" "$branch_ref"' in prepare
+    assert re.search(r"^  RELEASE_BRANCH: main$", _read(".github/workflows/release.yml"), flags=re.M)
+
+
+def test_release_builds_use_a_fresh_environment_without_cache_or_tests():
+    release = _read(".github/workflows/release.yml")
+    jobs = _workflow_jobs(release)
+    # Kein Abhängigkeits-Cache im Release-Workflow (in der CI ist er in Ordnung).
+    assert not re.search(r"^\s*cache(-dependency-path)?:", release, flags=re.M)
+    assert "actions/cache" not in release
+    assert "cache: pip" in _read(".github/workflows/ci.yml")
+    for name in ("build-windows", "build-linux"):
+        assert "pytest" not in _code(jobs[name]), name
+    assert "python -m pytest" in jobs["test"]
+    windows = jobs["build-windows"]
+    venv_python = r'& "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" -m'
+    assert r'run: python -m venv "$env:RUNNER_TEMP\build-venv"' in windows
+    # Installiert, gebaut und protokolliert wird nur mit dem Interpreter des Build-Venvs.
+    assert windows.count(venv_python) == 3
+    assert f"{venv_python} PyInstaller\n" in windows
+    assert f"{venv_python} pip freeze" in windows
+    assert not re.search(r"^\s+(?:run: )?python -m (?!venv )", _code(windows), flags=re.M)
+    # Unter Linux legt build_appimage.sh das Build-Venv an; der Job installiert selbst nichts.
+    assert "pip install" not in jobs["build-linux"]
+    assert "./build_appimage.sh" in jobs["build-linux"]
+
+
+def test_every_release_file_is_published_and_attested():
+    publish = _workflow_jobs(_read(".github/workflows/release.yml"))["release"]
+    subjects = re.search(r"subject-path: \|\n((?: +release/\S+\n)+)", publish)
+    assert subjects
+    assert sorted(line.strip() for line in subjects[1].splitlines()) == sorted(f"release/{name}" for name in RELEASE_FILES)
+    files = re.search(r"files=\(\n((?: +\S+\n)+) +\)", publish)
+    assert files
+    assert sorted(line.strip() for line in files[1].splitlines()) == sorted(RELEASE_FILES)
+
+
+def test_lock_refresh_separates_resolver_from_write_access():
+    text = _read(".github/workflows/refresh-locks.yml")
+    jobs = _workflow_jobs(text)
+    assert list(jobs) == ["compile", "propose"]
+    compile_job, propose = jobs["compile"], _code(jobs["propose"])
+    # Der Job, der fremden Code (uv) ausführt, hat keinerlei Schreibrechte ...
+    assert "    permissions:\n      contents: read\n    defaults:" in compile_job
+    assert ": write" not in _code(compile_job)
+    assert "github.token" not in compile_job and "GH_TOKEN" not in compile_job
+    assert "requirements/compile.sh --upgrade" in compile_job
+    # ... und uv wird mit Prüfsumme installiert.
+    assert re.search(r'^  UV_VERSION: "\d+\.\d+\.\d+"$', text, flags=re.M)
+    assert re.search(r"^  UV_SHA256: [0-9a-f]{64}$", text, flags=re.M)
+    assert "printf 'uv==%s --hash=sha256:%s\\n' \"$UV_VERSION\" \"$UV_SHA256\"" in compile_job
+    assert "pip install --require-hashes --only-binary=:all: --no-deps -r" in compile_job
+    assert text.count("pip install") == 1
+    # Der Job mit Schreibrechten führt nichts aus PyPI, dem Artefakt oder dem Checkout aus.
+    assert "    needs: compile\n" in propose
+    assert not re.search(r"\b(pip|uv|python3?|setup-python|compile\.sh)\b", propose.replace("requirements/compile.sh --upgrade\\`", ""))
+    assert "persist-credentials: false" in propose
+    # Übernommen werden genau die zwei Lock-Dateien, und nur mit Pins und SHA256-Prüfsummen.
+    assert "expected=(build-linux-x86_64.txt build-windows-x64.txt)" in propose
+    assert "--hash=sha256:[0-9a-f]{64}" in propose
+    assert "git add -- requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt" in propose
+    assert "git add -A" not in propose and "git add ." not in propose
+
+
+@needs_bash
+def test_lock_refresh_validation_pattern_accepts_only_pins_and_hashes(tmp_path):
+    """Die Muster des Prüfschritts gegen die echten Lock-Dateien und gegen Einschleusungen."""
+    propose = _workflow_jobs(_read(".github/workflows/refresh-locks.yml"))["propose"]
+    patterns = dict(re.findall(r"^ +(comment|pin|hash)='(.*)'$", propose, flags=re.M))
+    assert set(patterns) == {"comment", "pin", "hash"}
+
+    def rejected(content):
+        sample = tmp_path / "lock.txt"
+        sample.write_bytes(content)
+        command = ["grep", "-nvE"]
+        for pattern in patterns.values():
+            command += ["-e", pattern]
+        proc = subprocess.run([*command, str(sample)], capture_output=True, env={**os.environ, "LC_ALL": "C"})
+        assert proc.returncode in (0, 1), proc.stderr
+        return proc.stdout.decode("latin-1").splitlines()
+
+    for path in LOCKS.values():
+        assert rejected(path.read_bytes()) == [], path.name
+    digest = "0" * 64
+    good = f"idna==3.22 \\\n    --hash=sha256:{digest} \\\n    --hash=sha256:{digest}\n    # via requests\n"
+    assert rejected(good.encode()) == []
+    for bad in (
+        "--extra-index-url https://example.invalid/simple",
+        "--index-url=https://example.invalid/simple",
+        "-r ../other.txt",
+        "-e .",
+        "idna @ https://example.invalid/idna.whl \\",
+        "https://example.invalid/idna.whl",
+        "idna>=3.22 \\",
+        "idna==3.22 --index-url=https://example.invalid \\",
+        "idna==3.22",
+        f"    --hash=md5:{digest[:32]}",
+        f"    --hash=sha256:{digest[:63]}",
+        f"    --hash=sha256:{digest} --extra-index-url https://example.invalid",
+        "idna==3.22 \\\r",
+        "# caf\u00e9",
+        "# \x1b[31m",
+    ):
+        assert len(rejected(good.encode() + bad.encode() + b"\n")) == 1, bad
+
+
+def test_lock_refresh_and_dependabot_wait_before_adopting_new_releases():
+    compile_sh = _read("requirements/compile.sh")
+    assert 'LOCK_COOLDOWN="${YPLAYER_LOCK_COOLDOWN:-7 days}"' in compile_sh
+    assert '--exclude-newer "$LOCK_COOLDOWN"' in compile_sh
+    # Keine Ausnahme für einzelne Pakete.
+    assert "--exclude-newer-package" not in _code(compile_sh)
+    dependabot = _read(".github/dependabot.yml")
+    entries = re.split(r"^  - package-ecosystem: ", dependabot, flags=re.M)[1:]
+    assert sorted(entry.split("\n", 1)[0] for entry in entries) == ["github-actions", "pip"]
+    for entry in entries:
+        assert "    cooldown:\n      default-days: 7\n" in entry, entry
+    # Dependabot liest auch *.txt/*.in in Unterordnern von "/": die Lock-Dateien ausnehmen.
+    pip_entry = next(entry for entry in entries if entry.startswith("pip\n"))
+    assert '    exclude-paths:\n      - "requirements/**"\n' in pip_entry
+
+
+def test_ci_takes_the_ruff_version_from_requirements_dev():
+    ci = _read(".github/workflows/ci.yml")
+    assert not re.search(r"pip install [\"']?ruff", ci)
+    assert "grep -E '^ruff[=<>~!]' requirements-dev.txt" in ci
+    assert len(re.findall(r"^ruff[=<>~!]", _read("requirements-dev.txt"), flags=re.M)) == 1
+
+
+def test_installer_deletes_only_its_own_previous_bundle():
+    assert (REPO_ROOT / "installer.iss").read_bytes().isascii()   # ISCC liest ohne BOM als ANSI
+    text = _read("installer.iss")
+    section = re.search(r"^\[InstallDelete\]\n(.*?)^\[", text, flags=re.M | re.S)[1]
+    entries = [line for line in section.splitlines() if line and not line.startswith(";")]
+    assert entries == [r'Type: filesandordirs; Name: "{app}\_internal"; Check: IsExistingYPlayerDir']
+    code = text.split("\n[Code]\n", 1)[1]
+    assert "function IsExistingYPlayerDir(): Boolean;" in code
+    assert r"Result := FileExists(ExpandConstant('{app}\{#MyAppExeName}'));" in code
+
+
+def test_apprun_does_not_export_ld_library_path():
+    """Der PyInstaller-Bootloader setzt LD_LIBRARY_PATH selbst; AppRun vererbt nichts Zusätzliches."""
+    build = _read("build_appimage.sh")
+    apprun = re.search(r"cat << 'EOF' > \"\$APPDIR/AppRun\"\n(.*?)\nEOF\n", build, flags=re.S)[1]
+    assert apprun.startswith("#!/bin/sh\n")
+    assert "LD_LIBRARY_PATH" not in apprun
+    assert 'exec "${HERE}/usr/bin/YPlayer" "$@"' in apprun
+    # Kein leeres Listenelement (= aktuelles Verzeichnis) in PATH.
+    assert 'export PATH="${HERE}/usr/bin${PATH:+:${PATH}}"' in apprun

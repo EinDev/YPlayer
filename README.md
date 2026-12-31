@@ -54,7 +54,7 @@ Die Links zeigen immer auf die neueste Version der [GitHub Releases](https://git
 
 Die Builds sind nicht signiert; Windows SmartScreen kann deshalb beim ersten Start warnen („Weitere Informationen“ → „Trotzdem ausführen“).
 
-**Download prüfen (ab der nächsten Version):** Jedem Release liegt eine Datei `SHA256SUMS.txt` bei, und die Builds tragen einen Herkunftsnachweis von GitHub Actions.
+**Download prüfen (ab der nächsten Version):** Jedem Release liegt eine Datei `SHA256SUMS.txt` bei, und alle Dateien eines Releases (auch `SHA256SUMS.txt` selbst) tragen einen Herkunftsnachweis von GitHub Actions.
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                       # Prüfsumme (Linux)
@@ -317,20 +317,43 @@ python tools/typecheck.py            # Typprüfung (mypy, für Linux und Windows
 python YPlayer.py --version          # Versionsnummer ausgeben (startet die App nicht)
 ```
 
-Tests, Linting und Typprüfung laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen. Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
+Tests, Linting und Typprüfung laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Die CI nimmt die ruff-Version aus `requirements-dev.txt` – lokal und in der CI prüft also dieselbe Version. Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen, Änderungen an den Workflows in `.github/workflows/` mit [actionlint](https://github.com/rhysd/actionlint) und [zizmor](https://docs.zizmor.sh/). Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Release erstellen
 
 Die Versionsnummer steht an genau einer Stelle: `__version__` in `YPlayer.py`. Installer, AppImage und der Release-Workflow lesen sie von dort (`python YPlayer.py --version`).
 
-1. `__version__` in `YPlayer.py` anheben und die Änderung nach `main` bringen.
+1. `__version__` in `YPlayer.py` anheben und die Änderung nach `main` bringen (erst `main` hochladen, dann taggen).
 2. Diesen Commit taggen und den Tag hochladen – der Tag muss exakt `v` + `__version__` lauten:
 
    ```bash
    git tag v1.2.3 && git push origin v1.2.3
    ```
 
-Die CI baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen. Passt der Tag nicht zu `__version__`, bricht der Workflow im ersten Schritt ab, bevor etwas gebaut oder veröffentlicht wird.
+Die CI (`release.yml`) baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen und Herkunftsnachweis. Bevor etwas gebaut wird, prüft der erste Job drei Dinge und bricht sonst ab:
+
+- Der Tag passt zu `__version__`.
+- Der getaggte Commit ist Teil von `main` – ein Tag auf einem anderen Branch wird nicht veröffentlicht.
+- Zu dem Tag gibt es noch kein Release. **Veröffentlichte Releases werden nie überschrieben**; ein fehlerhaftes Release wird durch eine neue Version (`v1.2.4`) ersetzt, nicht durch erneutes Hochladen.
+
+Veröffentlicht wird ausschließlich durch das Hochladen eines Tags. Ein von Hand gestarteter Lauf („Run workflow“) baut nur und legt die Dateien als Workflow-Artefakte ab – auch dann, wenn er auf einem Tag gestartet wird.
+
+Die Builds entstehen jeweils in einer frischen Python-Umgebung, die nur die Pakete aus der Lock-Datei enthält (siehe nächster Abschnitt), und ohne Abhängigkeits-Cache. Die Tests laufen mit denselben Lock-Dateien in einem eigenen Job; schlagen sie fehl, wird nicht veröffentlicht.
+
+### Repository-Einstellungen
+
+Einige Schutzmaßnahmen lassen sich nicht im Repository selbst festlegen; sie müssen einmalig auf GitHub eingeschaltet werden (nur für Inhaber·innen des Repositorys):
+
+| Einstellung | Wo | Wozu |
+| --- | --- | --- |
+| **Unveränderliche Releases** (*Immutable releases*) | *Settings → General → Releases* | Dateien eines veröffentlichten Releases lassen sich nicht mehr austauschen oder löschen, der Tag lässt sich nicht verschieben. Der Workflow überschreibt zwar nichts – diese Einstellung verhindert es auch von Hand und für jedes Token. |
+| **Regelsatz für Tags `v*`** | *Settings → Rules → Rulesets → New tag ruleset*, Ziel `v*` | *Restrict creations*, *Restrict updates* und *Restrict deletions* einschalten; als Ausnahme (*Bypass list*) nur die Rolle *Repository admin*. Damit kann nur die Betreuerin bzw. der Betreuer Release-Tags anlegen – insbesondere kein Workflow-Token. |
+| **Regelsatz für `main`** | *Settings → Rules → Rulesets → New branch ruleset*, Ziel: Standard-Branch | *Require a pull request before merging* mit einer Freigabe **und** *Require review from Code Owners* (dazu eine Datei `.github/CODEOWNERS` mit dem eigenen Konto anlegen), *Require status checks to pass* (CI), *Block force pushes*, *Restrict deletions*. Für eigene Pull Requests die Rolle *Repository admin* in die *Bypass list* aufnehmen. |
+| **Workflow-Rechte** | *Settings → Actions → General → Workflow permissions* | *Read repository contents and packages permissions* als Vorgabe (die Workflows fordern Schreibrechte nur dort an, wo sie nötig sind). |
+| **„Allow GitHub Actions to create and approve pull requests“** | ebenda | Nötig, damit `refresh-locks.yml` seinen Pull Request öffnen kann. **Achtung:** Die Option erlaubt Workflows auch, Pull Requests *freizugeben*. Deshalb genügt für `main` nicht „eine Freigabe“ – es muss die Freigabe durch die Code-Owner verlangt werden (Zeile darüber). |
+| **Private Sicherheitsmeldungen** | *Settings → Advanced Security → Private vulnerability reporting* | Der in [SECURITY.md](SECURITY.md) beschriebene Meldeweg. |
+
+Ohne den Regelsatz für `main` hängt die Prüfung „Commit ist Teil von `main`“ allein daran, wer nach `main` schreiben darf; ohne den Tag-Regelsatz könnte jedes Konto mit Schreibrecht ein Release auslösen.
 
 ### Abhängigkeiten der Release-Builds (Lock-Dateien)
 
@@ -351,7 +374,15 @@ requirements/compile.sh --upgrade    # alles auf den neuesten Stand, z. B. für 
 requirements/compile.sh              # nur an geänderte Eingaben anpassen (z. B. neue Untergrenze)
 ```
 
-Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-locks.yml` das wöchentlich und öffnet bei Änderungen einen Pull Request (dafür muss in den Repository-Einstellungen unter *Actions → General* die Option „Allow GitHub Actions to create and approve pull requests“ aktiv sein). Die CI installiert beide Lock-Dateien auf Linux und Windows und lässt die Tests damit laufen. Vor einem Release lohnt sich ein Blick, ob der letzte dieser Pull Requests gemergt ist – das im Build enthaltene yt-dlp ist so alt wie die Lock-Datei.
+**Karenzzeit:** `compile.sh` berücksichtigt nur Veröffentlichungen, die seit mindestens 7 Tagen auf PyPI liegen (`uv --exclude-newer`). Eine gekaperte Paketversion wird meist innerhalb weniger Tage entdeckt und zurückgezogen; so gelangt sie nicht sofort – samt Prüfsumme – in die Lock-Dateien. Das gilt bewusst auch für yt-dlp. Für einen eiligen, selbst geprüften Sprung (YouTube hat etwas geändert und die Korrektur ist erst einen Tag alt) lässt sich die Frist von Hand verkürzen:
+
+```bash
+YPLAYER_LOCK_COOLDOWN="0 days" requirements/compile.sh --upgrade-package yt-dlp
+```
+
+Dependabot (`.github/dependabot.yml`) wartet für `requirements.txt`, `requirements-dev.txt` und die Actions ebenfalls 7 Tage; die Lock-Dateien in `requirements/` fasst es nicht an.
+
+Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-locks.yml` die Aktualisierung wöchentlich und öffnet bei Änderungen einen Pull Request (Voraussetzung: siehe [Repository-Einstellungen](#repository-einstellungen)). Er besteht aus zwei getrennten Jobs: Der erste führt die Auflösung aus und hat keine Schreibrechte; der zweite hat Schreibrechte, führt aber keinen fremden Code aus und übernimmt ausschließlich die zwei Lock-Dateien – und nur, wenn sie nichts als exakte Versionen mit SHA256-Prüfsummen enthalten. Die CI installiert beide Lock-Dateien auf Linux und Windows und lässt die Tests damit laufen. Der Pull Request wird trotzdem von einem Menschen geprüft und gemergt: Die Automatik schlägt Versionen nur vor. Vor einem Release lohnt sich ein Blick, ob der letzte dieser Pull Requests gemergt ist – das im Build enthaltene yt-dlp ist so alt wie die Lock-Datei (also mindestens eine Woche).
 
 ## Projektstruktur
 

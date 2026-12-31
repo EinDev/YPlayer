@@ -73,7 +73,10 @@ Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 [InstallDelete]
 ; PyInstaller's file set changes between versions (renamed/removed modules and
 ; DLLs). Remove the previous bundle so stale files cannot shadow new ones.
-Type: filesandordirs; Name: "{app}\_internal"
+; Only when the target directory already holds a YPlayer: the user can pick any
+; directory, and "_internal" is the folder name of EVERY PyInstaller program -
+; without the check this would wipe another program's files.
+Type: filesandordirs; Name: "{app}\_internal"; Check: IsExistingYPlayerDir
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\yplayer.ico"
@@ -86,3 +89,12 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 ; Uninstall intentionally leaves user data untouched:
 ;   %APPDATA%\YPlayer            (favorites, history, settings, sessions)
 ;   %LOCALAPPDATA%\YPlayer\cache (thumbnails, audio cache)
+
+[Code]
+// True if the chosen directory contains a previous YPlayer installation.
+// [InstallDelete] is processed before any file is copied, so at that point
+// YPlayer.exe can only stem from an earlier install (or an unpacked portable ZIP).
+function IsExistingYPlayerDir(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
+end;

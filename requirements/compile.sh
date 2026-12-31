@@ -20,6 +20,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 # Muss zu BUILD_PYTHON_VERSION in .github/workflows/release.yml passen.
 PYTHON_VERSION="3.13"
 
+# Karenzzeit: Es werden nur Dateien berücksichtigt, die mindestens so lange auf
+# PyPI liegen. Eine gekaperte oder zurückgezogene Veröffentlichung fällt meist
+# binnen Tagen auf - so landet sie nicht sofort mit Prüfsumme in den Locks
+# (auch nicht yt-dlp: bewusst keine Ausnahme). Nur für einen eiligen, von Hand
+# geprüften Sprung verkürzen:
+#   YPLAYER_LOCK_COOLDOWN="0 days" requirements/compile.sh --upgrade-package yt-dlp
+LOCK_COOLDOWN="${YPLAYER_LOCK_COOLDOWN:-7 days}"
+
 command -v uv >/dev/null 2>&1 || {
     echo "FEHLER: uv wurde nicht gefunden (Installation: https://docs.astral.sh/uv/)." >&2
     exit 1
@@ -38,6 +46,7 @@ compile() {
         --no-build \
         --python-version "$PYTHON_VERSION" \
         --python-platform "$platform" \
+        --exclude-newer "$LOCK_COOLDOWN" \
         --custom-compile-command "requirements/compile.sh" \
         --output-file "$output" \
         "$@"
