@@ -10,12 +10,21 @@ updates:
   # NOT covered here on purpose: the hash-pinned lock files of the release
   # builds in requirements/. Dependabot's pip-compile support resolves on its
   # own Linux runner and cannot produce the Windows lock file; they are
-  # recompiled by .github/workflows/refresh-locks.yml instead. Only "/" is
-  # listed as directory, so Dependabot does not look into requirements/.
+  # recompiled by .github/workflows/refresh-locks.yml instead. Dependabot's
+  # pip scan of "/" also reads *.txt and *.in files in direct subdirectories,
+  # so requirements/ has to be excluded explicitly (exclude-paths).
+  #
+  # cooldown: a release is only proposed once it has been public for 7 days, so
+  # a hijacked upload is not suggested right away. Security updates are not
+  # delayed by it. refresh-locks.yml applies the same waiting period.
   - package-ecosystem: pip
     directory: /
+    exclude-paths:
+      - "requirements/**"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       python-dependencies:
@@ -28,6 +37,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       github-actions:

@@ -40,8 +40,19 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install ruff
-        run: python -m pip install "ruff>=0.6"
+      # The version comes from requirements-dev.txt (single source, kept
+      # current by Dependabot), so CI and local runs use the same ruff. Only
+      # ruff is installed here, not the whole development environment.
+      - name: Install ruff (version from requirements-dev.txt)
+        run: |
+          count="$(grep -cE '^ruff[=<>~!]' requirements-dev.txt || true)"
+          if [ "$count" -ne 1 ]; then
+            echo "::error file=requirements-dev.txt::Expected exactly one 'ruff' requirement in requirements-dev.txt, found $count."
+            exit 1
+          fi
+          spec="$(grep -E '^ruff[=<>~!]' requirements-dev.txt | sed -E 's/[[:space:]]*(#.*)?$//')"
+          echo "Installing $spec"
+          python -m pip install "$spec"
 
       # Hard errors only: syntax errors, broken comparisons, undefined names.
       # These rules are independent of pyproject.toml and must never fail.
