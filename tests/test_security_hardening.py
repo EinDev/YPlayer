@@ -425,6 +425,11 @@ def test_every_ytdlp_call_is_restricted_to_youtube_extractors(yp, recorded_ydl, 
     yp.SearchWorker(f"https://youtu.be/{VID}")._search()
     yp.download_audio_to_cache(VID)
     (search_opts, search_target), (video_opts, video_target), (dl_opts, dl_target) = RecordingYDL.calls
+    for opts in (search_opts, video_opts, dl_opts):
+        # Hilfsprogramme nur über selbst ermittelte, absolute Pfade (nie über den bloßen Namen)
+        assert os.path.isabs(opts["ffmpeg_location"])
+        assert all(os.path.isabs(cfg["path"]) for cfg in opts["js_runtimes"].values())
+        assert set(opts["js_runtimes"]) <= {"deno"}
     assert search_target == "ytsearch20:never gonna"
     assert video_target == dl_target == f"https://www.youtube.com/watch?v={VID}"
 
@@ -1234,3 +1239,136 @@ def test_reexec_skips_an_untrusted_venv(yp, venv_tree, monkeypatch):
     yp._reexec_in_venv()
     assert calls == [python]
     monkeypatch.delenv(yp._VENV_REEXEC_GUARD, raising=False)
+
+
+# -----------------------------------------------------------------------------
+# Nachtrag zu Befund 3: Hilfsprogramme von yt-dlp nie aus dem Arbeitsverzeichnis
+# -----------------------------------------------------------------------------
+def make_exe(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.fixture
+def helper_env(yp, tmp_path, monkeypatch):
+    """Arbeitsverzeichnis mit untergeschobenen Programmen; Suchorte nur aus dem Test."""
+    cwd = tmp_path / "downloads"
+    for name in ("deno", "deno.exe", "deno.com", "deno.bat", "deno.cmd", "ffmpeg", "ffmpeg.exe", "ffprobe"):
+        make_exe(cwd / name)
+    make_exe(cwd / "bin" / "deno")
+    monkeypatch.chdir(cwd)
+    scripts = tmp_path / "leer-scripts"
+    scripts.mkdir()
+    monkeypatch.setattr(yp.sysconfig, "get_path", lambda name, *a, **k: str(scripts))
+    monkeypatch.setattr(yp, "_HELPER_OPTIONS", None)
+    return type("Env", (), {"cwd": cwd, "scripts": scripts, "tmp": tmp_path})
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_helpers_are_never_taken_from_the_working_directory(yp, helper_env, platform):
+    relative_only = {"PATH": os.pathsep.join(["", ".", "bin", "./bin", os.curdir + os.sep])}
+    for name in ("deno", "ffmpeg", "ffprobe"):
+        assert yp.find_helper(name, relative_only, platform) is None
+        assert yp.find_helper(name, {}, platform) is None
+        assert yp.find_helper(name, {"PATH": ""}, platform) is None
+    assert yp._helper_search_dirs(relative_only) == [str(helper_env.scripts)]
+
+
+def test_helpers_are_found_in_absolute_path_entries_and_the_scripts_folder(yp, helper_env):
+    tools = helper_env.tmp / "tools"
+    deno = make_exe(tools / "deno")
+    env = {"PATH": os.pathsep.join([".", str(helper_env.tmp / "gibt-es-nicht"), f'"{tools}"'])}
+    assert yp.find_helper("deno", env, "linux") == str(deno)
+    assert yp.find_helper("ffmpeg", env, "linux") is None
+    # pip installiert "deno" in den Skriptordner der Python-Umgebung - der hat Vorrang vor PATH
+    venv_deno = make_exe(helper_env.scripts / "deno")
+    assert yp.find_helper("deno", env, "linux") == str(venv_deno)
+    # Nicht ausführbare Dateien und Ordner zählen nicht
+    venv_deno.chmod(0o644)
+    (tools / "ffmpeg").mkdir()
+    assert yp.find_helper("deno", env, "linux") == str(deno)
+    assert yp.find_helper("ffmpeg", env, "linux") is None
+
+
+def test_windows_helpers_must_be_real_programs(yp, helper_env):
+    tools = helper_env.tmp / "tools"
+    for name in ("deno", "deno.bat", "deno.cmd", "deno.ps1"):
+        make_exe(tools / name)
+    env = {"PATH": str(tools)}
+    assert yp.find_helper("deno", env, "win32") is None       # .bat/.cmd liefen über cmd.exe
+    exe = make_exe(tools / "deno.exe")
+    assert yp.find_helper("deno", env, "win32") == str(exe)
+
+
+def test_frozen_build_looks_in_its_program_folder_first(yp, helper_env, monkeypatch):
+    program = helper_env.tmp / "YPlayer-portable"
+    ffmpeg = make_exe(program / "ffmpeg")
+    make_exe(helper_env.tmp / "tools" / "ffmpeg")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(program / "YPlayer"))
+    assert yp.find_helper("ffmpeg", {"PATH": str(helper_env.tmp / "tools")}, "linux") == str(ffmpeg)
+
+
+def test_helper_options_are_resolved_once_and_passed_as_absolute_paths(yp, helper_env, monkeypatch):
+    tools = helper_env.tmp / "tools"
+    deno, ffmpeg = make_exe(tools / "deno"), make_exe(tools / "ffmpeg")
+    make_exe(tools / "ffprobe")
+    monkeypatch.setenv("PATH", str(tools))
+    lookups = []
+    real = yp.find_helper
+    monkeypatch.setattr(yp, "find_helper", lambda name, *a: lookups.append(name) or real(name, *a))
+
+    opts = yp.ytdlp_helper_options()
+    assert opts == {"js_runtimes": {"deno": {"path": str(deno)}}, "ffmpeg_location": str(ffmpeg)}
+    opts["js_runtimes"]["deno"]["path"] = "verbogen"          # yt-dlp darf seine Kopie verändern
+    assert yp.ytdlp_helper_options()["js_runtimes"] == {"deno": {"path": str(deno)}}
+    assert lookups == ["deno", "ffmpeg"]
+
+    # Die echte yt-dlp-Klasse übernimmt genau diese Pfade
+    with yp.yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, **yp.ytdlp_helper_options()}) as ydl:
+        assert ydl._js_runtimes["deno"]._path == str(deno)
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        assert FFmpegPostProcessor(ydl)._paths == {"ffmpeg": str(ffmpeg), "ffprobe": str(tools / "ffprobe")}
+
+
+def test_missing_helpers_never_fall_back_to_bare_names(yp, helper_env, monkeypatch):
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(helper_env.tmp / "leer")]))
+    opts = yp.ytdlp_helper_options()
+    assert opts["js_runtimes"] == {}
+    assert os.path.isabs(opts["ffmpeg_location"]) and not os.path.exists(opts["ffmpeg_location"])
+    with yp.yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, **opts}) as ydl:
+        assert ydl._js_runtimes == {}
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        assert FFmpegPostProcessor(ydl)._paths == {}        # weder "ffmpeg" noch "ffprobe" als bloßer Name
+
+
+def test_windows_start_leaves_the_working_directory(yp, helper_env, monkeypatch, tmp_path):
+    data = tmp_path / "appdata" / "YPlayer"
+    data.mkdir(parents=True)
+    monkeypatch.setattr(yp, "DATA_DIR", data)
+    # Andere Plattformen: nichts ändert sich
+    assert yp._leave_untrusted_cwd("linux") is None
+    assert os.path.realpath(os.getcwd()) == os.path.realpath(helper_env.cwd)
+    assert yp._leave_untrusted_cwd("win32") == str(data)
+    assert os.path.realpath(os.getcwd()) == os.path.realpath(data)
+    # Datenverzeichnis nicht erreichbar: Ordner des Programms
+    os.chdir(helper_env.cwd)
+    monkeypatch.setattr(yp, "DATA_DIR", tmp_path / "gibt-es-nicht")
+    assert yp._leave_untrusted_cwd("win32") == os.path.dirname(os.path.abspath(sys.executable))
+    assert os.path.realpath(os.getcwd()) != os.path.realpath(helper_env.cwd)
+
+
+def test_main_leaves_the_working_directory_before_anything_else(yp, monkeypatch):
+    order = []
+    monkeypatch.setattr(yp, "_leave_untrusted_cwd", lambda: order.append("cwd"))
+
+    def stop(*args, **kwargs):
+        order.append("logging")
+        raise RuntimeError("genug gesehen")
+
+    monkeypatch.setattr(yp, "debug_logging_requested", stop)
+    with pytest.raises(RuntimeError):
+        yp.main()
+    assert order == ["cwd", "logging"]

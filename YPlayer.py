@@ -251,6 +251,7 @@ import struct
 import uuid
 import threading
 import subprocess
+import sysconfig
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -314,6 +315,118 @@ _disable_ytdlp_plugins()
 # selbst wenn doch einmal eine fremde Adresse bei yt-dlp ankäme.
 YTDLP_EXTRACTORS_VIDEO = ("youtube",)                       # https://www.youtube.com/watch?v=<id>
 YTDLP_EXTRACTORS_SEARCH = ("youtube", "youtube:search")     # zusätzlich "ytsearchN:<Text>"
+
+
+# -----------------------------------------------------------------------------
+# Hilfsprogramme von yt-dlp (deno, ffmpeg/ffprobe)
+#
+# yt-dlp startet sie von sich aus über ihren bloßen Namen. Unter Windows sucht es
+# "deno" dabei ausdrücklich auch im aktuellen Arbeitsverzeichnis (yt_dlp/utils/
+# _jsruntime.py: _find_exe, samt .bat/.cmd), und Windows selbst löst "ffmpeg" ebenfalls
+# zuerst über das Arbeitsverzeichnis auf. Eine dort abgelegte deno.exe/ffmpeg.exe -
+# etwa im Download-Ordner, aus dem der portable Build gestartet wird - liefe beim
+# ersten Titel. Deshalb sucht YPlayer die Programme selbst (nie im Arbeitsverzeichnis)
+# und übergibt yt-dlp nur absolute Pfade; zusätzlich verlässt main() unter Windows
+# das Arbeitsverzeichnis (siehe _leave_untrusted_cwd).
+# -----------------------------------------------------------------------------
+# Unter Windows nur echte Programme - keine .bat/.cmd, die über cmd.exe liefen
+_HELPER_EXTENSIONS_WINDOWS = (".exe", ".com")
+# ffmpeg nicht gefunden: yt-dlp bekommt einen Ort, den es nicht geben kann (unterhalb
+# einer Datei), und arbeitet dann ohne ffmpeg, statt den bloßen Namen zu starten.
+_NO_FFMPEG_LOCATION = os.path.join(os.path.abspath(__file__), "ffmpeg-nicht-gefunden")
+_HELPER_OPTIONS_LOCK = threading.Lock()
+_HELPER_OPTIONS: dict[str, Any] | None = None
+
+
+def _helper_search_dirs(environ=None):
+    """Ordner für Hilfsprogramme: Programmordner (gepackter Build), Skriptordner der
+    Python-Umgebung (dorthin installiert pip "deno") und die absoluten Einträge von PATH.
+
+    Relative PATH-Einträge ("", ".", "bin") hängen vom Arbeitsverzeichnis ab und entfallen.
+    """
+    environ = os.environ if environ is None else environ
+    candidates: list[str | None] = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+    try:
+        candidates.append(sysconfig.get_path("scripts"))
+    except Exception:
+        pass
+    for entry in str(environ.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        # Unter Windows ist auch "\\tools" (ohne Laufwerk) vom aktuellen Laufwerk abhängig
+        if entry and os.path.isabs(entry) and (os.name != "nt" or os.path.splitdrive(entry)[0]):
+            candidates.append(entry)
+    dirs: list[str] = []
+    seen = set()
+    for directory in candidates:
+        if not directory or not os.path.isabs(directory):
+            continue
+        key = os.path.normcase(os.path.normpath(directory))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(directory)
+    return dirs
+
+
+def find_helper(name, environ=None, platform=None):
+    """Absoluter Pfad eines Hilfsprogramms oder None - gesucht wird nie im Arbeitsverzeichnis."""
+    platform = sys.platform if platform is None else platform
+    extensions = _HELPER_EXTENSIONS_WINDOWS if platform == "win32" else ("",)
+    for directory in _helper_search_dirs(environ):
+        for extension in extensions:
+            candidate = os.path.join(directory, name + extension)
+            try:
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    return os.path.abspath(candidate)
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def ytdlp_helper_options():
+    """Optionen für jeden YoutubeDL-Aufruf: deno und ffmpeg nur über absolute, selbst ermittelte Pfade.
+
+    Die Suche läuft einmal je Programmlauf. Ohne deno gibt es keine JavaScript-Laufzeit
+    (yt-dlp weicht dann wie bisher auf den eingeschränkten Abrufweg aus), ohne ffmpeg
+    keine Nachbearbeitung - in beiden Fällen startet yt-dlp nichts über einen bloßen Namen.
+    """
+    global _HELPER_OPTIONS
+    with _HELPER_OPTIONS_LOCK:
+        if _HELPER_OPTIONS is None:
+            deno, ffmpeg = find_helper("deno"), find_helper("ffmpeg")
+            log.info("Hilfsprogramme: deno %s, ffmpeg %s",
+                     "gefunden" if deno else "nicht gefunden", "gefunden" if ffmpeg else "nicht gefunden")
+            _HELPER_OPTIONS = {
+                "js_runtimes": {"deno": {"path": deno}} if deno else {},
+                "ffmpeg_location": ffmpeg or _NO_FFMPEG_LOCATION,
+            }
+        # Kopie: yt-dlp verändert die übergebenen Wörterbücher
+        return {"js_runtimes": {k: dict(v) for k, v in _HELPER_OPTIONS["js_runtimes"].items()},
+                "ffmpeg_location": _HELPER_OPTIONS["ffmpeg_location"]}
+
+
+def _leave_untrusted_cwd(platform=None):
+    """Windows: wechselt beim Start in das Datenverzeichnis und liefert es (sonst None).
+
+    Windows sucht Programme, die über ihren bloßen Namen gestartet werden, auch im
+    aktuellen Arbeitsverzeichnis - und das ist der Ordner, aus dem YPlayer gestartet
+    wurde (Downloads, ein USB-Stick, ein entpacktes Archiv). YPlayer selbst benutzt
+    keine relativen Pfade; nach dem Wechsel kann auch keine Bibliothek mehr versehentlich
+    etwas aus diesem Ordner ausführen. Unter Linux gilt das Arbeitsverzeichnis nicht als
+    Suchort, dort bleibt alles wie es ist.
+    """
+    platform = sys.platform if platform is None else platform
+    if platform != "win32":
+        return None
+    for candidate in (str(DATA_DIR), os.path.dirname(os.path.abspath(sys.executable))):
+        try:
+            os.chdir(candidate)
+            return candidate
+        except OSError as e:
+            log.warning("Arbeitsverzeichnis konnte nicht gewechselt werden: %s", type(e).__name__)
+    return None
+
 
 # -----------------------------------------------------------------------------
 # Pfade & Verzeichnisse (Plattformübergreifend Linux & Windows)
@@ -2317,6 +2430,7 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
             # die Größe ist in jedem Fall durch AUDIO_MAX_FILE_BYTES gedeckelt.
             "format": "bestaudio/best",
             "allowed_extractors": list(YTDLP_EXTRACTORS_VIDEO),
+            **ytdlp_helper_options(),
             "match_filter": match_filter,
             "max_filesize": AUDIO_MAX_FILE_BYTES,
             "outtmpl": str(CACHE_AUDIO / f"{track_id}.%(ext)s"),
@@ -3233,6 +3347,7 @@ class SearchWorker(_WorkerThread):
             "noplaylist": True,
             "socket_timeout": SEARCH_SOCKET_TIMEOUT,
             "allowed_extractors": list(YTDLP_EXTRACTORS_SEARCH),
+            **ytdlp_helper_options(),
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(target, download=False)
@@ -8300,6 +8415,7 @@ class YPlayerWindow(QMainWindow):
 # Main Entry Point
 # -----------------------------------------------------------------------------
 def main():
+    _leave_untrusted_cwd()
     # Diagnoseprotokoll zuerst: auch ein Fehler beim Aufbau der Oberfläche soll darin landen
     debug = debug_logging_requested()
     setup_logging(debug=debug, qt_messages=True)
