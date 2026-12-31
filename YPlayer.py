@@ -5006,12 +5006,35 @@ class YPlayerWindow(QMainWindow):
         token = self._worker_tokens.get(attr, 0) + 1
         self._worker_tokens[attr] = token
         setattr(self, attr, worker)
-        worker.finished.connect(
-            lambda *args, a=attr, t=token, cb=on_result: self._deliver_worker_signal(a, t, cb, *args))
+        # Signale gehen an gebundene Methoden des Fensters und werden über self.sender()
+        # zugeordnet. Lambdas/functools.partial als Slots für Signale aus anderen Threads
+        # sind riskant: räumt der Garbage Collector den Worker ab, während noch ein Signal
+        # in der Event-Queue liegt, ruft PyQt ein bereits freigegebenes Objekt auf (Absturz).
+        routes = self._worker_route_map()
+        for old in [w for w in routes if w is not worker and not self._worker_running(w)
+                    and getattr(self, routes[w][0], None) is not w]:
+            del routes[old]
+        routes[worker] = (attr, token, on_result, on_error)
+        worker.finished.connect(self._on_worker_result_signal)
         if on_error is not None:
-            worker.error.connect(
-                lambda *args, a=attr, t=token, cb=on_error: self._deliver_worker_signal(a, t, cb, *args))
+            worker.error.connect(self._on_worker_error_signal)
         worker.start()
+
+    def _worker_route_map(self):
+        routes = self.__dict__.get("_worker_routes")
+        if routes is None:
+            routes = self._worker_routes = {}
+        return routes
+
+    def _on_worker_result_signal(self, *args):
+        route = self._worker_route_map().get(self.sender())
+        if route is not None:
+            self._deliver_worker_signal(route[0], route[1], route[2], *args)
+
+    def _on_worker_error_signal(self, *args):
+        route = self._worker_route_map().get(self.sender())
+        if route is not None and route[3] is not None:
+            self._deliver_worker_signal(route[0], route[1], route[3], *args)
 
     def _deliver_worker_signal(self, attr, token, handler, *args):
         if self._worker_tokens.get(attr) != token:
@@ -5566,11 +5589,11 @@ class YPlayerWindow(QMainWindow):
         # Die Signale tragen eine beim Verbinden festgelegte Nummer. self.sender() taugt
         # nicht zur Zuordnung: es ist None, sobald der Worker bereits zerstört wurde.
         token = self._download_seq = getattr(self, "_download_seq", 0) + 1
-        # Bewusst Lambdas statt functools.partial: PyQt hält partial-Objekte nicht zuverlässig
-        # am Leben (Absturz in partial_vectorcall unter Python 3.10).
-        worker.ready.connect(lambda track, path, t=token: self._on_download_ready(t, track, path))
-        worker.error.connect(lambda err, t=token: self._on_download_error(t, err))
-        worker.finished.connect(lambda t=token: self._on_download_finished(t))
+        # Gebundene Methoden statt Lambdas/partial (siehe _start_worker): die Zuordnung
+        # zur Download-Nummer erfolgt über self.sender().
+        worker.ready.connect(self._on_download_ready_signal)
+        worker.error.connect(self._on_download_error_signal)
+        worker.finished.connect(self._on_download_finished_signal)
         self._download_refs[token] = worker
         self.download_worker = worker
         self._download_token = token
@@ -5629,6 +5652,27 @@ class YPlayerWindow(QMainWindow):
         if token is None or current is None or self.download_worker is None:
             return False
         return token == current
+
+    def _download_signal_token(self):
+        # Nummer des sendenden Workers; None, wenn er unbekannt oder bereits zerstört ist
+        sender = self.sender()
+        if sender is None:
+            return None
+        for token, worker in self._download_refs.items():
+            if worker is sender:
+                return token
+        return None
+
+    def _on_download_ready_signal(self, track, local_audio_path):
+        self._on_download_ready(self._download_signal_token(), track, local_audio_path)
+
+    def _on_download_error_signal(self, err):
+        self._on_download_error(self._download_signal_token(), err)
+
+    def _on_download_finished_signal(self):
+        token = self._download_signal_token()
+        if token is not None:
+            self._on_download_finished(token)
 
     def _on_download_ready(self, token, track, local_audio_path):
         if not self._is_current_download(token):
