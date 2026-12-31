@@ -952,7 +952,7 @@ def test_audio_prune_behaviour_is_unchanged(yp, audio_dir, monkeypatch):
 
 
 def test_used_thumbnail_counts_as_fresh(yp, qapp, thumbs, opener, png):
-    path = thumbs / f"{VID}.jpg"
+    path = yp.thumb_cache_path("track", VID, GOOD_URL)
     path.write_bytes(png)
     stamp = time.time() - 3 * 86400
     os.utime(path, (stamp, stamp))

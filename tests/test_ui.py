@@ -578,9 +578,15 @@ def test_loaded_thumbnail_reaches_all_waiting_rows(yp, window, no_thumb_pool):
 
     window.on_thumb_loaded(track["id"], png_bytes())
 
-    for lw in (window.list_search, window.list_hist, window.list_playlists):
+    for lw in (window.list_search, window.list_hist):
         row = lw.itemWidget(lw.item(0))
         assert not row.thumb_label.pixmap().isNull()
+    # Eine Playlist mit derselben ID teilt sich den Namensraum nicht mit dem Titel ...
+    playlist_row = window.list_playlists.itemWidget(window.list_playlists.item(0))
+    assert playlist_row.thumb_label.pixmap().isNull()
+    # ... sie erhält ihr eigenes Bild
+    window.on_thumb_loaded(f"playlist:{track['id']}", png_bytes())
+    assert not playlist_row.thumb_label.pixmap().isNull()
     assert not window.current_thumb.pixmap().isNull()
     assert track["id"] not in window._thumb_waiters
 

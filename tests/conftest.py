@@ -103,6 +103,14 @@ def _no_blocking_dialogs(yp, monkeypatch):
     monkeypatch.setattr(yp.QMessageBox, "exec", unexpected_dialog)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_thumb_budget(yp):
+    """Die Zähler des Thumbnail-Caches gelten je Programmlauf - hier je Test."""
+    yp._THUMB_BUDGET.reset()
+    yield
+    yp._THUMB_BUDGET.reset()
+
+
 def close_window(win):
     """Schließt ein Testfenster genau einmal (Tests schließen es teils schon selbst)."""
     if not getattr(win, "_closing", False):

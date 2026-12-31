@@ -142,6 +142,7 @@ _handle_version_flag()
 _reexec_in_venv()
 
 import atexit
+import hashlib
 import json
 import ctypes
 import importlib.util
@@ -2431,6 +2432,11 @@ IMAGE_HOST_SUFFIXES = ("ytimg.com", "ggpht.com", "googleusercontent.com", "youtu
 DISCORD_AVATAR_HOSTS = ("cdn.discordapp.com",)
 THUMB_CACHE_MAX_BYTES = 200 * 1024 * 1024   # Obergrenze des Thumbnail-Caches auf der Platte
 THUMB_PRUNE_INTERVAL = 600              # Sekunden zwischen zwei Bereinigungen des Thumbnail-Caches
+THUMB_PRUNE_TARGET = 0.8                # beim Überschreiten wird auf diesen Anteil der Obergrenze gekürzt
+THUMB_WINDOW_SECONDS = 600              # Zeitfenster der Download-Begrenzung
+THUMB_WINDOW_MAX_BYTES = THUMB_CACHE_MAX_BYTES          # so viel Bilddaten je Zeitfenster ...
+THUMB_SESSION_MAX_BYTES = 5 * THUMB_CACHE_MAX_BYTES     # ... und so viel je Programmlauf
+THUMB_KINDS = ("track", "playlist", "album")
 ERROR_MAX_LEN = 200
 
 _YOUTUBE_HOSTS = {"youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be"}
@@ -3375,12 +3381,108 @@ class GoogleSessionCheckWorker(_WorkerThread):
         self.finished.emit(rejected)
 
 
+def _dir_size(directory):
+    """Summe der Dateigrößen eines Ordners (ohne Unterordner, ohne Symlinks zu folgen)."""
+    total = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+class _ThumbCacheBudget:
+    """Hält den Thumbnail-Cache auch zwischen den regelmäßigen Bereinigungen in Grenzen.
+
+    Zwei Zähler, beide threadsicher (die Lader laufen in einem Thread-Pool):
+      - geschriebene Bytes auf der Platte: überschreitet die laufende Summe
+        THUMB_CACHE_MAX_BYTES, wird sofort - im Lader-Thread, nie im UI-Thread -
+        mit prune_thumb_cache auf THUMB_PRUNE_TARGET der Obergrenze gekürzt. Der
+        Ordner wird dafür nur beim ersten Schreiben und nach einer Bereinigung
+        durchgezählt, sonst wird bloß addiert.
+      - geladene Bytes aus dem Netz: höchstens THUMB_WINDOW_MAX_BYTES je
+        THUMB_WINDOW_SECONDS und THUMB_SESSION_MAX_BYTES je Programmlauf. Danach
+        werden keine weiteren Bilder geladen (bereits gecachte erscheinen weiter).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._prune_lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._disk_total = None         # None = unbekannt, wird beim nächsten Schreiben gezählt
+            self._session_bytes = 0
+            self._window_start = None
+            self._window_bytes = 0
+
+    def allow_download(self):
+        now = time.monotonic()
+        with self._lock:
+            if self._session_bytes >= THUMB_SESSION_MAX_BYTES:
+                return False
+            if self._window_start is None or now - self._window_start >= THUMB_WINDOW_SECONDS:
+                self._window_start = now
+                self._window_bytes = 0
+            return self._window_bytes < THUMB_WINDOW_MAX_BYTES
+
+    def note_download(self, size):
+        with self._lock:
+            self._session_bytes += size
+            self._window_bytes += size
+
+    def note_write(self, size):
+        """Nach jedem geschriebenen Bild aufrufen; bereinigt, sobald die Obergrenze überschritten ist."""
+        with self._lock:
+            if self._disk_total is None:
+                self._disk_total = _dir_size(CACHE_THUMBS)     # enthält die neue Datei bereits
+            else:
+                self._disk_total += size
+            over = self._disk_total > THUMB_CACHE_MAX_BYTES
+        # Nur eine Bereinigung gleichzeitig; die anderen Lader warten nicht darauf
+        if not over or not self._prune_lock.acquire(blocking=False):
+            return False
+        try:
+            prune_thumb_cache(int(THUMB_CACHE_MAX_BYTES * THUMB_PRUNE_TARGET))
+        except Exception as e:
+            log.warning("Bereinigung des Thumbnail-Caches fehlgeschlagen: %s", log_exc(e))
+        finally:
+            with self._lock:
+                self._disk_total = None
+            self._prune_lock.release()
+        return True
+
+
+_THUMB_BUDGET = _ThumbCacheBudget()
+
+
+def thumb_cache_path(kind, item_id, url):
+    """Cache-Datei eines Vorschaubilds: Art + ID + Kurz-Hash der (geprüften) Bildadresse.
+
+    Titel, Playlists und Alben teilen sich so keinen Namensraum mehr, und unter
+    derselben ID kann nicht das Bild einer anderen Adresse liegen bleiben. Dateien
+    nach dem alten Schema "<id>.jpg" werden nicht mehr gelesen und altern heraus.
+    """
+    if kind not in THUMB_KINDS:
+        kind = THUMB_KINDS[0]
+    digest = hashlib.sha256(_normalize_image_url(url).encode("utf-8")).hexdigest()[:12]
+    return CACHE_THUMBS / f"{kind}_{_cache_file_stem(item_id)}_{digest}.jpg"
+
+
 class ThumbnailLoader(QRunnable):
-    def __init__(self, url, track_id, callback):
+    def __init__(self, url, track_id, callback, kind="track"):
         super().__init__()
         self.url = url
         self.track_id = track_id
         self.callback = callback
+        self.kind = kind
 
     def run(self):
         # Keine Ausnahme darf den Threadpool-Thread verlassen (PyQt bricht sonst ab)
@@ -3393,7 +3495,7 @@ class ThumbnailLoader(QRunnable):
     def _load(self):
         if not self.track_id or not isinstance(self.track_id, str):
             return
-        cache_file = CACHE_THUMBS / f"{_cache_file_stem(self.track_id)}.jpg"
+        cache_file = thumb_cache_path(self.kind, self.track_id, self.url)
 
         data = _read_cached_image(cache_file)
         if data is not None:
@@ -3404,10 +3506,12 @@ class ThumbnailLoader(QRunnable):
                     os.utime(cache_file, None)
             except OSError:
                 pass
-        else:
+        elif _THUMB_BUDGET.allow_download():
             data = _fetch_image_bytes(self.url, timeout=4)
             if data:
-                _write_bytes_atomic(cache_file, data)
+                _THUMB_BUDGET.note_download(len(data))
+                if _write_bytes_atomic(cache_file, data):
+                    _THUMB_BUDGET.note_write(len(data))
 
         if data:
             self.callback(self.track_id, data)
@@ -6930,7 +7034,7 @@ class YPlayerWindow(QMainWindow):
 
             self.list_playlists.addItem(item)
             self.list_playlists.setItemWidget(item, row)
-            self.request_thumbnail(track_repr, row)
+            self.request_thumbnail(track_repr, row, kind="playlist")
 
     def on_playlist_item_clicked(self, item):
         row = self.list_playlists.row(item)
@@ -7025,7 +7129,7 @@ class YPlayerWindow(QMainWindow):
 
             self.list_albums.addItem(item)
             self.list_albums.setItemWidget(item, row)
-            self.request_thumbnail(track_repr, row)
+            self.request_thumbnail(track_repr, row, kind="album")
 
     def on_album_item_clicked(self, item):
         row = self.list_albums.row(item)
@@ -7191,12 +7295,15 @@ class YPlayerWindow(QMainWindow):
             QTimer.singleShot(
                 0, lambda lw=list_widget, tr=tracks, q=is_queue, g=gen, e=end: self._populate_rows(lw, tr, q, g, e))
 
-    def request_thumbnail(self, track, row_widget):
+    def request_thumbnail(self, track, row_widget, kind="track"):
         import weakref
 
-        t_id = track.get("id") if isinstance(track, dict) else None
-        if not isinstance(t_id, str) or not t_id:
+        item_id = track.get("id") if isinstance(track, dict) else None
+        if not isinstance(item_id, str) or not item_id:
             return
+        # Schlüssel der Bilder im Speicher: Titel unter ihrer Video-ID (so findet sie auch
+        # die Wiedergabeleiste), Playlists und Alben in einem eigenen Namensraum.
+        t_id = item_id if kind == "track" else f"{kind}:{item_id}"
         if t_id in self.cached_pixmaps:
             # Als "zuletzt benutzt" markieren (LRU)
             pix = self.cached_pixmaps.pop(t_id)
@@ -7226,7 +7333,7 @@ class YPlayerWindow(QMainWindow):
         max_edge = self.THUMB_MAX_EDGE
         image_signal = self.thumb_image_signal
 
-        def on_done(tid, bytes_data):
+        def on_done(_item_id, bytes_data, tid=t_id):
             # Läuft im Pool-Thread: Dekodieren & Verkleinern blockiert so nicht die UI.
             # _decode_image prüft Format/Abmessungen und dekodiert direkt in Zielgröße.
             img = _decode_image(bytes_data, max_edge=max_edge)
@@ -7237,7 +7344,7 @@ class YPlayerWindow(QMainWindow):
             except RuntimeError:
                 pass  # Fenster wurde inzwischen geschlossen
 
-        task = ThumbnailLoader(url, t_id, on_done)
+        task = ThumbnailLoader(url, item_id, on_done, kind)
         self.thumb_pool.start(task)
 
     def on_thumb_loaded(self, t_id, bytes_data):

@@ -745,8 +745,9 @@ def run_loader(yp, url, track_id):
 def test_thumbnail_download_and_cache(yp, thumbs, urlopen, png):
     urlopen.response = FakeResponse(png)
     assert run_loader(yp, "https://i.ytimg.com/vi/x/hq.jpg", VID) == [(VID, png)]
-    assert [p.name for p in thumbs.iterdir()] == [f"{VID}.jpg"]
-    assert (thumbs / f"{VID}.jpg").read_bytes() == png
+    cache_file = yp.thumb_cache_path("track", VID, "https://i.ytimg.com/vi/x/hq.jpg")
+    assert [p.name for p in thumbs.iterdir()] == [cache_file.name]
+    assert cache_file.read_bytes() == png
 
     # Zweiter Aufruf kommt aus dem Cache
     urlopen.calls.clear()
@@ -800,14 +801,15 @@ def test_thumbnail_truncated_download_is_not_cached(yp, thumbs, urlopen, png):
 
 @pytest.mark.parametrize("cached", [b"", b"kein bild", b"\xff\xd8\xff"])
 def test_thumbnail_corrupt_cache_is_redownloaded(yp, thumbs, urlopen, png, cached):
-    (thumbs / f"{VID}.jpg").write_bytes(cached)
+    cache_file = yp.thumb_cache_path("track", VID, "https://i.ytimg.com/y.jpg")
+    cache_file.write_bytes(cached)
     urlopen.response = FakeResponse(png)
     assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == [(VID, png)]
-    assert (thumbs / f"{VID}.jpg").read_bytes() == png
+    assert cache_file.read_bytes() == png
 
 
 def test_thumbnail_corrupt_cache_and_failed_download(yp, thumbs, urlopen):
-    (thumbs / f"{VID}.jpg").write_bytes(b"")
+    yp.thumb_cache_path("track", VID, "https://i.ytimg.com/y.jpg").write_bytes(b"")
     urlopen.exc = OSError("offline")
     assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == []
 

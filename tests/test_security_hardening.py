@@ -865,3 +865,154 @@ def test_identity_change_needs_an_explicit_login(yp, qapp, discord_window):
     assert json.loads(yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8"))["id"] == OTHER["id"]
     assert win.enabled_states[-1] is True
     assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"
+
+
+# -----------------------------------------------------------------------------
+# Befund 7 und 8: Thumbnail-Cache - Obergrenze sofort, Download-Budget, eindeutige Schlüssel
+# -----------------------------------------------------------------------------
+def make_png(width=8, height=8, colour=0x336699):
+    from PyQt6.QtCore import QBuffer, QIODevice
+    from PyQt6.QtGui import QImage
+
+    img = QImage(width, height, QImage.Format.Format_RGB32)
+    img.fill(colour)
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    return bytes(buf.data())
+
+
+@pytest.fixture
+def thumb_dir(yp, qapp, tmp_path, monkeypatch):
+    d = tmp_path / "thumbs"
+    d.mkdir()
+    monkeypatch.setattr(yp, "CACHE_THUMBS", d)
+    return d
+
+
+@pytest.fixture
+def fake_fetch(yp, monkeypatch):
+    """Ersetzt den Netzabruf: jede Adresse liefert ein gültiges Bild mit etwas Füllmaterial."""
+    calls = []
+    png = make_png()
+
+    def fetch(url, *args, **kwargs):
+        calls.append(url)
+        return png
+
+    monkeypatch.setattr(yp, "_fetch_image_bytes", fetch)
+    return type("Fetch", (), {"calls": calls, "png": png})
+
+
+def load_thumb(yp, url, item_id, kind="track"):
+    got = []
+    yp.ThumbnailLoader(url, item_id, lambda tid, data: got.append(data), kind).run()
+    return got
+
+
+def test_thumb_cache_is_pruned_as_soon_as_the_cap_is_crossed(yp, thumb_dir, fake_fetch, monkeypatch):
+    size = len(fake_fetch.png)
+    monkeypatch.setattr(yp, "THUMB_CACHE_MAX_BYTES", size * 10)
+    avatar = thumb_dir / "google_avatar_x.png"
+    avatar.write_bytes(fake_fetch.png)
+    peak = 0
+    for i in range(200):
+        assert load_thumb(yp, f"https://i.ytimg.com/vi/{i}/hq.jpg", f"vid{i:08d}") == [fake_fetch.png]
+        peak = max(peak, yp._dir_size(thumb_dir))
+    # Vor der Korrektur wuchs der Ordner hier ungebremst (bereinigt wurde nur beim Abspielen)
+    assert peak <= size * 11
+    assert yp._dir_size(thumb_dir) <= size * 10
+    assert avatar.exists()                      # Profilbilder bleiben
+    assert len(fake_fetch.calls) == 200
+
+
+def test_thumb_budget_counts_the_directory_only_when_needed(yp, thumb_dir, fake_fetch, monkeypatch):
+    scans = []
+    real = yp._dir_size
+    monkeypatch.setattr(yp, "_dir_size", lambda d: scans.append(d) or real(d))
+    for i in range(50):
+        load_thumb(yp, f"https://i.ytimg.com/vi/{i}/hq.jpg", f"vid{i:08d}")
+    assert len(scans) == 1
+
+
+def test_thumb_prune_runs_in_the_loader_thread_not_the_ui_thread(yp, thumb_dir, fake_fetch, monkeypatch):
+    import threading
+
+    from PyQt6.QtCore import QThreadPool
+
+    monkeypatch.setattr(yp, "THUMB_CACHE_MAX_BYTES", 1)
+    threads = []
+    real = yp.prune_thumb_cache
+    monkeypatch.setattr(yp, "prune_thumb_cache", lambda *a: threads.append(threading.current_thread()) or real(*a))
+    pool = QThreadPool()
+    pool.start(yp.ThumbnailLoader("https://i.ytimg.com/a.jpg", VID, lambda tid, data: None))
+    assert pool.waitForDone(5000)
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_thumb_download_budget_per_window_and_session(yp, thumb_dir, fake_fetch, monkeypatch):
+    size = len(fake_fetch.png)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(yp.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(yp, "THUMB_WINDOW_MAX_BYTES", size * 3)
+    monkeypatch.setattr(yp, "THUMB_SESSION_MAX_BYTES", size * 5)
+
+    def burst(start, count):
+        return sum(len(load_thumb(yp, f"https://i.ytimg.com/vi/{i}/hq.jpg", f"vid{i:08d}"))
+                   for i in range(start, start + count))
+
+    assert burst(0, 10) == 3 and len(fake_fetch.calls) == 3         # Fenster ausgeschöpft
+    # Bereits gecachte Bilder erscheinen weiterhin
+    assert load_thumb(yp, "https://i.ytimg.com/vi/0/hq.jpg", "vid00000000") == [fake_fetch.png]
+    clock["now"] += yp.THUMB_WINDOW_SECONDS + 1
+    assert burst(10, 10) == 2 and len(fake_fetch.calls) == 5        # Budget des Programmlaufs erreicht
+    clock["now"] += 10 * yp.THUMB_WINDOW_SECONDS
+    assert burst(20, 10) == 0 and len(fake_fetch.calls) == 5
+
+
+def test_thumb_cache_key_contains_kind_and_url_hash(yp, thumb_dir, fake_fetch):
+    url_a, url_b = "https://i.ytimg.com/vi/a/hq.jpg", "https://i.ytimg.com/vi/b/hq.jpg"
+    paths = {
+        yp.thumb_cache_path("track", VID, url_a), yp.thumb_cache_path("track", VID, url_b),
+        yp.thumb_cache_path("playlist", VID, url_a), yp.thumb_cache_path("album", VID, url_a),
+    }
+    assert len(paths) == 4
+    assert all(p.parent == thumb_dir and p.name.startswith(("track_", "playlist_", "album_")) for p in paths)
+    # Gleichwertige Schreibweisen derselben Adresse teilen sich eine Datei; Unbekanntes zählt als Titel
+    assert yp.thumb_cache_path("track", VID, "  " + url_a + " ") == yp.thumb_cache_path("track", VID, url_a)
+    assert yp.thumb_cache_path("../x", VID, url_a) == yp.thumb_cache_path("track", VID, url_a)
+    # IDs mit Pfadzeichen bleiben im Cache-Ordner; Profilbild-Namen sind nicht erreichbar
+    hostile = yp.thumb_cache_path("playlist", "../../google_avatar_x", url_a)
+    assert hostile.parent == thumb_dir and not hostile.name.startswith(("google_avatar_", "discord_avatar_"))
+
+
+def test_first_image_no_longer_wins_for_other_urls_or_kinds(yp, thumb_dir, monkeypatch):
+    images = {"https://i.ytimg.com/vi/a/hq.jpg": make_png(colour=0x111111),
+              "https://i.ytimg.com/vi/b/hq.jpg": make_png(colour=0xeeeeee)}
+    monkeypatch.setattr(yp, "_fetch_image_bytes", lambda url, *a, **k: images[url])
+    url_a, url_b = images
+    first = load_thumb(yp, url_a, VID)
+    assert first == [images[url_a]]
+    # Vor der Korrektur lieferten beide Aufrufe das zuerst gecachte Bild
+    assert load_thumb(yp, url_b, VID) == [images[url_b]]
+    assert load_thumb(yp, url_b, VID, kind="playlist") == [images[url_b]]
+    assert load_thumb(yp, url_a, VID) == [images[url_a]]
+    assert len(list(thumb_dir.iterdir())) == 3
+    # Eine Datei nach altem Schema wird nicht mehr gelesen
+    (thumb_dir / f"{VID}.jpg").write_bytes(make_png(colour=0xff0000))
+    assert load_thumb(yp, url_a, VID) == [images[url_a]]
+
+
+def test_playlist_and_track_thumbnails_use_separate_memory_keys(yp, qapp, window, monkeypatch):
+    tasks = []
+    monkeypatch.setattr(window.thumb_pool, "start", lambda task, *a: tasks.append(task), raising=False)
+    row = yp.TrackRowWidget({"id": VID, "title": "t"})
+    window.request_thumbnail({"id": VID, "thumbnail": "https://i.ytimg.com/a.jpg"}, row)
+    window.request_thumbnail({"id": VID, "thumbnail": "https://i.ytimg.com/b.jpg"}, row, kind="playlist")
+    window.request_thumbnail({"id": VID, "thumbnail": "https://i.ytimg.com/c.jpg"}, row, kind="album")
+    assert [(t.kind, t.track_id) for t in tasks] == [("track", VID), ("playlist", VID), ("album", VID)]
+    assert set(window._thumb_waiters) == {VID, f"playlist:{VID}", f"album:{VID}"}
+    from PyQt6.QtGui import QImage
+    img = QImage(4, 4, QImage.Format.Format_RGB32)
+    window._apply_thumbnail(f"playlist:{VID}", img)
+    assert set(window.cached_pixmaps) == {f"playlist:{VID}"}
