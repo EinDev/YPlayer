@@ -157,7 +157,7 @@ DISCORD_SESSION_FILE = DATA_DIR / "discord_session.json"
 PRIVATE_FILES = (SESSION_FILE, SESSION_FILE.with_suffix(".bin"), GOOGLE_ACCOUNT_FILE, DISCORD_SESSION_FILE)
 
 # Probleme beim Start (z.B. nicht beschreibbares Datenverzeichnis); main() zeigt sie an
-STARTUP_WARNINGS = []
+STARTUP_WARNINGS: list[str] = []
 
 
 def _restrict_permissions(path, mode):
@@ -399,7 +399,7 @@ def format_duration(seconds):
 
 def find_app_icon():
     """Sucht das Programmsymbol neben dem Skript bzw. in einem PyInstaller-/AppImage-Build."""
-    candidates = [os.path.dirname(os.path.abspath(__file__))]
+    candidates: list[str | None] = [os.path.dirname(os.path.abspath(__file__))]
     if getattr(sys, "frozen", False):
         # --onedir: Module liegen in _internal (sys._MEIPASS), der Windows-Installer
         # kopiert yplayer.ico aber neben die EXE; im AppImage liegt yplayer.png in $APPDIR.
@@ -663,7 +663,7 @@ _SESSION_STORE_LABELS = {
 }
 
 _session_store_last = None      # Ablage, die zuletzt erfolgreich benutzt wurde
-_session_log_seen = set()
+_session_log_seen: set[str] = set()
 _keyring_lock = threading.Lock()
 _keyring_stuck = None           # Thread eines Aufrufs, der noch auf den Schlüsselbund wartet
 
@@ -1163,9 +1163,9 @@ AUTO_SKIP_DELAY_MS = 1500
 
 # Titel-IDs, die gerade heruntergeladen werden (id -> Event, das beim Ende gesetzt wird)
 _INFLIGHT_LOCK = threading.Lock()
-_INFLIGHT_DOWNLOADS = {}
+_INFLIGHT_DOWNLOADS: dict[str, threading.Event] = {}
 # Threads, die beim Schließen noch liefen: Referenz halten, damit Qt sie nicht zerstört
-_ORPHANED_THREADS = set()
+_ORPHANED_THREADS: set[object] = set()
 
 
 class DownloadCancelled(Exception):
@@ -1521,7 +1521,7 @@ _YT_API_LOCK = threading.RLock()
 # Laufende Worker werden hier referenziert, damit ein noch laufender QThread nicht
 # vom Garbage Collector zerstört wird, wenn das Fenster sein Attribut überschreibt
 # ("QThread: Destroyed while thread is still running" -> Absturz).
-_ACTIVE_WORKERS = set()
+_ACTIVE_WORKERS: set[QThread] = set()
 
 
 def _short_error(exc):
@@ -1616,7 +1616,7 @@ def _clean_ytm_tracks(tracks):
 
 def _clean_ytm_collection(items, id_key, default_title):
     """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen."""
-    result = []
+    result: list[dict] = []
     seen = set()
     if not isinstance(items, (list, tuple)):
         return result
