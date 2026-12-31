@@ -1088,3 +1088,51 @@ def test_library_overview_batches_stop_when_the_list_is_replaced(yp, qapp, windo
         qapp.processEvents()
     assert built.count("alt") == window.POPULATE_BATCH and built.count("neu") == 1
     assert window.list_playlists.count() == 1
+
+
+# -----------------------------------------------------------------------------
+# Befund 10: Audio-Cache akzeptiert nur reguläre Mediendateien
+# -----------------------------------------------------------------------------
+@pytest.fixture
+def audio_dir(yp, tmp_path, monkeypatch):
+    d = tmp_path / "audio"
+    d.mkdir()
+    monkeypatch.setattr(yp, "CACHE_AUDIO", d)
+    return d
+
+
+@pytest.mark.parametrize("name", [
+    f"{VID}.m3u8", f"{VID}.M3U8", f"{VID}.mpd", f"{VID}.desktop", f"{VID}.exe", f"{VID}.html", f"{VID}.txt",
+    f"{VID}.json", f"{VID}.webm.part", f"{VID}.webm.ytdl", f"{VID}.part", f"{VID}..", f"{VID}.a b",
+    f"{VID}x.mp3", f"{VID}.concat", f"{VID}.ffconcat", f"{VID}.sdp", f"{VID}.pls", f"{VID}.jpg",
+])
+def test_audio_cache_ignores_non_media_files(yp, audio_dir, name):
+    (audio_dir / name).write_bytes(b"x" * 10)
+    assert yp.get_cached_audio_path(VID) is None
+
+
+@pytest.mark.parametrize("ext", ["webm", "m4a", "mp4", "opus", "ogg", "mp3", "MP3", "WebM", "flac", "3gp"])
+def test_audio_cache_accepts_media_extensions(yp, audio_dir, ext):
+    target = audio_dir / f"{VID}.{ext}"
+    target.write_bytes(b"x" * 10)
+    assert yp.get_cached_audio_path(VID) == str(target)
+    assert yp.get_cached_audio_path(VID, min_size=11) is None
+
+
+@posix_only
+def test_audio_cache_ignores_symlinks_and_special_files(yp, audio_dir, tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("geheim\n" * 100)
+    os.utime(victim, (1, 1))
+    (audio_dir / f"{VID}.mp3").symlink_to(victim)
+    real_audio = tmp_path / "echt.webm"
+    real_audio.write_bytes(b"x" * 100)
+    (audio_dir / f"{VID}.webm").symlink_to(real_audio)      # auch ein Link auf echte Audiodaten zählt nicht
+    (audio_dir / f"{VID}.ogg").symlink_to(tmp_path / "gibt-es-nicht")
+    (audio_dir / f"{VID}.m4a").mkdir()
+    os.mkfifo(audio_dir / f"{VID}.opus")
+    assert yp.get_cached_audio_path(VID) is None
+    assert victim.stat().st_mtime == 1
+    # Eine echte Datei daneben wird weiterhin gefunden
+    (audio_dir / f"{VID}.flac").write_bytes(b"x" * 10)
+    assert yp.get_cached_audio_path(VID) == str(audio_dir / f"{VID}.flac")

@@ -2047,6 +2047,14 @@ AUDIO_MAX_FILE_BYTES = 500 * 1024 * 1024
 MIN_CACHED_AUDIO_BYTES = 100 * 1024
 # Endungen unfertiger/temporärer yt-dlp-Dateien (z.B. <id>.webm.part, <id>.webm.ytdl)
 TEMP_AUDIO_EXTENSIONS = {"part", "ytdl", "tmp", "temp"}
+# Nur Dateien mit diesen Endungen gelten als abspielbare Cache-Einträge. YouTube liefert
+# für "bestaudio/best" webm (Opus) oder m4a (AAC), im Rückfall mp4, historisch 3gp/flv;
+# die übrigen sind gängige Audio-Container, falls ein Cache von Hand befüllt wurde.
+# Bewusst nicht dabei: Wiedergabelisten und Manifeste (m3u8, mpd, ...), die FFmpeg auf
+# beliebige weitere Dateien und Adressen verweisen könnten, und alles Nicht-Mediale.
+AUDIO_CACHE_EXTENSIONS = frozenset({
+    "webm", "m4a", "mp4", "opus", "ogg", "oga", "weba", "mka", "mkv", "mp3", "aac", "flac", "wav", "3gp", "flv",
+})
 # Obergrenze des Audio-Caches (0 = unbegrenzt); überschreibbar per Einstellung "audio_cache_max_mb"
 AUDIO_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 # Nach so vielen Fehlschlägen in Folge wird nicht mehr automatisch weitergesprungen
@@ -2123,10 +2131,13 @@ def get_cached_audio_path(track_id, min_size=1):
         # Nur fertige Dateien "<id>.<ext>" akzeptieren. Unfertige Downloads heißen
         # "<id>.<ext>.part" / ".ytdl" / ".part-Frag1" und dürfen nie abgespielt werden.
         prefix, _, ext = m.name.rpartition(".")
-        if prefix != track_id or not ext.isalnum() or ext.lower() in TEMP_AUDIO_EXTENSIONS:
+        if prefix != track_id or ext.lower() not in AUDIO_CACHE_EXTENSIONS:
             continue
         try:
-            if m.is_file() and m.stat().st_size >= min_size:
+            # lstat: ein Symlink zählt nie, auch nicht auf eine echte Audiodatei - der
+            # Pfad geht an FFmpeg und bekommt per os.utime einen neuen Zeitstempel.
+            st = os.lstat(m)
+            if stat.S_ISREG(st.st_mode) and st.st_size >= min_size:
                 return str(m)
         except OSError:
             continue
