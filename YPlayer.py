@@ -1202,17 +1202,6 @@ def is_download_in_flight(track_id):
         return track_id in _INFLIGHT_DOWNLOADS
 
 
-def short_error_text(message, limit=80):
-    text = re.sub(r'\x1b\[[0-9;]*m', '', str(message)).strip()
-    text = text.splitlines()[0].strip() if text else ""
-    text = re.sub(r'^ERROR:\s*', '', text)
-    if not text:
-        return "Unbekannter Fehler"
-    if len(text) > limit:
-        text = text[:limit - 1] + "…"
-    return text
-
-
 def get_cached_audio_path(track_id, min_size=1):
     # Jede nicht leere, fertige Datei zählt: yt-dlp benennt erst nach vollständigem
     # Download von ".part" um, und unfertige Dateien filtert die Namensprüfung unten aus.
@@ -1512,13 +1501,30 @@ _YT_API_LOCK = threading.RLock()
 _ACTIVE_WORKERS = set()
 
 
-def _short_error(exc):
-    """Kurze, einzeilige Fehlermeldung für die Anzeige in einem Label."""
-    text = str(exc).strip()
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    text = lines[0] if lines else type(exc).__name__
-    if len(text) > ERROR_MAX_LEN:
-        text = text[:ERROR_MAX_LEN - 1] + "…"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_ERROR_PREFIX_RE = re.compile(r"^(?:ERROR:\s*)+")
+
+
+def _short_error(error, limit=ERROR_MAX_LEN):
+    """Kurze, einzeilige Fehlermeldung für die Anzeige in einem Label.
+
+    Nimmt eine Ausnahme oder einen Text (z. B. eine Meldung von yt-dlp) und liefert
+    die erste aussagekräftige Zeile: ohne Farbcodes und Steuerzeichen, ohne das
+    vorangestellte "ERROR:" und auf `limit` Zeichen gekürzt. Bleibt nichts übrig,
+    steht dort der Name der Ausnahme bzw. "Unbekannter Fehler".
+    """
+    text = ""
+    for line in _ANSI_ESCAPE_RE.sub("", str(error)).splitlines():
+        line = _ERROR_PREFIX_RE.sub("", _CONTROL_CHARS_RE.sub(" ", line).strip()).strip()
+        if line:
+            text = line
+            break
+    if not text:
+        text = type(error).__name__ if isinstance(error, BaseException) else "Unbekannter Fehler"
+    limit = max(1, int(limit))
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
     return text
 
 
@@ -6220,7 +6226,7 @@ class YPlayerWindow(QMainWindow):
     def _handle_track_failure(self, message):
         if self._is_closing():
             return
-        self.lbl_stream_status.setText(f"FEHLER: {short_error_text(message)}")
+        self.lbl_stream_status.setText(f"FEHLER: {_short_error(message, limit=80)}")
         self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
         # Es läuft nichts mehr: Discord nicht auf "spielt" stehen lassen
         self.update_discord_status(is_playing=False)

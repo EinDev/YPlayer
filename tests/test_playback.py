@@ -367,10 +367,11 @@ def test_small_finished_file_is_a_cache_hit(yp, fake_ydl):
     assert len(fake_ydl.calls) == 1
 
 
-def test_short_error_text(yp):
-    assert yp.short_error_text("ERROR: \x1b[0;31mkaputt\x1b[0m\nmehr") == "kaputt"
-    assert yp.short_error_text("") == "Unbekannter Fehler"
-    assert len(yp.short_error_text("x" * 500)) <= 80
+def test_stream_error_text_is_short(yp):
+    # Meldungen von yt-dlp: Farbcodes und "ERROR:" entfallen, eine Zeile, höchstens 80 Zeichen
+    assert yp._short_error("ERROR: \x1b[0;31mkaputt\x1b[0m\nmehr", limit=80) == "kaputt"
+    assert yp._short_error("", limit=80) == "Unbekannter Fehler"
+    assert len(yp._short_error("x" * 500, limit=80)) == 80
 
 
 # ---------------------------------------------------------------------------
