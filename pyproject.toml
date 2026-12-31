@@ -1,0 +1,23 @@
+# Nur Werkzeug-Konfiguration (ruff, pytest) - YPlayer ist kein installierbares
+# Paket, deshalb gibt es hier absichtlich keine [project]/[build-system]-Tabelle.
+
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+# Die Starter "YPlayer" (ohne Endung) und "YPlayer.pyw" sind ebenfalls Python.
+extend-include = ["YPlayer", "*.pyw"]
+
+[tool.ruff.lint]
+# Pragmatischer Regelsatz, der auf dem aktuellen Code ohne Massen-Umformatierung
+# sauber durchläuft:
+#   E4/E7/E9  Import-, Statement- und Syntaxfehler (pycodestyle, ohne Layout-Regeln)
+#   F         Pyflakes (undefinierte Namen, ungenutzte Importe/Variablen, ...)
+#   W         pycodestyle-Warnungen (Whitespace am Zeilenende, ...)
+#   B         flake8-bugbear (typische Fehlerquellen)
+#   PLE       Pylint-Fehlerklasse
+# Bewusst (noch) nicht aktiv: E501 (Zeilenlänge), I (Import-Sortierung),
+# UP, SIM, RUF, S, BLE - siehe Kommentar in .github/workflows/ci.yml.
+select = ["E4", "E7", "E9", "F", "W", "B", "PLE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
