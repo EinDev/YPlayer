@@ -126,6 +126,8 @@ exit /b 0
 
 :start_debug
 echo Starte YPlayer im Debug-Modus (dieses Fenster bleibt offen)...
+rem YPLAYER_DEBUG=1 entspricht "YPlayer.py --debug": ausfuehrliches Protokoll, zusaetzlich in dieser Konsole.
+set "YPLAYER_DEBUG=1"
 echo.
 "%VENV_PY%" "YPlayer.py"
 set "RC=%errorlevel%"

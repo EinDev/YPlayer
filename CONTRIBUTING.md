@@ -38,7 +38,8 @@ ruff check .            # Linting
 - Keine fest eingetragenen persönlichen Pfade (`/home/<name>/…`, `C:\Users\<name>\…`). Skripte müssen mit Leer- und Sonderzeichen in Pfaden zurechtkommen.
 - `YPlayer.bat` bleibt reines ASCII (keine Umlaute) mit CRLF-Zeilenenden; die Zeilenenden regelt `.gitattributes`.
 - Neue Abhängigkeiten gehören in `requirements.txt` (Laufzeit) bzw. `requirements-dev.txt` (Entwicklung).
-- Niemals Sitzungs- oder Nutzerdaten einchecken (`google_session.json`, `discord_session.json`, `favorites.json`, …) und sie auch nicht in Issues oder Pull Requests einfügen.
+- Niemals Sitzungs- oder Nutzerdaten einchecken (`google_session.json`, `discord_session.json`, `favorites.json`, …) und sie auch nicht in Issues oder Pull Requests einfügen. Einzige Ausnahme ist das Diagnoseprotokoll `yplayer.log` in Fehlerberichten (siehe unten).
+- Neue Protokollzeilen (`log.info(...)` usw.) nennen Video-IDs, Zähler und Fehlertypen – nie Titel, Suchanfragen, Kontonamen, Cookies oder Header. Fehlertexte von Bibliotheken laufen über `log_exc(e)`; der Schwärzungsfilter ist nur das Sicherheitsnetz dahinter.
 
 ## Commits und Pull Requests
 
@@ -50,6 +51,12 @@ ruff check .            # Linting
 
 ## Fehler melden
 
-Bitte im Issue angeben: Betriebssystem, Startart (Installer, Portable, AppImage oder Quellcode), YPlayer-Version bzw. Commit und die Fehlermeldung (unter Windows: Ausgabe von `YPlayer.bat --debug`; unter Linux: Ausgabe von `./run_yplayer.sh` im Terminal).
+Bitte im Issue angeben: Betriebssystem, Startart (Installer, Portable, AppImage oder Quellcode), YPlayer-Version bzw. Commit, die Schritte zum Nachstellen und das Diagnoseprotokoll:
+
+1. YPlayer mit ausführlichem Protokoll starten und den Fehler noch einmal auslösen – `./run_yplayer.sh --debug` (Linux), `YPlayer.bat --debug` bzw. `YPlayer.exe --debug` (Windows) oder mit der Umgebungsvariable `YPLAYER_DEBUG=1`.
+2. Die Datei `yplayer.log` aus dem Datenverzeichnis nehmen (Linux: `~/.local/share/yplayer/`, Windows: `%APPDATA%\YPlayer\`).
+3. **Die Datei kurz überfliegen** und dann anhängen oder den passenden Ausschnitt einfügen.
+
+Das Protokoll ist zum Weitergeben gedacht: Cookies, Tokens, Titel, Suchanfragen und Kontonamen werden nicht geschrieben bzw. automatisch geschwärzt (Einzelheiten in der [README](README.md#diagnoseprotokoll)). Die Schwärzung arbeitet aber mit Mustern und ist kein Beweis – deshalb der Blick vorab. Enthalten sind YouTube-Video-IDs der gespielten Titel; wer das nicht möchte, löscht die betreffenden Zeilen. Alle **anderen** Dateien des Datenverzeichnisses (`google_session.*`, `google_account.json`, `discord_session.json`, …) gehören nie in ein Issue.
 
 Sicherheitslücken bitte **nicht** öffentlich melden – siehe [SECURITY.md](SECURITY.md).
