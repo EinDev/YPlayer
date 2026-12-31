@@ -4,6 +4,8 @@ Jeder Abschnitt gehört zu einem Befund. Kein Test spricht das Netz, ein echtes
 Discord, den Schlüsselbund oder das echte Home an (siehe conftest.py).
 """
 import json
+import os
+import stat
 import time
 
 import pytest
@@ -204,3 +206,104 @@ def test_google_account_file_is_capped(yp):
     assert set(info) == {"accountName", "accountPhotoUrl"}
     assert len(info["accountName"]) <= yp.ACCOUNT_TEXT_MAX and "\n" not in info["accountName"]
     assert len(info["accountPhotoUrl"]) <= yp.TRACK_URL_MAX
+
+
+# -----------------------------------------------------------------------------
+# Befund 2: Cache-Verzeichnisse und -Dateien nur für den eigenen Benutzer
+# -----------------------------------------------------------------------------
+posix_only = pytest.mark.skipif(os.name != "posix", reason="Dateirechte gibt es nur unter POSIX")
+
+
+def mode_of(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+@pytest.fixture
+def umask_022():
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+@pytest.fixture
+def app_dirs(yp, tmp_path, monkeypatch):
+    """Eigene Daten- und Cache-Ordner für einen Test (die echten bleiben unberührt)."""
+    data, cache = tmp_path / "data", tmp_path / "cache" / "yplayer"
+    monkeypatch.setattr(yp, "DATA_DIR", data)
+    monkeypatch.setattr(yp, "CACHE_DIR", cache)
+    monkeypatch.setattr(yp, "CACHE_THUMBS", cache / "thumbs")
+    monkeypatch.setattr(yp, "CACHE_AUDIO", cache / "audio")
+    monkeypatch.setattr(yp, "PRIVATE_FILES", ())
+    monkeypatch.setattr(yp, "STARTUP_WARNINGS", [])
+    return cache
+
+
+@posix_only
+def test_cache_directories_are_created_private(yp, app_dirs, umask_022):
+    yp.ensure_app_dirs()
+    for directory in (yp.DATA_DIR, yp.CACHE_DIR, yp.CACHE_THUMBS, yp.CACHE_AUDIO):
+        assert mode_of(directory) == 0o700, directory
+    assert yp.STARTUP_WARNINGS == []
+
+
+@posix_only
+def test_existing_cache_directories_and_avatars_are_tightened(yp, app_dirs, umask_022, tmp_path):
+    for directory in (yp.CACHE_THUMBS, yp.CACHE_AUDIO):
+        directory.mkdir(parents=True)
+        directory.chmod(0o755)
+    yp.CACHE_DIR.chmod(0o755)
+    avatars = [yp.CACHE_THUMBS / "google_avatar__somehandle.png", yp.CACHE_THUMBS / "discord_avatar_42.png"]
+    for avatar in avatars:
+        avatar.write_bytes(b"x")
+        avatar.chmod(0o644)
+    # Ein untergeschobener Symlink darf nicht dazu führen, dass fremde Dateien umgestellt werden
+    outside = tmp_path / "fremd.txt"
+    outside.write_text("x")
+    outside.chmod(0o644)
+    (yp.CACHE_THUMBS / "google_avatar_link.png").symlink_to(outside)
+
+    yp.ensure_app_dirs()
+
+    for directory in (yp.CACHE_DIR, yp.CACHE_THUMBS, yp.CACHE_AUDIO):
+        assert mode_of(directory) == 0o700, directory
+    assert [mode_of(a) for a in avatars] == [0o600, 0o600]
+    assert mode_of(outside) == 0o644
+
+
+@posix_only
+def test_cache_files_written_by_the_app_are_private(yp, tmp_path, umask_022):
+    target = tmp_path / "google_avatar__somehandle.png"
+    assert yp._write_bytes_atomic(target, b"bild")
+    assert target.read_bytes() == b"bild"
+    assert mode_of(target) == 0o600
+    # Überschreiben behält die engen Rechte und hinterlässt keine temporären Dateien
+    target.chmod(0o644)
+    assert yp._write_bytes_atomic(target, b"neu")
+    assert mode_of(target) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+
+@posix_only
+def test_audio_files_written_by_ytdlp_are_private(yp, tmp_path, monkeypatch, umask_022):
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    monkeypatch.setattr(yp, "CACHE_AUDIO", audio)
+
+    class FakeYDL:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def download(self, urls):
+            with open(self.params["outtmpl"].replace("%(ext)s", "webm"), "wb") as fh:
+                fh.write(b"\0" * 2048)
+
+    monkeypatch.setattr(yp.yt_dlp, "YoutubeDL", FakeYDL)
+    path = yp.download_audio_to_cache(VID)
+    assert path == str(audio / f"{VID}.webm")
+    assert mode_of(path) == 0o600

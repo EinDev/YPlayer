@@ -32,14 +32,14 @@ YPlayer hat keinen eigenen Server; alle Daten liegen lokal im Benutzerprofil –
 | `discord_session.json` | öffentliche Discord-Profildaten (ID, Name, Avatar) – kein Passwort, kein Token | personenbezogen |
 | `favorites.json`, `history.json` | Favoriten (höchstens 2000) und Hörverlauf (letzte 100 Titel) | personenbezogen |
 | `settings.json` | Schalter für Rich Presence und Auto-Login, Browserwahl der Google-Anmeldung (Kennung, optional Profilname/-pfad), optional Cache-Größe | gering |
-| Cache `audio`, `thumbs` | heruntergeladene Audiodateien, Cover, Profilbilder | gering |
+| Cache `audio`, `thumbs` | heruntergeladene Audiodateien, Cover, Profilbilder – die Dateinamen enthalten Video-IDs (also den Hörverlauf) bzw. Konto-Kennungen | personenbezogen |
 
 Speicherorte:
 
 - Linux: Daten in `~/.local/share/yplayer`, Cache in `~/.cache/yplayer`
 - Windows: Daten in `%APPDATA%\YPlayer`, Cache in `%LOCALAPPDATA%\YPlayer\cache`
 
-Unter Linux sind das Datenverzeichnis (`0700`) und die Sitzungs- und Kontodateien (`0600`) nur für den eigenen Benutzer lesbar. Die Google-Sitzung wird zusätzlich im Schlüsselbund (Linux) bzw. per DPAPI (Windows) abgelegt, wenn das möglich ist; die übrigen Dateien werden nicht verschlüsselt.
+Unter Linux sind das Datenverzeichnis und die Cache-Ordner (`0700`) sowie die Sitzungs- und Kontodateien (`0600`) nur für den eigenen Benutzer lesbar; Ordner aus älteren Versionen werden beim Start nachgezogen. Dateien, die YPlayer oder yt-dlp in den Cache schreiben, erhalten `0600`. Die Google-Sitzung wird zusätzlich im Schlüsselbund (Linux) bzw. per DPAPI (Windows) abgelegt, wenn das möglich ist; die übrigen Dateien werden nicht verschlüsselt.
 
 ## Vertrauensgrenzen
 

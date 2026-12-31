@@ -228,9 +228,9 @@ def _restrict_permissions(path, mode):
 
 def ensure_app_dirs():
     """Legt Daten- und Cache-Verzeichnisse an, ohne bei Fehlern den Start abzubrechen."""
-    for directory in (DATA_DIR, CACHE_THUMBS, CACHE_AUDIO):
+    for directory in (DATA_DIR, CACHE_DIR, CACHE_THUMBS, CACHE_AUDIO):
         try:
-            directory.mkdir(parents=True, exist_ok=True)
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as e:
             msg = f"Verzeichnis {directory} konnte nicht angelegt werden: {e}"
             print(f"[YPlayer] {msg}", file=sys.stderr)
@@ -242,6 +242,19 @@ def ensure_app_dirs():
     for private_file in PRIVATE_FILES:
         if private_file.is_file():
             _restrict_permissions(private_file, 0o600)
+    # Auch der Cache verrät etwas über den Benutzer: die Dateinamen im Audio- und
+    # Thumbnail-Cache sind Video-IDs (also der Hörverlauf), die Profilbilder tragen
+    # Konto-Kennungen. Ordner, die ältere Versionen mit 0755 angelegt haben, werden
+    # nachgezogen; damit sind auch alle darin liegenden Dateien für andere unerreichbar.
+    for cache_dir in (CACHE_DIR, CACHE_THUMBS, CACHE_AUDIO):
+        _restrict_permissions(cache_dir, 0o700)
+    try:
+        avatars = [p for p in CACHE_THUMBS.iterdir() if p.name.startswith(("google_avatar_", "discord_avatar_"))]
+    except OSError:
+        avatars = []
+    for avatar in avatars:
+        if avatar.is_file() and not avatar.is_symlink():
+            _restrict_permissions(avatar, 0o600)
 
 
 ensure_app_dirs()
@@ -2193,6 +2206,8 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
         # daher gilt hier auch eine sehr kleine Datei als vollständig.
         path = get_cached_audio_path(track_id, min_size=1)
         if path:
+            # yt-dlp legt Dateien mit der umask des Prozesses an (meist 0644)
+            _restrict_permissions(path, 0o600)
             try:
                 if os.path.getsize(path) > AUDIO_MAX_FILE_BYTES:
                     _remove_partial_audio(track_id)
@@ -2803,10 +2818,15 @@ def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE
 
 
 def _write_bytes_atomic(path, data):
-    """Schreibt erst in eine temporäre Datei und ersetzt dann das Ziel."""
+    """Schreibt erst in eine temporäre Datei (nur für den Benutzer lesbar) und ersetzt dann das Ziel."""
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp_path.write_bytes(data)
+        # Modus 0600 schon beim Anlegen - unabhängig von der umask des Prozesses, die
+        # sich zwischen mehreren Threads nicht gefahrlos umstellen lässt. O_EXCL: der
+        # zufällige Name darf noch nicht existieren (auch nicht als Symlink).
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp_path, path)
         return True
     except Exception:
