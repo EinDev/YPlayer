@@ -918,7 +918,7 @@ def test_expired_session_detected_by_account_lookup(yp, qapp, window, monkeypatc
 def test_double_click_starts_only_one_login_worker(yp, qapp, window, monkeypatch, dialogs):
     gate = threading.Event()
     FakeLoginWorker.instances = []
-    monkeypatch.setattr(yp, "GoogleLoginWorker", lambda: FakeLoginWorker(gate=gate))
+    monkeypatch.setattr(yp, "GoogleLoginWorker", lambda *a, **k: FakeLoginWorker(gate=gate))
     window.handle_google_auth()
     window.handle_google_auth()
     window.open_playlists_view()

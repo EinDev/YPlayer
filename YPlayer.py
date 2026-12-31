@@ -604,10 +604,29 @@ def _is_youtube_domain(domain):
     return domain == "youtube.com" or domain.endswith(".youtube.com")
 
 
+def _cookie_expiry_unix(cookie):
+    """Ablaufzeit als Unix-Sekunden oder None (Sitzungs-Cookie bzw. unbekannt).
+
+    yt-dlp reicht bei Chromium-Browsern `expires_utc` unverändert durch: Mikrosekunden
+    seit 1601. Ohne Umrechnung gälte dort kein Cookie je als abgelaufen.
+    """
+    expires = getattr(cookie, "expires", None)
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)) or expires <= 0:
+        return None
+    if expires > 1e14:      # Chromium: Mikrosekunden seit 1601-01-01
+        return expires / 1e6 - 11644473600
+    if expires > 1e11:      # Millisekunden (neuere Firefox-Datenbanken)
+        return expires / 1e3
+    return expires
+
+
 def _is_safe_cookie(cookie):
     """Abgelaufene Cookies und solche mit Steuer-/Trennzeichen (Header-Injection) verwerfen."""
     name, value = cookie.name or "", cookie.value or ""
-    if not name or cookie.is_expired():
+    if not isinstance(name, str) or not isinstance(value, str) or not name:
+        return False
+    expiry = _cookie_expiry_unix(cookie)
+    if cookie.is_expired() or (expiry is not None and expiry <= time.time()):
         return False
     return not any(ch in ";\r\n\x00" for ch in name + value)
 
@@ -1094,17 +1113,301 @@ def clear_google_session_storage(timeout=KEYRING_UI_TIMEOUT):
     return files_gone and entry_gone
 
 
-def build_ytmusic_from_cookies():
+# -----------------------------------------------------------------------------
+# Browser-Anmeldung: YouTube-Cookies aus dem Browserprofil (über yt-dlp)
+#
+# settings.json:
+#   "google_browser"          "auto" (Standard) oder eine Kennung aus GOOGLE_BROWSERS
+#   "google_browser_profile"  optional: Profilname oder Profilpfad (nur bei fester
+#                             Browserwahl; so lassen sich auch Firefox-Ableger nutzen)
+#   "google_browser_last"     von YPlayer gepflegt: Browser der letzten Anmeldung
+#
+# "auto" probiert die Browser der Reihe nach und nimmt den ersten, in dem
+# tatsächlich jemand bei YouTube angemeldet ist - nicht den ersten, der existiert.
+# Es verlassen nur Cookies der Domain youtube.com diese Funktionen; der Rest des
+# Cookie-Bestands wird sofort verworfen. Cookie-Werte werden nie protokolliert.
+# -----------------------------------------------------------------------------
+GOOGLE_BROWSERS = {
+    "firefox": "Firefox",
+    "librewolf": "LibreWolf",
+    "chrome": "Chrome",
+    "chromium": "Chromium",
+    "edge": "Edge",
+    "brave": "Brave",
+    "vivaldi": "Vivaldi",
+    "opera": "Opera",
+    "whale": "Whale",
+}
+GOOGLE_BROWSER_AUTO = "auto"
+GOOGLE_BROWSER_FIREFOX_BASED = frozenset({"firefox", "librewolf"})
+GOOGLE_BROWSER_PROFILE_MAX_LEN = 1024
+GOOGLE_SESSION_COOKIE = "__Secure-3PAPISID"   # daraus leitet ytmusicapi den Authorization-Header ab
+# Je Browser: yt-dlp kann auf den Schlüsselbund bzw. kwallet-query warten (kein eigenes Zeitlimit)
+BROWSER_COOKIE_TIMEOUT = 30.0
+
+# yt-dlp-Meldungen, die auf nicht entschlüsselbare Chromium-Cookies hinweisen
+_COOKIE_DECRYPT_HINTS = (
+    "could not be decrypted", "cannot decrypt", "failed to decrypt", "secretstorage not available",
+    "kwallet-query", "failed to read from keyring", "no encrypted key", "could not find local state",
+    "invalid key", "unknown cookie version",
+)
+
+
+class _BrowserCookieError(Exception):
+    """Cookies eines Browsers nicht nutzbar; `code` benennt den Grund (ohne Inhalte)."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+class _CookieExtractLog:
+    """Logger für yt-dlp: sammelt Hinweise zur Einordnung, gibt nichts aus."""
+
+    def __init__(self):
+        self.notes = []
+
+    def _note(self, message, *args, **kwargs):
+        if len(self.notes) < 50:
+            self.notes.append(str(message).lower())
+
+    def debug(self, message, *args, **kwargs):
+        pass
+
+    info = warning = error = _note
+
+
+def sanitize_google_browser(value):
+    """Browser-Kennung aus den Einstellungen; alles Unbekannte wird zu "auto"."""
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in GOOGLE_BROWSERS:
+            return value
+    return GOOGLE_BROWSER_AUTO
+
+
+def sanitize_google_browser_profile(value):
+    """Profilname oder -pfad aus den Einstellungen; unbrauchbare Werte werden zu ""."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if len(value) > GOOGLE_BROWSER_PROFILE_MAX_LEN or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return ""
+    return value
+
+
+def google_browser_label(browser):
+    return GOOGLE_BROWSERS.get(browser, "Browser")
+
+
+def google_browser_order(browser=GOOGLE_BROWSER_AUTO, preferred=""):
+    """Reihenfolge, in der die Browser probiert werden.
+
+    Feste Wahl: nur dieser Browser. "auto": zuerst der Browser der letzten
+    erfolgreichen Anmeldung, dann Firefox (liest sich auch bei laufendem Browser
+    und ohne Schlüsselbund), dann die Chromium-Familie - unter Windows Edge zuerst.
+    """
+    browser = sanitize_google_browser(browser)
+    if browser != GOOGLE_BROWSER_AUTO:
+        return [browser]
+    if sys.platform == "win32":
+        order = ["firefox", "librewolf", "edge", "chrome", "brave", "vivaldi", "opera", "chromium", "whale"]
+    else:
+        order = ["firefox", "librewolf", "chrome", "chromium", "brave", "edge", "vivaldi", "opera", "whale"]
+    preferred = sanitize_google_browser(preferred)
+    if preferred in order:
+        order.remove(preferred)
+        order.insert(0, preferred)
+    return order
+
+
+def _expand_profile_path(profile):
+    return os.path.expandvars(os.path.expanduser(profile))
+
+
+def _is_profile_path(profile):
+    return any(sep in profile for sep in (os.path.sep, os.path.altsep) if sep)
+
+
+def _librewolf_roots():
+    """Profilordner von LibreWolf (yt-dlp kennt den Browser nicht unter eigenem Namen)."""
+    if sys.platform == "win32":
+        return [os.path.expandvars(r"%APPDATA%\librewolf\Profiles")]
+    return [os.path.expanduser(p) for p in (
+        "~/.librewolf",
+        "~/.var/app/io.gitlab.librewolf-community/.librewolf",
+    )]
+
+
+def _extract_browser_jar(browser, profile, log):
+    """Ruft yt-dlp für einen Browser auf; liefert dessen (ungefilterten) Cookie-Bestand."""
+    if profile and _is_profile_path(profile):
+        profile = _expand_profile_path(profile)
+    if browser == "librewolf":
+        # Firefox-Ableger: gleiche Datenbank, anderer Ordner -> als Profilpfad übergeben
+        if profile and _is_profile_path(profile):
+            roots = [profile]
+        else:
+            roots = [os.path.join(root, profile) if profile else root for root in _librewolf_roots()]
+        roots = [root for root in roots if os.path.isdir(root)]
+        if not roots:
+            raise FileNotFoundError("kein LibreWolf-Profil")
+        return extract_cookies_from_browser("firefox", roots[0], log)
+    return extract_cookies_from_browser(browser, profile or None, log)
+
+
+def _classify_cookie_exception(exc):
+    """Ordnet eine Ausnahme aus yt-dlp einem Fehlercode zu (siehe _BROWSER_FAILURE_TEXT)."""
+    if isinstance(exc, _BrowserCookieError):
+        return exc.code
+    text = str(exc).lower()
+    modules = {cls.__module__.split(".")[0] for cls in type(exc).__mro__}
+    if isinstance(exc, FileNotFoundError):
+        return "not_found"
+    # yt-dlp meldet beides als DownloadError mit Verweis auf seine Issues #7271 bzw. #10927
+    if "could not copy chrome cookie database" in text:
+        return "locked"
+    if "failed to decrypt with dpapi" in text:
+        return "app_bound"
+    if isinstance(exc, PermissionError):
+        return "locked" if sys.platform == "win32" else "no_access"
+    if "sqlite3" in modules:
+        return "locked" if "locked" in text else "unreadable"
+    if modules & {"secretstorage", "jeepney", "dbus"}:
+        return "keyring"
+    if isinstance(exc, ValueError) and ("unknown browser" in text or "unsupported" in text):
+        return "unsupported"
+    return "error"
+
+
+def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None):
+    """YouTube-Cookies eines Browsers mit Zeitlimit lesen; sonst _BrowserCookieError.
+
+    Der Aufruf läuft in einem eigenen Daemon-Thread, weil yt-dlp ohne eigenes
+    Zeitlimit auf den Schlüsselbund bzw. kwallet-query warten kann. Gefiltert wird
+    noch in diesem Thread: der übrige Cookie-Bestand des Browsers verlässt ihn nie.
+    """
+    lock = threading.Lock()
+    state = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": ()}
+
+    def runner():
+        log = _CookieExtractLog()
+        cookies, error = None, None
+        try:
+            jar = _extract_browser_jar(browser, profile, log)
+            cookies = [c for c in jar if _is_youtube_domain(c.domain) and _is_safe_cookie(c)]
+        except BaseException as e:
+            error = e
+        with lock:
+            if not state["abandoned"]:
+                state.update(done=True, cookies=cookies, error=error, notes=tuple(log.notes))
+
+    thread = threading.Thread(target=runner, name=f"yplayer-cookies-{browser}", daemon=True)
+    thread.start()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while thread.is_alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (cancel is not None and cancel.is_set()):
+            break
+        thread.join(min(0.1, remaining))
+    with lock:
+        if not state["done"]:
+            # Der Thread lässt sich nicht abbrechen: sein Ergebnis wird verworfen
+            state["abandoned"] = True
+            cancelled = cancel is not None and cancel.is_set()
+            raise _BrowserCookieError("cancelled" if cancelled else "timeout")
+        cookies, error, notes = state["cookies"], state["error"], state["notes"]
+    if error is not None:
+        # Nur der Typ wird weitergegeben; der Meldungstext von yt-dlp bleibt intern
+        raise _BrowserCookieError(_classify_cookie_exception(error), type(error).__name__)
+    if not any(c.name == GOOGLE_SESSION_COOKIE for c in cookies):
+        undecryptable = browser not in GOOGLE_BROWSER_FIREFOX_BASED and any(
+            hint in note for note in notes for hint in _COOKIE_DECRYPT_HINTS)
+        raise _BrowserCookieError("decrypt" if undecryptable else "not_logged_in")
+    return cookies
+
+
+_BROWSER_FAILURE_TEXT = {
+    "not_found": "{b}: kein Profil gefunden. Ist {b} installiert und wurde schon einmal gestartet?",
+    "not_logged_in": "{b}: nicht bei YouTube angemeldet. In {b} auf youtube.com anmelden und erneut versuchen.",
+    "locked": "{b} sperrt seine Cookie-Datenbank, solange der Browser läuft. {b} muss vollständig "
+              "geschlossen sein (auch Hintergrundprozesse im Infobereich); danach erneut versuchen.",
+    "app_bound": "{b}: Die Cookies lassen sich nicht entschlüsseln. Aktuelle Chromium-Browser binden sie "
+                 "unter Windows an den Browser selbst (App-Bound Encryption). Bitte in Firefox auf "
+                 "youtube.com anmelden.",
+    "decrypt": "{b}: Die Cookies konnten nicht entschlüsselt werden. Schlüsselbund bzw. KWallet "
+               "entsperren und erneut versuchen - oder in Firefox auf youtube.com anmelden.",
+    "keyring": "{b}: Der Schlüsselbund ist gesperrt oder nicht erreichbar. Schlüsselbund entsperren "
+               "und erneut versuchen - oder in Firefox auf youtube.com anmelden.",
+    "timeout": "{b} hat nicht innerhalb von {t} Sekunden geantwortet. Vermutlich wartet der "
+               "Schlüsselbund bzw. KWallet auf eine Freigabe: entsperren und erneut versuchen.",
+    "no_access": "{b}: kein Lesezugriff auf das Browserprofil.",
+    "unreadable": "{b}: Die Cookie-Datenbank ist nicht lesbar. {b} schließen und erneut versuchen.",
+    "unsupported": "{b} wird auf diesem System nicht unterstützt.",
+    "cancelled": "Anmeldung abgebrochen.",
+    "error": "{b}: Die Cookies konnten nicht gelesen werden{d}.",
+}
+
+
+def describe_browser_failure(browser, code, detail=""):
+    """Deutsche Meldung mit Handlungsanweisung für einen Fehlercode (nie mit Cookie-Inhalten)."""
+    template = _BROWSER_FAILURE_TEXT.get(code, _BROWSER_FAILURE_TEXT["error"])
+    detail = f" ({detail})" if detail and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", detail) else ""
+    return template.format(b=google_browser_label(browser), t=int(BROWSER_COOKIE_TIMEOUT), d=detail)
+
+
+def _describe_auto_failure(failures):
+    """Fasst zusammen, warum in "auto" kein Browser eine YouTube-Anmeldung geliefert hat."""
+    lines = ["In keinem Browser wurde eine YouTube-Anmeldung gefunden."]
+    specific = [(b, code, detail) for b, code, detail in failures if code not in ("not_found", "not_logged_in")]
+    lines.extend(describe_browser_failure(*failure) for failure in specific[:3])
+    signed_out = [google_browser_label(b) for b, code, _ in failures if code == "not_logged_in"]
+    if signed_out:
+        lines.append("Nicht bei YouTube angemeldet: " + ", ".join(signed_out) + ".")
+    if not specific:
+        lines.append("In Firefox oder einem anderen unterstützten Browser auf youtube.com anmelden "
+                     "und erneut versuchen.")
+    return "\n".join(lines)
+
+
+def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+    """Sucht eine YouTube-Anmeldung im Browser; liefert (Browser-Kennung, Cookies, Fehlertext)."""
+    browser = sanitize_google_browser(browser)
+    auto = browser == GOOGLE_BROWSER_AUTO
+    profile = "" if auto else sanitize_google_browser_profile(profile)
+    failures = []
+    keyring_stuck = False
+    for candidate in google_browser_order(browser, preferred):
+        if cancel is not None and cancel.is_set():
+            return None, None, describe_browser_failure(candidate, "cancelled")
+        if keyring_stuck and candidate not in GOOGLE_BROWSER_FIREFOX_BASED:
+            continue    # die übrigen Chromium-Browser würden am selben Schlüsselbund hängen
+        try:
+            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel), None
+        except _BrowserCookieError as e:
+            if e.code == "cancelled":
+                return None, None, describe_browser_failure(candidate, "cancelled")
+            keyring_stuck = keyring_stuck or e.code == "timeout"
+            failures.append((candidate, e.code, e.detail))
+            # Nur Browser und Grund protokollieren, nie Inhalte
+            print(f"[YPlayer] Google-Anmeldung: {candidate}: {e.code}", file=sys.stderr)
+    if auto:
+        return None, None, _describe_auto_failure(failures)
+    return None, None, describe_browser_failure(*failures[0])
+
+
+def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+    """Meldet über Browser-Cookies an; liefert (YTMusic, Fehlertext, Browser-Kennung)."""
     try:
-        jar = extract_cookies_from_browser("firefox")
-        yt_cookies = [c for c in jar if _is_youtube_domain(c.domain) and _is_safe_cookie(c)]
+        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel)
         if not yt_cookies:
-            return None, "Keine YouTube-Cookies in Firefox gefunden."
+            return None, err, ""
 
         cookie_str = "; ".join([f"{c.name}={c.value}" for c in yt_cookies])
         sapisid = _sapisid_or_none(cookie_str)
         if not sapisid:
-            return None, "Kein gültiger Google-Sitzungsschlüssel gefunden."
+            return None, describe_browser_failure(used, "not_logged_in"), ""
 
         headers = initialize_headers()
         headers["cookie"] = cookie_str
@@ -1116,10 +1419,15 @@ def build_ytmusic_from_cookies():
         yt = YTMusic(headers_dict)
         # Läuft im Login-Worker: hier darf eine Entsperr-Abfrage des Schlüsselbunds warten
         if not save_google_session(headers_dict, timeout=KEYRING_WORKER_TIMEOUT):
-            return None, "Google-Sitzung konnte nicht gespeichert werden."
-        return yt, None
+            return None, "Google-Sitzung konnte nicht gespeichert werden.", ""
+        return yt, None, used
     except Exception as e:
-        return None, str(e)
+        return None, str(e), ""
+
+
+def build_ytmusic_from_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
+    yt, err, _used = login_with_browser_cookies(browser, profile, preferred)
+    return yt, err
 
 
 def build_ytmusic_from_saved():
@@ -2005,11 +2313,26 @@ class SearchWorker(_WorkerThread):
 class GoogleLoginWorker(_WorkerThread):
     finished = pyqtSignal(bool, str)
 
+    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
+        super().__init__()
+        self.browser = sanitize_google_browser(browser)
+        self.profile = sanitize_google_browser_profile(profile)
+        self.preferred = preferred
+        self.browser_used = ""      # nach Erfolg: Kennung des Browsers, der die Sitzung geliefert hat
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        """Beim Beenden: nicht weiter auf einen Browser/Schlüsselbund warten."""
+        self._cancel_event.set()
+
     def run(self):
         try:
-            yt, err = build_ytmusic_from_cookies()
+            yt, err, used = login_with_browser_cookies(
+                self.browser, self.profile, self.preferred, self._cancel_event)
         except Exception as e:
-            yt, err = None, _short_error(e)
+            yt, err, used = None, _short_error(e), ""
+        if yt:
+            self.browser_used = used
         if yt:
             self.finished.emit(True, "Erfolgreich mit Google angemeldet")
         else:
@@ -3644,6 +3967,12 @@ class YPlayerWindow(QMainWindow):
         for key, default in defaults.items():
             if not isinstance(settings.get(key), bool):
                 settings[key] = default
+        # Browser der Google-Anmeldung: nur vorhandene Schlüssel prüfen (fehlend = "auto")
+        for key in ("google_browser", "google_browser_last"):
+            if key in settings:
+                settings[key] = sanitize_google_browser(settings[key])
+        if "google_browser_profile" in settings:
+            settings["google_browser_profile"] = sanitize_google_browser_profile(settings["google_browser_profile"])
         return settings
 
     def init_ui(self):
@@ -5143,9 +5472,13 @@ class YPlayerWindow(QMainWindow):
             QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
             return
 
-        # Falls keine Sitzung existiert, aus Firefox-Cookies importieren
+        # Falls keine Sitzung existiert, aus den Browser-Cookies importieren
         self.lbl_google_status.setText("● VERBINDE MIT BROWSER...")
-        self._start_worker("google_worker", GoogleLoginWorker(), self.on_google_login_finished)
+        worker = GoogleLoginWorker(
+            self.settings.get("google_browser"), self.settings.get("google_browser_profile"),
+            self.settings.get("google_browser_last"),
+        )
+        self._start_worker("google_worker", worker, self.on_google_login_finished)
         self.btn_google_auth.setEnabled(False)
 
     def on_google_login_finished(self, success, message):
@@ -5154,6 +5487,15 @@ class YPlayerWindow(QMainWindow):
             message = "Die gespeicherte Sitzung konnte nicht geladen werden."
         if saved_yt:
             self.yt_instance = saved_yt
+            # Browser merken, der die Sitzung geliefert hat: "auto" probiert ihn künftig zuerst
+            used = sanitize_google_browser(getattr(getattr(self, "google_worker", None), "browser_used", ""))
+            source = ""
+            if used != GOOGLE_BROWSER_AUTO:
+                source = f"\nSitzung aus {google_browser_label(used)} übernommen."
+                if self.settings.get("google_browser_last") != used:
+                    self.settings.setdefault("google_browser", GOOGLE_BROWSER_AUTO)
+                    self.settings["google_browser_last"] = used
+                    save_json(SETTINGS_FILE, self.settings)
             self.update_google_status_ui()
             # Der Login-Worker ist an dieser Stelle fertig: Button wieder freigeben
             self.btn_google_auth.setEnabled(True)
@@ -5161,13 +5503,13 @@ class YPlayerWindow(QMainWindow):
             QMessageBox.information(
                 self, "Erfolg",
                 "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar."
-                f"\n\n{google_session_storage_label()}."
+                f"\n\n{google_session_storage_label()}.{source}"
             )
             self.refresh_home_view()
         else:
             self.update_google_status_ui()
             self.btn_google_auth.setEnabled(True)
-            QMessageBox.warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in Firefox auf youtube.com angemeldet bist.")
+            QMessageBox.warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in deinem Browser (am zuverlässigsten: Firefox) auf youtube.com angemeldet bist.")
 
     # -------------------------------------------------------------------------
     # Discord Authentifizierung & RPC Handhabung

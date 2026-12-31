@@ -318,7 +318,7 @@ def test_search_error_while_iterating_entries(yp, ydl):
 # GoogleLoginWorker
 # ---------------------------------------------------------------------------
 def test_google_login_success(yp, monkeypatch):
-    monkeypatch.setattr(yp, "build_ytmusic_from_cookies", lambda: (object(), None))
+    monkeypatch.setattr(yp, "login_with_browser_cookies", lambda *a, **k: (object(), None, "firefox"))
     assert run_worker(yp.GoogleLoginWorker()) == [("finished", True, "Erfolgreich mit Google angemeldet")]
 
 
@@ -328,15 +328,15 @@ def test_google_login_success(yp, monkeypatch):
     ("", "Anmeldung fehlgeschlagen"),
 ])
 def test_google_login_failure(yp, monkeypatch, err, expected):
-    monkeypatch.setattr(yp, "build_ytmusic_from_cookies", lambda: (None, err))
+    monkeypatch.setattr(yp, "login_with_browser_cookies", lambda *a, **k: (None, err, ""))
     assert run_worker(yp.GoogleLoginWorker()) == [("finished", False, expected)]
 
 
 def test_google_login_exception_still_emits(yp, monkeypatch):
-    def boom():
+    def boom(*a, **k):
         raise RuntimeError("Firefox-Profil gesperrt")
 
-    monkeypatch.setattr(yp, "build_ytmusic_from_cookies", boom)
+    monkeypatch.setattr(yp, "login_with_browser_cookies", boom)
     assert run_worker(yp.GoogleLoginWorker()) == [("finished", False, "Firefox-Profil gesperrt")]
 
 

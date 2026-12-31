@@ -25,11 +25,11 @@ YPlayer hat keinen eigenen Server; alle Daten liegen lokal im Benutzerprofil –
 
 | Datei / Ordner | Inhalt | Schutzbedarf |
 | --- | --- | --- |
-| Google-Sitzung: Schlüsselbund-Eintrag „YPlayer“ (Linux), `google_session.bin` (Windows, DPAPI) oder als Rückfallebene `google_session.json` (Klartext) | YouTube-/Google-Cookies aus Firefox samt daraus abgeleitetem Authorization-Header | **hoch – Zugangsdaten zum Google-Konto** |
+| Google-Sitzung: Schlüsselbund-Eintrag „YPlayer“ (Linux), `google_session.bin` (Windows, DPAPI) oder als Rückfallebene `google_session.json` (Klartext) | YouTube-Cookies (nur Domain `youtube.com`) aus dem Browser samt daraus abgeleitetem Authorization-Header | **hoch – Zugangsdaten zum Google-Konto** |
 | `google_account.json` | Name, Handle und Profilbild-Adresse des Google-Kontos | personenbezogen |
 | `discord_session.json` | öffentliche Discord-Profildaten (ID, Name, Avatar) – kein Passwort, kein Token | personenbezogen |
 | `favorites.json`, `history.json` | Favoriten und Hörverlauf (letzte 100 Titel) | personenbezogen |
-| `settings.json` | Schalter für Rich Presence und Auto-Login, optional Cache-Größe | gering |
+| `settings.json` | Schalter für Rich Presence und Auto-Login, Browserwahl der Google-Anmeldung (Kennung, optional Profilname/-pfad), optional Cache-Größe | gering |
 | Cache `audio`, `thumbs` | heruntergeladene Audiodateien, Cover, Profilbilder | gering |
 
 Speicherorte:
@@ -41,7 +41,7 @@ Unter Linux sind das Datenverzeichnis (`0700`) und die Sitzungs- und Kontodateie
 
 ## Vertrauensgrenzen
 
-- **Google-Anmeldung:** YPlayer liest die YouTube-Cookies aus dem lokalen Firefox-Profil (über `yt-dlp`). Es wird kein Passwort abgefragt. Die Cookies werden ausschließlich an YouTube-/Google-Server gesendet.
+- **Google-Anmeldung:** YPlayer liest die Cookies über `yt-dlp` aus dem lokalen Browserprofil – je nach Einstellung `google_browser` aus Firefox, LibreWolf oder einem Chromium-Browser (Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Whale); in der Voreinstellung `auto` werden diese Profile der Reihe nach gelesen, bis eines eine YouTube-Anmeldung enthält. yt-dlp liest dabei jeweils die gesamte Cookie-Datenbank des Profils (als temporäre Kopie, die es danach löscht) und entschlüsselt Chromium-Cookies mit dem Schlüssel des Browsers aus dem Schlüsselbund/KWallet (Linux) bzw. per DPAPI (Windows). YPlayer behält davon ausschließlich nicht abgelaufene Cookies der Domain `youtube.com` und verwirft den Rest sofort; Cookie-Werte werden weder protokolliert noch angezeigt. Es wird kein Passwort abgefragt. Die Cookies werden ausschließlich an YouTube-/Google-Server gesendet. Schutzmechanismen des Browsers (gesperrte Datenbank, App-Bound Encryption unter Windows) umgeht YPlayer nicht – die Anmeldung schlägt dann mit einem Hinweis fehl. `google_browser_profile` in `settings.json` kann einen beliebigen Ordner als Profil benennen; wer diese Datei ändern kann, hat aber ohnehin die Rechte des Benutzers.
 - **Discord:** Kommunikation nur mit dem lokal laufenden Discord-Client über dessen IPC-Socket (Linux) bzw. Named Pipe (Windows). Übermittelt werden Titel, Interpret, Cover-Adresse, Laufzeit und YouTube-Link des laufenden Titels. Das Profilbild wird von `cdn.discordapp.com` geladen.
 - **Netzwerk:** Suche und Audio-Download über `yt-dlp`, Kontodaten über `ytmusicapi`, Cover und Profilbilder per HTTPS. Bilder werden nur von YouTube-/Google-Hosts geladen (Weiterleitungen werden geprüft), auf 5 MB begrenzt und vor dem Anzeigen validiert; Audio-Downloads sind auf 4 Stunden bzw. 500 MB je Titel begrenzt.
 - **Sitzungsablage:** Schlüsselbund bzw. DPAPI schützen die ruhenden Cookies (andere Benutzer, Backups, kopierte Dateien), nicht aber vor Programmen, die unter demselben Benutzerkonto laufen. Einzelheiten im README, Abschnitt „Schutz der Google-Sitzung“.

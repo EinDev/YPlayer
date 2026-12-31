@@ -434,7 +434,8 @@ def test_cookie_login_filters_foreign_and_expired_cookies(yp, google):
 def test_cookie_login_without_youtube_cookies(yp, google):
     google["cookies"] = [_cookie("__Secure-3PAPISID", "x", "notyoutube.evil.com")]
     yt, err = yp.build_ytmusic_from_cookies()
-    assert yt is None and "Keine YouTube-Cookies" in err
+    assert yt is None and "In keinem Browser wurde eine YouTube-Anmeldung gefunden." in err
+    assert "Nicht bei YouTube angemeldet: Firefox" in err
     assert not google["session"].exists()
 
 
@@ -442,7 +443,7 @@ def test_cookie_login_without_sapisid_gives_readable_message(yp, google):
     google["cookies"] = [_cookie("SID", "sid", ".youtube.com")]
     yt, err = yp.build_ytmusic_from_cookies()
     assert yt is None
-    assert err == "Kein gültiger Google-Sitzungsschlüssel gefunden."
+    assert "Nicht bei YouTube angemeldet: Firefox" in err
     assert not google["session"].exists()
 
 
@@ -460,7 +461,9 @@ def test_cookie_login_reports_extract_error(yp, google, monkeypatch):
 
     monkeypatch.setattr(yp, "extract_cookies_from_browser", boom)
     yt, err = yp.build_ytmusic_from_cookies()
-    assert yt is None and "kein Firefox-Profil" in err
+    # Der Meldungstext von yt-dlp wird nicht durchgereicht, sondern übersetzt
+    assert yt is None and "kein Firefox-Profil" not in err
+    assert "In keinem Browser wurde eine YouTube-Anmeldung gefunden." in err
 
 
 def test_saved_session_missing(yp, google):

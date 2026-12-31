@@ -19,7 +19,7 @@ Ein minimalistischer, nativer Desktop-Musikplayer für Linux & Windows mit Googl
 - **Suche:** Titel, Interpret oder Album suchen – oder direkt eine YouTube-URL einfügen.
 - **Warteschlange, Favoriten & Verlauf:** Favoriten und die letzten 100 gehörten Titel werden lokal gespeichert; Zufallswiedergabe und Wiederholung (Aus / Alle / Einzeln) per Schaltfläche.
 - **Lokales Audio-Caching:** Jeder Titel wird vor dem Abspielen vollständig heruntergeladen und lokal abgespielt – ohne Verbindungsabbrüche. Der nächste Titel der Warteschlange wird im Hintergrund vorgeladen; der Cache ist standardmäßig auf 2 GB begrenzt. Schlägt ein Titel fehl, springt YPlayer nach kurzer Pause zum nächsten.
-- **Google-Konto-Verbindung (optional):** Zugriff auf persönliche Playlists, Alben und Lieblingslieder. Die Anmeldung übernimmt die YouTube-Sitzung aus **Firefox** – siehe [Google-Anmeldung](#google-anmeldung).
+- **Google-Konto-Verbindung (optional):** Zugriff auf persönliche Playlists, Alben und Lieblingslieder. Die Anmeldung übernimmt die YouTube-Sitzung aus dem Browser – Firefox oder ein Chromium-Browser (Chrome, Chromium, Edge, Brave, Vivaldi, Opera), mit Einschränkungen unter Windows; siehe [Google-Anmeldung](#google-anmeldung).
 - **Discord-Konto & Rich Presence (optional):**
   - Verbindung über den lokalen Discord-IPC-Socket (Linux Unix-Sockets & Windows Named Pipes) – ohne Passwort oder Token.
   - Zeigt Avatar, Anzeigename und `@handle` an.
@@ -33,7 +33,7 @@ Die [fertigen Builds](#fertige-builds-releases) bringen Python und alle Pakete m
 
 - **Python 3.11 oder neuer** (64 Bit) – unter Windows am einfachsten mit aktivierter Option „Add python.exe to PATH“. Unter Debian/Ubuntu zusätzlich das Paket `python3-venv`.
 - **Internetverbindung** – beim ersten Start für die Python-Pakete aus `requirements.txt` (PyQt6, yt-dlp, ytmusicapi; unter Linux zusätzlich keyring).
-- **Firefox** – nur für die Google-Anmeldung.
+- **Ein unterstützter Browser** – nur für die Google-Anmeldung. Am zuverlässigsten ist **Firefox**; Chromium-Browser funktionieren je nach System nur eingeschränkt, siehe [Google-Anmeldung](#google-anmeldung).
 - **Discord-Desktop-App** – nur für Rich Presence.
 - **`ffmpeg`** – *optional*. YPlayer lädt die Audiospur unverändert herunter (keine Umwandlung), und die PyQt6-Pakete von PyPI bringen ihr eigenes FFmpeg-Backend für die Wiedergabe mit. Ist `ffmpeg` installiert, kann yt-dlp damit kleinere Fehler in den heruntergeladenen Dateien korrigieren; empfehlenswert, aber nicht erforderlich.
 - **`deno`** (JavaScript-Laufzeit) – *optional, empfohlen* – auch für die fertigen Builds. yt-dlp löst damit die JavaScript-Prüfungen von YouTube; die dazugehörige Komponente `yt-dlp-ejs` wird über `requirements.txt` mitinstalliert und ist in den Builds enthalten. Ohne `deno` weicht yt-dlp auf einen eingeschränkten Abrufweg aus, bei dem Formate fehlen oder einzelne Titel nicht laden können – siehe [Fehlerbehebung](#fehlerbehebung).
@@ -136,10 +136,33 @@ Zufallswiedergabe und Wiederholung haben keine Tastenkürzel; sie werden über d
 
 YPlayer fragt **kein** Google-Passwort ab und öffnet kein Anmeldefenster. Stattdessen:
 
-1. In **Firefox** auf [youtube.com](https://www.youtube.com) anmelden. Andere Browser (Chrome, Edge, …) werden derzeit nicht unterstützt.
-2. In YPlayer auf „MIT GOOGLE ANMELDEN“ klicken. YPlayer liest die YouTube-Cookies aus dem Firefox-Profil und speichert die Sitzung geschützt – im Schlüsselbund (Linux) bzw. verschlüsselt mit dem Windows-Konto, siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung).
+1. Im Browser auf [youtube.com](https://www.youtube.com) anmelden – am zuverlässigsten in **Firefox**.
+2. In YPlayer auf „MIT GOOGLE ANMELDEN“ klicken. YPlayer liest die YouTube-Cookies über `yt-dlp` aus dem Browserprofil, behält davon nur die Cookies der Domain `youtube.com` und speichert die Sitzung geschützt – im Schlüsselbund (Linux) bzw. verschlüsselt mit dem Windows-Konto, siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung).
 
-Nach einem Neustart ist YPlayer zunächst wieder abgemeldet; ein Klick auf „MIT GOOGLE ANMELDEN“ verwendet dann die gespeicherte Sitzung, ohne Firefox erneut zu lesen. Der kleine Schalter „AN/AUS“ in der Google-Karte der Seitenleiste aktiviert die automatische Anmeldung beim Programmstart (standardmäßig aus).
+**Welcher Browser?** Standardmäßig probiert YPlayer die Browser der Reihe nach – zuerst den der letzten erfolgreichen Anmeldung, dann Firefox, LibreWolf und die Chromium-Familie (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Whale) – und nimmt den ersten, in dem tatsächlich jemand bei YouTube angemeldet ist. Je Browser wartet YPlayer höchstens 30 Sekunden. Eine Auswahl in der Oberfläche gibt es nicht; wer einen bestimmten Browser erzwingen will, trägt ihn bei beendetem YPlayer in `settings.json` im [Datenverzeichnis](#datenschutz--sicherheit) ein:
+
+```json
+{
+  "google_browser": "chrome",
+  "google_browser_profile": "Profile 1"
+}
+```
+
+- `google_browser`: `auto` (Standard), `firefox`, `librewolf`, `chrome`, `chromium`, `edge`, `brave`, `vivaldi`, `opera` oder `whale`. Unbekannte Werte gelten als `auto`. Safari wird nicht unterstützt.
+- `google_browser_profile` (optional, nur bei fester Browserwahl): Profilname (z. B. `Profile 1`) oder Pfad zum Profilordner. Ohne Angabe nimmt yt-dlp das zuletzt benutzte Profil. Über einen Pfad lassen sich mit `"google_browser": "firefox"` auch andere Firefox-Ableger sowie Installationen an unüblichen Orten ansprechen.
+- `google_browser_last` pflegt YPlayer selbst (Browser der letzten erfolgreichen Anmeldung).
+
+**Was funktioniert, was nicht** – die Angaben stammen aus dem Quelltext von yt-dlp, das die Cookies liest; getestet wurde mit nachgebildeten Profilen, **nicht mit echten Browser-Installationen**:
+
+| Browser | Linux | Windows |
+| --- | --- | --- |
+| Firefox | lesbar auch bei laufendem Browser, ohne Schlüsselbund (auch Snap/Flatpak) | lesbar auch bei laufendem Browser |
+| LibreWolf | wie Firefox; YPlayer sucht in `~/.librewolf` und im Flatpak-Ordner | wie Firefox; gesucht wird in `%APPDATA%\librewolf\Profiles` |
+| Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Whale | lesbar, wenn der Schlüsselbund (GNOME-Schlüsselbund bzw. KWallet) entsperrt ist; Snap-/Flatpak-Installationen werden nicht gefunden | **meist nicht:** der laufende Browser sperrt seine Cookie-Datenbank, und aktuelle Versionen binden die Cookies an den Browser selbst (App-Bound Encryption), was sich von außen nicht entschlüsseln lässt |
+
+Unter Windows ist deshalb praktisch **Firefox** der Weg; YPlayer meldet in den anderen Fällen, woran es lag („Chrome muss vollständig geschlossen sein“, „Cookies lassen sich nicht entschlüsseln“). Frisch im Browser angemeldet und YPlayer findet die Sitzung nicht? Den Browser einmal schließen – yt-dlp liest nur die Hauptdatei der Cookie-Datenbank, in der ganz neue Cookies noch fehlen können.
+
+Nach einem Neustart ist YPlayer zunächst wieder abgemeldet; ein Klick auf „MIT GOOGLE ANMELDEN“ verwendet dann die gespeicherte Sitzung, ohne den Browser erneut zu lesen. Der kleine Schalter „AN/AUS“ in der Google-Karte der Seitenleiste aktiviert die automatische Anmeldung beim Programmstart (standardmäßig aus).
 
 Ohne Google-Konto funktionieren Suche, Warteschlange, Favoriten und Verlauf uneingeschränkt.
 
@@ -154,11 +177,11 @@ YPlayer hat keinen eigenen Server und sammelt keine Telemetrie. Alle Daten liege
 
 Dateien im Datenverzeichnis:
 
-- Google-Sitzung – **Zugangsdaten:** die YouTube-/Google-Cookies aus Firefox. Je nach System liegen sie im Schlüsselbund (Linux), in `google_session.bin` (Windows, verschlüsselt) oder als Rückfallebene in `google_session.json` (Klartext) – siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung). Wer die Klartextdatei lesen kann, kann auf das YouTube-Konto zugreifen. Keine dieser Dateien weitergeben, hochladen oder an Fehlerberichte anhängen; bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
+- Google-Sitzung – **Zugangsdaten:** die YouTube-Cookies aus dem Browser (nur Domain `youtube.com`). Je nach System liegen sie im Schlüsselbund (Linux), in `google_session.bin` (Windows, verschlüsselt) oder als Rückfallebene in `google_session.json` (Klartext) – siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung). Wer die Klartextdatei lesen kann, kann auf das YouTube-Konto zugreifen. Keine dieser Dateien weitergeben, hochladen oder an Fehlerberichte anhängen; bei Verdacht auf Missbrauch die Sitzung in den Sicherheitseinstellungen des Google-Kontos beenden.
 - `google_account.json` – Name, Handle und Profilbild-Adresse des Google-Kontos.
 - `discord_session.json` – öffentliche Profildaten des Discord-Kontos (ID, Name, Avatar). Enthält **kein** Passwort und kein Token.
 - `favorites.json`, `history.json` – Favoriten und die letzten 100 gehörten Titel.
-- `settings.json` – Schalter für Rich Presence und Auto-Login sowie optional `audio_cache_max_mb` (Größe des Audio-Caches).
+- `settings.json` – Schalter für Rich Presence und Auto-Login, die Browserwahl der Google-Anmeldung (`google_browser`, optional `google_browser_profile`, siehe [Google-Anmeldung](#google-anmeldung)) sowie optional `audio_cache_max_mb` (Größe des Audio-Caches).
 - Unter Linux liegt hier zusätzlich die von `install.sh` erstellte Python-Umgebung `venv` (keine persönlichen Daten).
 
 **Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht die Google-Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`) sowie `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Firefox-Anmeldung selbst bleibt davon unberührt.
@@ -225,7 +248,15 @@ Sicherheitslücken bitte vertraulich melden – siehe [SECURITY.md](SECURITY.md)
 - **Linux: Wayland oder X11 erzwingen:** YPlayer versucht zuerst Wayland, dann X11. Bei Darstellungsproblemen lässt sich das überschreiben: `QT_QPA_PLATFORM=xcb ./run_yplayer.sh` (bzw. `wayland`).
 - **Linux: Kein Ton oder Titel startet nicht, obwohl er geladen wurde:** Qt Multimedia benötigt einen laufenden Audiodienst (PipeWire oder PulseAudio). Wer PyQt6 aus den Paketquellen der Distribution statt von PyPI verwendet, braucht zusätzlich deren Multimedia- und SVG-Pakete samt Codecs (z. B. `python3-pyqt6.qtmultimedia` und `python3-pyqt6.qtsvg` unter Debian/Ubuntu).
 - **`Fehlende Python-Pakete: …` beim Start von `run_yplayer.sh`:** `./install.sh` ausführen.
-- **Google-Anmeldung schlägt fehl:** Prüfen, ob man in Firefox auf youtube.com angemeldet ist. Eine abgelaufene Sitzung erkennt YPlayer selbst, meldet das Konto mit einem Hinweis ab und löscht die gespeicherte Sitzung – danach einfach erneut anmelden.
+- **Google-Anmeldung schlägt fehl:** Die Meldung nennt den Browser und den Grund:
+  - *„nicht bei YouTube angemeldet“* – in diesem Browser auf youtube.com anmelden; direkt nach der Anmeldung den Browser einmal schließen.
+  - *„… muss vollständig geschlossen sein“* (Chromium-Browser unter Windows) – den Browser samt Hintergrundprozessen beenden.
+  - *„Cookies lassen sich nicht entschlüsseln … App-Bound Encryption“* (aktuelle Chromium-Browser unter Windows) – lässt sich nicht umgehen: in Firefox auf youtube.com anmelden.
+  - *„Cookies konnten nicht entschlüsselt werden“* / *„Schlüsselbund ist gesperrt“* / *„hat nicht innerhalb von 30 Sekunden geantwortet“* (Chromium-Browser unter Linux) – Schlüsselbund bzw. KWallet entsperren; unter GNOME muss das Python-Paket `secretstorage` vorhanden sein (kommt mit `keyring`), unter KDE das Programm `kwallet-query`.
+  - *„kein Profil gefunden“* – Browser nicht installiert oder an unüblichem Ort (Snap/Flatpak bei Chromium-Browsern): Profilpfad in `google_browser_profile` eintragen oder Firefox verwenden.
+  - Wird der falsche Browser bzw. das falsche Konto gewählt: `google_browser` in `settings.json` festlegen, siehe [Google-Anmeldung](#google-anmeldung).
+
+  Eine abgelaufene Sitzung erkennt YPlayer selbst, meldet das Konto mit einem Hinweis ab und löscht die gespeicherte Sitzung – danach einfach erneut anmelden.
 - **Linux: Entsperr-Abfrage des Schlüsselbunds beim Start oder kurzes Hängen bei der Anmeldung:** YPlayer liest die Google-Sitzung aus dem Schlüsselbund. Wer das nicht möchte, startet mit `YPLAYER_SESSION_STORE=file ./run_yplayer.sh` (Ablage als Datei, nur für den eigenen Benutzer lesbar).
 - **Discord wird nicht gefunden:** Die Discord-Desktop-App muss laufen (auch als Flatpak oder Vesktop); Discord im Browser funktioniert nicht.
 
