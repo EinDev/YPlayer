@@ -114,12 +114,19 @@ link_is_ours() {
 }
 
 # Die Exec=-Zeile, die diese Installation in den Menueeintrag schreibt.
+# Ohne Feldcode (%U): YPlayer nimmt keine Dateien oder URLs entgegen. Mit %U
+# boten Dateimanager und Browser YPlayer als Ziel an und reichten fremde
+# Zeichenketten als Argumente durch.
 desktop_exec_line() {
-    printf 'Exec=%s %%U' "$(desktop_exec_quote "$launcher")"
+    printf 'Exec=%s' "$(desktop_exec_quote "$launcher")"
 }
 
+# Aeltere Versionen schrieben die Zeile mit " %U"; auch solche Eintraege
+# gehoeren zu dieser Installation (und werden beim Installieren ersetzt).
 desktop_file_is_ours() {
-    [ -f "$desktop_file" ] && grep -Fxq -- "$(desktop_exec_line)" "$desktop_file"
+    [ -f "$desktop_file" ] || return 1
+    grep -Fxq -- "$(desktop_exec_line)" "$desktop_file" \
+        || grep -Fxq -- "$(desktop_exec_line) %U" "$desktop_file"
 }
 
 venv_has_marker() {

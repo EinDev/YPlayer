@@ -90,6 +90,27 @@ def _no_real_discord(yp, monkeypatch):
     monkeypatch.setattr(yp, "find_discord_sockets", find_test_sockets_only)
 
 
+@pytest.fixture(autouse=True)
+def _no_blocking_dialogs(yp, monkeypatch):
+    """Ein nicht abgefangener modaler Dialog soll den Test scheitern lassen, statt ihn aufzuhängen.
+
+    Tests, die Dialoge erwarten, ersetzen yp.message_information / message_warning /
+    message_question (oder gezielt QMessageBox.exec).
+    """
+    def unexpected_dialog(box):
+        raise AssertionError(f"Unerwarteter modaler Dialog: {box.windowTitle()!r}: {box.text()!r}")
+
+    monkeypatch.setattr(yp.QMessageBox, "exec", unexpected_dialog)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_thumb_budget(yp):
+    """Die Zähler des Thumbnail-Caches gelten je Programmlauf - hier je Test."""
+    yp._THUMB_BUDGET.reset()
+    yield
+    yp._THUMB_BUDGET.reset()
+
+
 def close_window(win):
     """Schließt ein Testfenster genau einmal (Tests schließen es teils schon selbst)."""
     if not getattr(win, "_closing", False):
@@ -111,3 +132,11 @@ def _no_leaked_logging(yp):
     yield
     yp.shutdown_logging()
     yp._EARLY_LOG.records.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_cookie_readers(yp):
+    """Verlassene Browser-Lesevorgänge eines Tests sperren keinen späteren Test ("busy")."""
+    yield
+    with yp._cookie_tmp_lock:
+        yp._cookie_abandoned.clear()

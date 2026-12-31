@@ -891,12 +891,32 @@ def test_same_track_queued_twice_removes_the_clicked_entry(yp, cwin):
     assert win.player.sources.count(f"{tid(187)}.webm") == 1
 
 
-def test_cache_file_with_underscore_extension_is_found(yp):
-    path = yp.CACHE_AUDIO / f"{tid(188)}.unknown_video"
-    path.write_bytes(b"x" * 10)
-    assert yp.get_cached_audio_path(tid(188)) == str(path)
-    (yp.CACHE_AUDIO / f"{tid(189)}.webm.part").write_bytes(b"x" * 10)
-    assert yp.get_cached_audio_path(tid(189)) is None
+def test_blocking_cache_entries_are_removed_before_download(yp, cwin, qapp, net, fast, tmp_path):
+    """Symlink, Ordner oder fremde Endung unter "<id>.*": yt-dlp hielte den Titel für geladen."""
+    target = tmp_path / "ziel.webm"
+    target.write_bytes(b"x" * 10)
+    link = yp.CACHE_AUDIO / f"{tid(188)}.webm"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("keine Symlinks auf diesem System")
+    folder = yp.CACHE_AUDIO / f"{tid(188)}.m4a"
+    folder.mkdir()
+    (folder / "inhalt").write_bytes(b"x")
+    odd = yp.CACHE_AUDIO / f"{tid(188)}.unknown_video"
+    odd.write_bytes(b"x" * 10)
+    part = yp.CACHE_AUDIO / f"{tid(188)}.opus.part"
+    part.write_bytes(b"x" * 10)
+    assert yp.get_cached_audio_path(tid(188)) is None
+
+    win = cwin
+    win.queue = [make_track(188)]
+    win.play_index(0)
+    assert wait_until(qapp, lambda: win.player.sources == [f"{tid(188)}.webm"])
+    assert not link.is_symlink() and link.is_file()         # jetzt die echte, neu geladene Datei
+    assert target.exists()                                  # das Ziel des Symlinks bleibt unberührt
+    assert not folder.exists() and not odd.exists()
+    assert part.exists()                                    # unfertige Downloads bleiben zum Fortsetzen
 
 
 def test_prune_checks_protection_at_delete_time(yp):

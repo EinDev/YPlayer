@@ -4,4 +4,4 @@
 # Build-Werkzeug für Installer, Portable-ZIP und AppImage.
 pyinstaller>=6.0
 # Die Release-Jobs testen genau die Paketversionen, die sie anschließend bündeln.
-pytest>=8.0
+pytest>=9.0.3

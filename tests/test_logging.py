@@ -715,7 +715,9 @@ def test_search_failure_log_never_contains_the_query(yp, qapp, log_file, monkeyp
     yp.setup_logging(debug=True)
     worker.run()
     text = _log_text(yp)
-    assert "SearchWorker fehlgeschlagen: RuntimeError" in text and "Unable to download API page" in text
+    # Nur Typ und feste Einordnung - vom Fehlertext der Bibliothek gelangt nichts ins Protokoll
+    assert "SearchWorker fehlgeschlagen: RuntimeError (Seite nicht abrufbar)" in text
+    assert "Unable to download API page" not in text
     assert "peinlich" not in text and "Schlager" not in text
     assert len(errors) == 1
 

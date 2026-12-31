@@ -848,10 +848,8 @@ def test_window_ignores_avatar_outside_cache(yp, qapp, window, thumbs, tmp_path,
 
 
 def test_logout_removes_every_copy_of_the_session(yp, qapp, window, thumbs, png, monkeypatch):
-    monkeypatch.setattr(yp.QMessageBox, "question",
-                        staticmethod(lambda *a, **k: yp.QMessageBox.StandardButton.Yes))
-    monkeypatch.setattr(yp.QMessageBox, "information",
-                        staticmethod(lambda *a, **k: yp.QMessageBox.StandardButton.Ok))
+    monkeypatch.setattr(yp, "message_question", lambda *a, **k: yp.QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(yp, "message_information", lambda *a, **k: yp.QMessageBox.StandardButton.Ok)
     data = yp.DATA_DIR
     doomed = [
         yp.SESSION_FILE,
@@ -883,12 +881,14 @@ def test_logout_removes_every_copy_of_the_session(yp, qapp, window, thumbs, png,
 
 
 def test_session_expiry_also_removes_copies(yp, qapp, window, monkeypatch):
-    monkeypatch.setattr(yp.QMessageBox, "warning", staticmethod(lambda *a, **k: yp.QMessageBox.StandardButton.Ok))
+    monkeypatch.setattr(yp, "message_warning", lambda *a, **k: yp.QMessageBox.StandardButton.Ok)
     corrupt = yp.DATA_DIR / "google_session.json.corrupt"
     try:
         corrupt.write_text("cookie", encoding="utf-8")
         window.yt_instance = object()
-        window._expire_google_session()
+        window._suspend_google_session()
+        assert corrupt.exists()                     # ein Verdacht löscht nichts
+        window._on_google_session_checked(True)     # die Gegenprobe bestätigt das 401
         assert not corrupt.exists()
     finally:
         corrupt.unlink(missing_ok=True)
@@ -952,7 +952,7 @@ def test_audio_prune_behaviour_is_unchanged(yp, audio_dir, monkeypatch):
 
 
 def test_used_thumbnail_counts_as_fresh(yp, qapp, thumbs, opener, png):
-    path = thumbs / f"{VID}.jpg"
+    path = yp.thumb_cache_path("track", VID, GOOD_URL)
     path.write_bytes(png)
     stamp = time.time() - 3 * 86400
     os.utime(path, (stamp, stamp))

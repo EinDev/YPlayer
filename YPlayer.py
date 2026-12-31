@@ -108,20 +108,142 @@ def _venv_python_for_reexec(venv_dir=None, prefix=None, environ=None, entry_poin
     return venv_python
 
 
+def _interpreter_flags(flags=None):
+    """Schalter des laufenden Interpreters, die beim Neustart im Venv erhalten bleiben.
+
+    Ohne sie verlöre `python3 -I YPlayer.py` beim Wechsel stillschweigend seine
+    Abschottung (PYTHON*-Variablen, Benutzer-site-packages, Skriptordner im Suchpfad).
+    Weitergereicht werden nur Schalter, die einschränken oder nichts am Verhalten der
+    App ändern: -I, -E, -s, -P, -B, -O. Alles andere (-X, -W, -u, -v …) entfällt.
+    """
+    flags = sys.flags if flags is None else flags
+    result = []
+    if getattr(flags, "isolated", 0):
+        result.append("-I")
+    else:
+        if getattr(flags, "ignore_environment", 0):
+            result.append("-E")
+        if getattr(flags, "no_user_site", 0):
+            result.append("-s")
+        if getattr(flags, "safe_path", False):
+            result.append("-P")
+    if getattr(flags, "dont_write_bytecode", 0):
+        result.append("-B")
+    optimize = getattr(flags, "optimize", 0)
+    if isinstance(optimize, int) and optimize > 0:
+        result.append("-" + "O" * min(optimize, 2))
+    return result
+
+
+# Markierung, die install.sh in ein von ihm angelegtes Venv schreibt
+_VENV_MARKER_NAME = ".yplayer-venv"
+# False: Venvs aus der Zeit vor der Markierung (install.sh seither nicht erneut gelaufen)
+# werden weiter benutzt. Ist die Markierung vorhanden, muss sie in jedem Fall stimmen.
+_VENV_REQUIRE_MARKER = False
+
+
+def _venv_trust_problem(venv_python, require_marker=None):
+    """Grund (deutsch), warum das Venv von `venv_python` nicht gestartet wird; None, wenn nichts dagegen spricht.
+
+    Das Venv liegt im Datenverzeichnis und wird bei jedem Start aus dem Quellcode
+    ausgeführt - sein Inhalt ist also Code. Geprüft wird billig (ein paar stat-Aufrufe),
+    was sich prüfen lässt: Der Ordner, der ihn enthaltende Ordner, bin/, der Interpreter,
+    pyvenv.cfg und die site-packages-Ordner gehören dem eigenen Benutzer (oder root) und
+    sind für andere nicht beschreibbar (für die Gruppe nur, wenn es die eigene
+    Hauptgruppe ist - Systeme mit umask 002 und privater Benutzergruppe). Die Markierung
+    von install.sh muss, wenn vorhanden, eine eigene reguläre Datei sein.
+
+    Das schützt vor anderen Benutzern und vor einem Ordner, der mit fremden Rechten
+    zurückgespielt wurde - nicht vor Programmen, die unter dem eigenen Konto laufen:
+    die können das Venv (und YPlayer.py selbst) ohnehin ändern.
+    """
+    import stat as st_mode
+
+    if sys.platform == "win32" or not hasattr(os, "getuid"):
+        return None     # nur POSIX; unter Windows gibt es den Venv-Wechsel nicht
+    if require_marker is None:
+        require_marker = _VENV_REQUIRE_MARKER
+    uid, gid = os.getuid(), os.getgid()
+    venv_dir = os.path.dirname(os.path.dirname(os.path.abspath(venv_python)))
+
+    def check(path, follow=True, kind=None):
+        try:
+            st = os.stat(path) if follow else os.lstat(path)
+        except OSError as e:
+            return f"{path} ist nicht lesbar ({type(e).__name__})"
+        if kind == "dir" and not st_mode.S_ISDIR(st.st_mode):
+            return f"{path} ist kein Ordner"
+        if kind == "file" and not st_mode.S_ISREG(st.st_mode):
+            return f"{path} ist keine reguläre Datei"
+        if st.st_uid not in (uid, 0):
+            return f"{path} gehört einem anderen Benutzer"
+        if st_mode.S_ISLNK(st.st_mode):
+            return None     # Rechte eines Symlinks sind bedeutungslos; sein Besitzer ist geprüft
+        if st.st_mode & 0o002:
+            return f"{path} ist für alle Benutzer beschreibbar"
+        if st.st_mode & 0o020 and st.st_gid != gid:
+            return f"{path} ist für eine fremde Gruppe beschreibbar"
+        return None
+
+    checks = [
+        (os.path.dirname(venv_dir), True, "dir"),
+        (venv_dir, True, "dir"),
+        (os.path.join(venv_dir, "bin"), True, "dir"),
+        (venv_python, False, None),
+    ]
+    config = os.path.join(venv_dir, "pyvenv.cfg")
+    if os.path.lexists(config):
+        checks.append((config, False, "file"))
+    try:
+        lib_dir = os.path.join(venv_dir, "lib")
+        for name in sorted(os.listdir(lib_dir)) if os.path.isdir(lib_dir) else ():
+            site_packages = os.path.join(lib_dir, name, "site-packages")
+            if os.path.lexists(site_packages):
+                checks.append((site_packages, True, "dir"))
+    except OSError as e:
+        return f"{venv_dir}/lib ist nicht lesbar ({type(e).__name__})"
+    marker = os.path.join(venv_dir, _VENV_MARKER_NAME)
+    if os.path.lexists(marker):
+        checks.append((marker, False, "file"))
+    elif require_marker:
+        return f"die Markierung {_VENV_MARKER_NAME} von install.sh fehlt"
+    for path, follow, kind in checks:
+        problem = check(path, follow, kind)
+        if problem:
+            return problem
+    return None
+
+
+def _venv_is_trustworthy(venv_python):
+    """True, wenn in dieses Venv gewechselt werden darf; sonst wird der Grund gemeldet."""
+    problem = _venv_trust_problem(venv_python)
+    if problem is None:
+        return True
+    if sys.stderr is not None:
+        print(f"[YPlayer] Das Venv wird nicht benutzt: {problem}. "
+              "Bitte prüfen und ./install.sh erneut ausführen.", file=sys.stderr)
+    log.warning("Start: Venv wird nicht benutzt: %s", problem)
+    return False
+
+
 def _reexec_in_venv():
     after_reexec = bool(os.environ.get(_VENV_REEXEC_GUARD))
     venv_python = _venv_python_for_reexec()
+    venv_python = venv_python if venv_python and _venv_is_trustworthy(venv_python) else None
     if not venv_python:
         log.debug("Start: kein Wechsel ins Venv (nach Neustart im Venv: %s, gepackt: %s, Präfix: %s)",
                   after_reexec, bool(getattr(sys, "frozen", False)), sys.prefix)
         return
     os.environ[_VENV_REEXEC_GUARD] = "1"
     try:
-        os.execv(venv_python, [venv_python] + sys.argv)
+        os.execv(venv_python, [venv_python] + _interpreter_flags() + sys.argv)
     except OSError as e:
         # Defektes Venv: mit dem aktuellen Interpreter weitermachen
         os.environ.pop(_VENV_REEXEC_GUARD, None)
-        print(f"[YPlayer] Wechsel in das Venv fehlgeschlagen: {e}", file=sys.stderr)
+        # Die Schwärzung ist hier noch nicht geladen: nur Typ und Fehlernummer, kein Pfad
+        if sys.stderr is not None:
+            print("[YPlayer] Wechsel in das Venv fehlgeschlagen: %s (errno %s)" % (type(e).__name__, e.errno),
+                  file=sys.stderr)
         log.warning("Start: Wechsel in das Venv %s fehlgeschlagen: %s", venv_python, e)
 
 
@@ -143,23 +265,30 @@ _reexec_in_venv()
 
 import atexit
 import faulthandler
+import hashlib
 import json
 import ctypes
 import importlib.util
+import ipaddress
 import logging.handlers
 import math
 import random
 import platform
 import re
+import shutil
+import sqlite3
 import stat
 import tempfile
 import datetime
 import time
+import traceback
 import socket
 import struct
 import uuid
 import threading
 import subprocess
+import unicodedata
+import sysconfig
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -183,10 +312,159 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 
 # yt-dlp & ytmusicapi
+# yt-dlp lädt als Bibliothek von sich aus "Plugins": beliebige Python-Dateien aus
+# ~/.config/yt-dlp/plugins/, ~/.yt-dlp/plugins/, /etc/yt-dlp/plugins/ und jedem Ordner
+# "yt_dlp_plugins" in sys.path. Sie liefen in diesem Prozess, der die Google-Sitzung
+# hält. YPlayer braucht keine davon und schaltet sie ab. Die Variable wird bei jedem
+# Laden ausgewertet (yt_dlp/plugins.py: load_plugins) und muss deshalb gesetzt sein,
+# bevor yt_dlp importiert und der erste YoutubeDL angelegt wird.
+YTDLP_NO_PLUGINS_ENV = "YTDLP_NO_PLUGINS"
+os.environ[YTDLP_NO_PLUGINS_ENV] = "1"
+
 import yt_dlp
+import yt_dlp.cookies as _ytdlp_cookies
 from yt_dlp.cookies import extract_cookies_from_browser
 from ytmusicapi.auth.browser import sapisid_from_cookie, get_authorization, YTM_DOMAIN, initialize_headers
 from ytmusicapi import YTMusic
+try:
+    from ytmusicapi.exceptions import YTMusicServerError
+except ImportError:      # sehr alte ytmusicapi-Versionen kennen die Ausnahmeklassen nicht
+    class YTMusicServerError(Exception):    # type: ignore[no-redef]
+        """Platzhalter: von alten ytmusicapi-Versionen wird diese Klasse nie ausgelöst."""
+
+
+
+def _disable_ytdlp_plugins():
+    """Zweite Sicherung neben YTDLP_NO_PLUGINS: yt-dlp kennt danach keinen Plugin-Ordner mehr."""
+    os.environ[YTDLP_NO_PLUGINS_ENV] = "1"
+    try:
+        from yt_dlp.globals import plugin_dirs
+        plugin_dirs.value = []
+    except Exception:
+        # Ältere yt-dlp-Versionen kennen yt_dlp.globals nicht; dort gilt allein die Variable.
+        pass
+
+
+_disable_ytdlp_plugins()
+
+# Nur diese Extraktoren von yt-dlp darf YPlayer benutzen (reguläre Ausdrücke auf den
+# Extraktornamen, Option "allowed_extractors"). Alles andere - der generische Extraktor
+# für beliebige Webseiten, file://, die rund 1800 übrigen Seiten - bleibt ausgesperrt,
+# selbst wenn doch einmal eine fremde Adresse bei yt-dlp ankäme.
+YTDLP_EXTRACTORS_VIDEO = ("youtube",)                       # https://www.youtube.com/watch?v=<id>
+YTDLP_EXTRACTORS_SEARCH = ("youtube", "youtube:search")     # zusätzlich "ytsearchN:<Text>"
+
+
+# -----------------------------------------------------------------------------
+# Hilfsprogramme von yt-dlp (deno, ffmpeg/ffprobe)
+#
+# yt-dlp startet sie von sich aus über ihren bloßen Namen. Unter Windows sucht es
+# "deno" dabei ausdrücklich auch im aktuellen Arbeitsverzeichnis (yt_dlp/utils/
+# _jsruntime.py: _find_exe, samt .bat/.cmd), und Windows selbst löst "ffmpeg" ebenfalls
+# zuerst über das Arbeitsverzeichnis auf. Eine dort abgelegte deno.exe/ffmpeg.exe -
+# etwa im Download-Ordner, aus dem der portable Build gestartet wird - liefe beim
+# ersten Titel. Deshalb sucht YPlayer die Programme selbst (nie im Arbeitsverzeichnis)
+# und übergibt yt-dlp nur absolute Pfade; zusätzlich verlässt main() unter Windows
+# das Arbeitsverzeichnis (siehe _leave_untrusted_cwd).
+# -----------------------------------------------------------------------------
+# Unter Windows nur echte Programme - keine .bat/.cmd, die über cmd.exe liefen
+_HELPER_EXTENSIONS_WINDOWS = (".exe", ".com")
+# ffmpeg nicht gefunden: yt-dlp bekommt einen Ort, den es nicht geben kann (unterhalb
+# einer Datei), und arbeitet dann ohne ffmpeg, statt den bloßen Namen zu starten.
+_NO_FFMPEG_LOCATION = os.path.join(os.path.abspath(__file__), "ffmpeg-nicht-gefunden")
+_HELPER_OPTIONS_LOCK = threading.Lock()
+_HELPER_OPTIONS: dict[str, Any] | None = None
+
+
+def _helper_search_dirs(environ=None):
+    """Ordner für Hilfsprogramme: Programmordner (gepackter Build), Skriptordner der
+    Python-Umgebung (dorthin installiert pip "deno") und die absoluten Einträge von PATH.
+
+    Relative PATH-Einträge ("", ".", "bin") hängen vom Arbeitsverzeichnis ab und entfallen.
+    """
+    environ = os.environ if environ is None else environ
+    candidates: list[str | None] = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+    try:
+        candidates.append(sysconfig.get_path("scripts"))
+    except Exception:
+        pass
+    for entry in str(environ.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        # Unter Windows ist auch "\\tools" (ohne Laufwerk) vom aktuellen Laufwerk abhängig
+        if entry and os.path.isabs(entry) and (os.name != "nt" or os.path.splitdrive(entry)[0]):
+            candidates.append(entry)
+    dirs: list[str] = []
+    seen = set()
+    for directory in candidates:
+        if not directory or not os.path.isabs(directory):
+            continue
+        key = os.path.normcase(os.path.normpath(directory))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(directory)
+    return dirs
+
+
+def find_helper(name, environ=None, platform=None):
+    """Absoluter Pfad eines Hilfsprogramms oder None - gesucht wird nie im Arbeitsverzeichnis."""
+    platform = sys.platform if platform is None else platform
+    extensions = _HELPER_EXTENSIONS_WINDOWS if platform == "win32" else ("",)
+    for directory in _helper_search_dirs(environ):
+        for extension in extensions:
+            candidate = os.path.join(directory, name + extension)
+            try:
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    return os.path.abspath(candidate)
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def ytdlp_helper_options():
+    """Optionen für jeden YoutubeDL-Aufruf: deno und ffmpeg nur über absolute, selbst ermittelte Pfade.
+
+    Die Suche läuft einmal je Programmlauf. Ohne deno gibt es keine JavaScript-Laufzeit
+    (yt-dlp weicht dann wie bisher auf den eingeschränkten Abrufweg aus), ohne ffmpeg
+    keine Nachbearbeitung - in beiden Fällen startet yt-dlp nichts über einen bloßen Namen.
+    """
+    global _HELPER_OPTIONS
+    with _HELPER_OPTIONS_LOCK:
+        if _HELPER_OPTIONS is None:
+            deno, ffmpeg = find_helper("deno"), find_helper("ffmpeg")
+            log.info("Hilfsprogramme: deno %s, ffmpeg %s",
+                     "gefunden" if deno else "nicht gefunden", "gefunden" if ffmpeg else "nicht gefunden")
+            _HELPER_OPTIONS = {
+                "js_runtimes": {"deno": {"path": deno}} if deno else {},
+                "ffmpeg_location": ffmpeg or _NO_FFMPEG_LOCATION,
+            }
+        # Kopie: yt-dlp verändert die übergebenen Wörterbücher
+        return {"js_runtimes": {k: dict(v) for k, v in _HELPER_OPTIONS["js_runtimes"].items()},
+                "ffmpeg_location": _HELPER_OPTIONS["ffmpeg_location"]}
+
+
+def _leave_untrusted_cwd(platform=None):
+    """Windows: wechselt beim Start in das Datenverzeichnis und liefert es (sonst None).
+
+    Windows sucht Programme, die über ihren bloßen Namen gestartet werden, auch im
+    aktuellen Arbeitsverzeichnis - und das ist der Ordner, aus dem YPlayer gestartet
+    wurde (Downloads, ein USB-Stick, ein entpacktes Archiv). YPlayer selbst benutzt
+    keine relativen Pfade; nach dem Wechsel kann auch keine Bibliothek mehr versehentlich
+    etwas aus diesem Ordner ausführen. Unter Linux gilt das Arbeitsverzeichnis nicht als
+    Suchort, dort bleibt alles wie es ist.
+    """
+    platform = sys.platform if platform is None else platform
+    if platform != "win32":
+        return None
+    for candidate in (str(DATA_DIR), os.path.dirname(os.path.abspath(sys.executable))):
+        try:
+            os.chdir(candidate)
+            return candidate
+        except OSError as e:
+            log.warning("Arbeitsverzeichnis konnte nicht gewechselt werden: %s", type(e).__name__)
+    return None
+
 
 # -----------------------------------------------------------------------------
 # Pfade & Verzeichnisse (Plattformübergreifend Linux & Windows)
@@ -227,14 +505,24 @@ def _restrict_permissions(path, mode):
         pass
 
 
+def _early_eprint(message):
+    """Meldung auf stderr, geschwärzt sobald die Schwärzung (weiter unten) geladen ist."""
+    printer = globals().get("_eprint")
+    if printer is not None:
+        printer(message)
+    elif sys.stderr is not None:
+        # Beim Laden des Moduls: der Text nennt Pfade, das Home-Verzeichnis wird wenigstens gekürzt
+        print("[YPlayer] " + str(message).replace(os.path.expanduser("~"), "~"), file=sys.stderr)
+
+
 def ensure_app_dirs():
     """Legt Daten- und Cache-Verzeichnisse an, ohne bei Fehlern den Start abzubrechen."""
-    for directory in (DATA_DIR, CACHE_THUMBS, CACHE_AUDIO):
+    for directory in (DATA_DIR, CACHE_DIR, CACHE_THUMBS, CACHE_AUDIO):
         try:
-            directory.mkdir(parents=True, exist_ok=True)
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as e:
             msg = f"Verzeichnis {directory} konnte nicht angelegt werden: {e}"
-            print(f"[YPlayer] {msg}", file=sys.stderr)
+            _early_eprint(msg)
             log.warning("%s", msg)
             STARTUP_WARNINGS.append(msg)
     # Das Datenverzeichnis enthält Google-Sitzungscookies -> für andere Benutzer sperren.
@@ -243,6 +531,19 @@ def ensure_app_dirs():
     for private_file in PRIVATE_FILES:
         if private_file.is_file():
             _restrict_permissions(private_file, 0o600)
+    # Auch der Cache verrät etwas über den Benutzer: die Dateinamen im Audio- und
+    # Thumbnail-Cache sind Video-IDs (also der Hörverlauf), die Profilbilder tragen
+    # Konto-Kennungen. Ordner, die ältere Versionen mit 0755 angelegt haben, werden
+    # nachgezogen; damit sind auch alle darin liegenden Dateien für andere unerreichbar.
+    for cache_dir in (CACHE_DIR, CACHE_THUMBS, CACHE_AUDIO):
+        _restrict_permissions(cache_dir, 0o700)
+    try:
+        avatars = [p for p in CACHE_THUMBS.iterdir() if p.name.startswith(("google_avatar_", "discord_avatar_"))]
+    except OSError:
+        avatars = []
+    for avatar in avatars:
+        if avatar.is_file() and not avatar.is_symlink():
+            _restrict_permissions(avatar, 0o600)
 
 
 ensure_app_dirs()
@@ -267,51 +568,309 @@ LOG_BACKUP_COUNT = 3                    # yplayer.log.1 … yplayer.log.3
 LOG_DEBUG_ENV = "YPLAYER_DEBUG"         # 1 | true | yes | on  (wie der Schalter --debug)
 LOG_DEBUG_FLAG = "--debug"
 LOG_FORMAT = "%(asctime)s %(levelname)-8s [%(threadName)s] %(message)s"
-LOG_EXC_MAX_LEN = 500
+LOG_EXC_MAX_LEN = 200                   # Auszug eines Ausnahmetexts (log_exc, Traceback-Endzeilen)
+LOG_EXC_INPUT_MAX_LEN = 2000            # so viel eines fremden Fehlertexts wird überhaupt angesehen
 LOG_TEXT_MAX_LEN = 20000                # längere Meldungen/Tracebacks werden gekürzt (begrenzt auch die Filterzeit)
 QT_LOG_MAX_MESSAGES = 200               # danach werden Qt-Meldungen nicht mehr protokolliert
+QT_LOG_MESSAGE_MAX_LEN = 500
 LOG_MAX_UNCAUGHT = 25                   # so viele unbehandelte Ausnahmen je Lauf erhalten einen Traceback
 LOG_REDACTED = "[geschwärzt]"
+LOG_MASKED = "[…]"                      # persönlicher Text (Titel, Namen, Suchanfragen), kein Geheimnis
+LOG_TRUNCATED = " … [gekürzt]"
+LOG_CHUNK_LEN = 4096                    # so viel Text sieht ein regulärer Ausdruck höchstens am Stück
+LOG_TOKEN_MAX_LEN = 1024                # längere Zeichenketten ohne Leerraum werden als Ganzes geschwärzt
+LOG_TRACEBACK_PREFIX = "  | "           # Folgezeilen eines Tracebacks: nie mit einem Zeitstempel verwechselbar
+_LOG_MARKERS = (LOG_REDACTED, LOG_MASKED, "[E-Mail]", "[IP]", "[ID]", "[Benutzer]", "?…", "/…")
 
-_LOG_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{1,15})://([^\s'\"<>\\]+)")
+# --- Regeln für reguläre Ausdrücke in diesem Abschnitt -----------------------
+# Python kennt kein Zeitlimit für `re`, und `re` hält die GIL: ein Muster mit
+# mehrdeutigen Alternativen oder verschachtelten Wiederholungen friert die ganze
+# Oberfläche ein. Deshalb gilt hier:
+#   * keine verschachtelten Wiederholungen, keine überlappenden Alternativen;
+#   * jede Wiederholung ist entweder begrenzt ({0,64}) oder das Muster kann nur
+#     am Anfang eines Laufs beginnen (Lookbehind), sodass kein Zeichen von mehr
+#     als einem Startpunkt aus mehrfach gelesen wird;
+#   * Werte in Anführungszeichen und alles "bis zum Zeilenende" wird von Hand
+#     durchlaufen (_log_value_end), nicht per Muster;
+#   * zusätzlich sieht kein Muster mehr als LOG_CHUNK_LEN Zeichen am Stück.
+# tests/test_logging.py misst die Laufzeit mit feindlichen Eingaben bis 1 MB.
+# -----------------------------------------------------------------------------
+_LOG_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{1,15})://([^\s'\"<>\\]{1,2048})")
 _LOG_URL_PARTS_RE = re.compile(r"([^/?#]*)([^?#]*)(.*)", re.DOTALL)
 _LOG_URL_VIDEO_RE = re.compile(r"[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)")
-# Kopfzeilen, deren Wert vollständig geheim ist: bis zum Zeilenende bzw. schließenden Anführungszeichen
-_LOG_HEADER_RE = re.compile(
-    r"(?i)(?P<key>[\"']?\b(?:proxy-authorization|authorization|set-cookie|cookie|x-goog-visitor-id"
-    r"|x-youtube-identity-token|x-goog-pageid)\b[\"']?\s*[:=]\s*)"
-    r"(?:\[geschwärzt\]|(?P<q>[\"'])(?:\\.|(?!(?P=q)).)*(?P=q)|[^\r\n]*)"
-)
-_LOG_AUTH_SCHEME_RE = re.compile(r"(?i)\b(SAPISID(?:1P|3P)?HASH|Bearer|Basic)\s+[^\s'\",;]+")
-# Benannte Geheimnisse (key=value, key: value, "key": "value"): Cookie-Namen von Google
-# (SID, HSID, SAPISID, __Secure-3PAPISID, SIDCC, …), Tokens, Nonces, Signaturen.
-_LOG_SECRET_KEY_RE = re.compile(
-    r"(?i)(?P<key>[\"']?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*(?:sid(?:cc|ts)?|token|secret|passwor[dt]|passwd|nonce"
-    r"|signature|api[_-]?key)|sig|lsig|login_info|visitor_info1_live|visitor_privacy_metadata|visitor_data|ysc"
-    r"|__secure-[a-z0-9_-]+|__host-[a-z0-9_-]+)[\"']?\s*[:=]\s*)"
-    r"(?P<val>(?P<q>[\"'])(?:\\.|(?!(?P=q)).)*(?P=q)|[^\s;,&'\"})]+)"
-)
-# Cookie-Kopfzeile ohne Schlüsselwort davor: "a=1; b=2; c=3"
-_LOG_COOKIE_RUN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]+=[^;\s]*;[ \t]*)+[A-Za-z0-9_.-]+=[^;\s]*")
-_LOG_COOKIE_PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=[^;\s]*")
-_LOG_DISCORD_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:mfa\.[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,})"
-)
+_LOG_URL_SECRET_SEGMENTS = frozenset({"sig", "lsig", "signature", "ip", "token", "key", "expire", "ei", "id", "pot"})
+_LOG_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.~%-]{1,64}=[^\s'\"<>]{0,2048}")
+# "ytsearch5:", "ytsearchdate:", "scsearchall:" - Suchpräfixe von yt-dlp; dahinter steht die Suchanfrage
+_LOG_VIDEO_QUERY_RE = re.compile(r"\?v=[A-Za-z0-9_-]{11}[.,;:!)]{0,2}")
+_LOG_SEARCH_PREFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])((?:(?:yt|ytm|sc|gv|yv|nico|bili)search(?:date)?(?:[0-9]{1,4}|all)?"
+    r"|[a-z]{2,12}search(?:date)?(?:[0-9]{1,4}|all)):)(?!//)")
+_LOG_AUTH_SCHEME_RE = re.compile(r"(?i)\b(SAPISID(?:1P|3P)?HASH|Bearer|Basic)[ \t]{1,8}[^\s'\",;\[]{1,2048}")
+_LOG_IDENT_RE = re.compile(r"[A-Za-z0-9_-]+")
+# Cookie-Kopfzeile ohne Schlüsselwort davor: "a=1; b=2; c=3" (beginnt nur am Anfang eines Abschnitts)
+_LOG_COOKIE_RUN_RE = re.compile(
+    r"(?<![^\s;])[^\s;=]{1,64}=[^\s;]{0,1024};[ \t]{0,4}[^\s;=]{1,64}=[^\s;]{0,1024}(?:;[ \t]{0,4}[^\s;]{0,1024}){0,256}")
 _LOG_UUID_RE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])")
-_LOG_HEX_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{32,}(?![0-9A-Za-z])")
-# Base64 mit "/" (z. B. SAPISID-Werte): nicht mitten in einem Pfad beginnen
-_LOG_BASE64_RE = re.compile(
-    r"(?<![A-Za-z0-9+/._~-])(?=[A-Za-z0-9+/]*[0-9])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z])"
-    r"[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}"
-)
-# Lange, zufällig aussehende Zeichenketten (Ziffer + Klein- + Großbuchstabe, ab 24 Zeichen)
-_LOG_OPAQUE_RE = re.compile(
-    r"(?<![A-Za-z0-9_+-])(?=[A-Za-z0-9_+-]*[0-9])(?=[A-Za-z0-9_+-]*[a-z])(?=[A-Za-z0-9_+-]*[A-Z])"
-    r"[A-Za-z0-9_+-]{24,}={0,2}"
-)
-_LOG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{32,}(?![A-Za-z0-9])")
-_LOG_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_LOG_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LOG_OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9_+/.-]+")
+_LOG_OPAQUE_SPLIT_RE = re.compile(r"([./])")
+_LOG_WORD_RE = re.compile(r"PyQt|Qt|Py(?=[A-Z])|DBus|[A-Z]?[a-z]{2,}|[A-Z]{3,}")
+_LOG_HEX_ADDRESS_RE = re.compile(r"0[xX][0-9a-fA-F]{1,16}")
+_LOG_PADDING_RE = re.compile(r"(\[geschwärzt\])={1,2}")
+_LOG_USERINFO_RE = re.compile(r"(?<![\w.%+~-])[\w.%+~-]{1,64}:[^\s@/:'\"\[\]]{1,128}@(?=[\w\[])")
+_LOG_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
+_LOG_IPV4_RE = re.compile(r"(?<![\w.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?![\w]|\.[0-9])")
+_LOG_IPV6_RE = re.compile(r"(?<![\w:.])[0-9A-Fa-f:]{3,45}(?![\w:])")
+_LOG_VERSION_CONTEXT_RE = re.compile(r"(?i)(?:version|ver\.?|qt|python|pyqt[0-9]?|yt-dlp|ytmusicapi|windows|kernel)[ :=]{1,3}\Z")
+_LOG_LONG_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])[0-9]{17,20}(?![A-Za-z0-9])")
+_LOG_POSIX_HOME_RE = re.compile(r"(?<![\w.-])(/home/|/Users/)(?!\[Benutzer\])[^/\s'\":]{1,64}")
+_LOG_WINDOWS_HOME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([A-Za-z]:[\\/]{1,2}Users[\\/]{1,2})(?!\[Benutzer\])"
+    r"(?:[^\\/\r\n'\":*?<>|]{1,64}(?=[\\/])|[^\\/\s'\":*?<>|]{1,64})")
+_LOG_HANDLE_RE = re.compile(r"(?<![\w@.])@[\w.-]{3,30}")
+_LOG_QUOTED_RE = re.compile(r"(?<![\w\\])(['\"])((?:(?!\1)[^\\\n]|\\.){0,300})\1(?!\w)")
+_LOG_SAFE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,59}(?:\.[A-Za-z_][A-Za-z0-9_]{0,59}){0,5}")
+_LOG_SAFE_NUMBER_RE = re.compile(r"[-+]?[0-9]{1,12}(?:\.[0-9]{1,6})?")
+_LOG_BRACKET_TAG_RE = re.compile(r"\[[^\[\]{}'\"\n]{1,24}\]")
+_LOG_EXC_LINE_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.]{0,100})(?:: (.*))?")
+# Steuersequenzen eines Terminals (CSI, OSC samt Inhalt, Zeichensatzwahl, Einzelbefehle) - auch in der 8-Bit-Form
+_LOG_ANSI_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-9;:<=>?]{0,32}[ -/]{0,4}[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\n]{0,512}(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[()*+][0-9A-Za-z]|\x1b[=>78cDEHMNOZ]")
+# Unsichtbare Formatzeichen (weicher Trennstrich, Breite null, Schreibrichtung): Sie könnten
+# ein Geheimnis in Stücke teilen, die keine Regel mehr erkennt, oder die Anzeige umkehren.
+_LOG_FORMAT_CHARS_RE = re.compile("[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
+_LOG_NONPRINTABLE_RE = re.compile(r"[^ -~]")
+_LOG_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+# Schlüsselnamen werden vor dem Vergleich kleingeschrieben und von "_" und "-" befreit:
+# access_token, accessToken und Access-Token sind derselbe Schlüssel.
+_LOG_HEADER_KEYS = frozenset({
+    "authorization", "proxyauthorization", "cookie", "setcookie", "xgoogvisitorid", "xyoutubeidentitytoken",
+    "xgoogpageid"})
+_LOG_STRONG_PARTS = (
+    "token", "secret", "passwor", "passwd", "passphrase", "nonce", "signature", "apikey", "visitordata", "visitorid",
+    "credential", "apisid", "logininfo", "privatekey", "sessionkey", "authkey")
+_LOG_COOKIE_KEYS = frozenset({
+    "ysc", "sig", "lsig", "visitorinfo1live", "visitorprivacymetadata", "pref", "socs", "consent", "nid", "aec"})
+_LOG_WEAK_KEYS = frozenset({"code", "key", "auth", "authcode", "otp", "pin", "challenge", "verifier", "codeverifier"})
+_LOG_PII_KEYS = frozenset({
+    "username", "globalname", "displayname", "nickname", "nick", "email", "mail", "phone", "accountname",
+    "channelhandle", "handle", "firstname", "lastname", "fullname", "givenname", "familyname", "user",
+    "discriminator"})
+# Nur als Schlüssel in Anführungszeichen (dict-/JSON-Darstellungen von Server-Antworten)
+_LOG_PII_QUOTED_KEYS = frozenset({
+    "title", "name", "artist", "artists", "album", "author", "uploader", "channel", "description", "query", "q",
+    "searchquery", "playlist", "text", "label", "subtitle", "byline", "owner"})
+_LOG_VALUE_CONNECTORS = ("is ", "was ", "ist ", "war ", "lautet ", "value ", "wert ")
+_LOG_BARE_VALUE_END = frozenset(" \t\r\n;,&'\"})]>")
+_LOG_COOKIE_VALUE_END = frozenset(" \t\r\n;'\"")       # Cookie-Werte enthalten "&", "," und Klammern
+_LOG_PLAIN_VALUES = frozenset({"none", "null", "true", "false", "nil", "undefined", "unknown", "unbekannt"})
+# Ausnahmen, deren Text Bezeichner in Anführungszeichen nennt ('NoneType', 'keyring'), keine Inhalte
+_LOG_IDENTIFIER_EXCEPTIONS = frozenset({
+    "AttributeError", "TypeError", "NameError", "ImportError", "ModuleNotFoundError", "UnboundLocalError",
+    "NotImplementedError"})
+_LOG_TRACEBACK_FIXED_LINES = (
+    "Traceback (most recent call last):", "Stack (most recent call last):",
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:")
+
+
+def _log_key_tier(name):
+    """Ordnet einen Schlüsselnamen ein: header, strong, cookie, weak, pii, pii_quoted oder None."""
+    if len(name) > 64:
+        return None
+    lowered = name.lower()
+    key = lowered.replace("_", "").replace("-", "")
+    if len(key) < 1 or key.isdigit():
+        return None
+    if key in _LOG_HEADER_KEYS:
+        return "header"
+    if lowered.startswith(("__secure-", "__host-")):
+        return "cookie"
+    for part in _LOG_STRONG_PARTS:
+        if part in key:
+            return "strong"
+    if key in _LOG_COOKIE_KEYS or key.endswith(("sid", "sidcc", "sidts")):
+        return "cookie"
+    if key in _LOG_WEAK_KEYS:
+        return "weak"
+    if key in _LOG_PII_KEYS:
+        return "pii"
+    if key in _LOG_PII_QUOTED_KEYS:
+        return "pii_quoted"
+    return None
+
+
+_log_key_tiers: dict[str, str | None] = {}
+
+
+def _log_cached_key_tier(name):
+    try:
+        return _log_key_tiers[name]
+    except KeyError:
+        if len(_log_key_tiers) > 4096:
+            _log_key_tiers.clear()
+        tier = _log_key_tiers[name] = _log_key_tier(name)
+        return tier
+
+
+def _log_line_end(text, start):
+    end = text.find("\n", start)
+    return len(text) if end < 0 else end
+
+
+def _log_value_end(text, start, to_line_end=False, stops=None):
+    """Ende des Werts, der bei `start` beginnt: (Index, reicht bis zum Zeilenende).
+
+    Von Hand statt per Muster: Ein Wert in Anführungszeichen mit Rückstrichen ist
+    für `re` die klassische Falle (exponentielle Laufzeit bei fehlendem Abschluss).
+    Fehlt das schließende Anführungszeichen, gilt der Rest der Zeile als Wert.
+    """
+    n = len(text)
+    pos = start
+    if pos < n and text[pos] in "bB" and pos + 1 < n and text[pos + 1] in "\"'":
+        pos += 1                                    # b'…' (bytes-Darstellung)
+    quote = ""
+    if text.startswith(('\\"', "\\'"), pos):
+        quote = text[pos:pos + 2]                   # \"…\" (JSON innerhalb einer Zeichenkette)
+    elif pos < n and text[pos] in "\"'":
+        quote = text[pos]
+    if quote:
+        i = pos + len(quote)
+        limit = min(n, i + LOG_CHUNK_LEN)
+        while i < limit:
+            ch = text[i]
+            if ch == "\n":
+                break
+            if len(quote) == 2:
+                if text.startswith(quote, i):
+                    return i + 2, False
+            elif ch == "\\":
+                i += 2
+                continue
+            elif ch == quote:
+                return i + 1, False
+            i += 1
+        end = _log_line_end(text, start)
+        return end, True
+    if to_line_end:
+        return _log_line_end(text, start), True
+    i = start
+    limit = min(n, start + LOG_TOKEN_MAX_LEN)
+    stops = _LOG_BARE_VALUE_END if stops is None else stops
+    while i < limit and text[i] not in stops:
+        if text[i] == "[":
+            # Eine bereits eingesetzte Marke ("[Benutzer]") gehört als Ganzes zum Wert
+            marker = next((m for m in _LOG_MARKERS if text.startswith(m, i)), "")
+            i += max(1, len(marker))
+            continue
+        i += 1
+    return i, False
+
+
+def _log_separator(text, pos):
+    """Trenner nach einem Schlüsselnamen: (Beginn des Werts, "eq" | "ws") oder None."""
+    n = len(text)
+    i = pos
+    quoted = False
+    if text.startswith(('\\"', "\\'"), i):
+        i += 2
+        quoted = True
+    elif i < n and text[i] in "\"'":
+        i += 1
+        quoted = True
+    j = i
+    while j < n and j - i < 8 and text[j] in " \t":
+        j += 1
+    if j < n and text[j] in ":=":
+        j += 1
+        k = j
+        while k < n and k - j < 8 and text[k] in " \t":
+            k += 1
+        return k, "eq"
+    if j > i and not quoted:
+        for connector in _LOG_VALUE_CONNECTORS:
+            if text.startswith(connector, j):
+                j += len(connector)
+                break
+        return j, "ws"
+    return None
+
+
+def _log_looks_random(value):
+    """Für "token <wert>" ohne Trennzeichen: sieht das nächste Wort wie ein Wert aus (nicht wie Prosa)?"""
+    core = value.strip("\"'")
+    if len(core) < 4:
+        return False
+    if any(ch.isdigit() for ch in core) or len(core) >= 16:
+        return True
+    letters = [ch for ch in core if ch.isalpha()]
+    return len(letters) >= 8 and _log_word_coverage(core, len(letters)) < 0.5
+
+
+def _redact_key_values(text):
+    """Schwärzt Werte hinter Schlüsselnamen (Kopfzeilen, Tokens, Cookies, Kontodaten).
+
+    Liefert (Text, offen): `offen` meldet, dass die letzte Schwärzung bis zum Ende
+    des Textes reichte, ohne dass die Zeile dort endete (siehe redact_log_text).
+    """
+    out = []
+    last = 0
+    pos = 0
+    n = len(text)
+    open_end = False
+    while pos < n:
+        match = _LOG_IDENT_RE.search(text, pos)
+        if match is None:
+            break
+        pos = match.end()
+        tier = _log_cached_key_tier(match.group())
+        if tier is None:
+            continue
+        separator = _log_separator(text, pos)
+        if separator is None:
+            continue
+        start, kind = separator
+        if start >= n or text.startswith((LOG_REDACTED, LOG_MASKED), start):
+            continue
+        key_quoted = match.start() > 0 and text[match.start() - 1] in "\"'"
+        if kind == "ws" and (tier not in ("strong", "pii") or (tier == "pii" and len(match.group()) < 8)):
+            continue
+        if tier == "pii_quoted" and not key_quoted:
+            continue
+        if text[start] in "{[(" and tier != "header":
+            continue                    # verschachtelte Struktur: deren Schlüssel werden einzeln geprüft
+        if tier == "pii" and kind == "ws":
+            # "accountName Max Mustermann": bis zum nächsten Satzzeichen
+            end = start
+            limit = min(n, start + 80)
+            while end < limit and text[end] not in ".;,:\n()[]{}":
+                end += 1
+            to_line_end = False
+        else:
+            end, to_line_end = _log_value_end(text, start, to_line_end=tier == "header",
+                                              stops=_LOG_COOKIE_VALUE_END if tier == "cookie" else None)
+        value = text[start:end]
+        if not value.strip():
+            continue
+        if kind == "ws" and tier == "strong" and not _log_looks_random(value):
+            continue
+        bare = value.strip("\"'").lower()
+        if tier in ("weak", "pii", "pii_quoted") and bare in _LOG_PLAIN_VALUES:
+            continue
+        if tier == "weak":
+            digits = sum(ch.isdigit() for ch in bare)
+            if not digits or (bare.isdigit() and digits <= 5):
+                continue                # "code=403", "key=Space": kein Geheimnis
+        out.append(text[last:start])
+        out.append(LOG_MASKED if tier in ("pii", "pii_quoted") else LOG_REDACTED)
+        last = pos = end
+        open_end = to_line_end and end >= n
+    if not out:
+        return text, False
+    out.append(text[last:])
+    return "".join(out), open_end
 
 
 def _redact_log_url(match):
@@ -329,6 +888,13 @@ def _redact_log_url(match):
     if bare_host == "googlevideo.com" or bare_host.endswith(".googlevideo.com"):
         # Medien-URLs tragen ihre Signatur teils im Pfad
         path, tail = ("/…" if path or tail else ""), ""
+    elif path.count("/") > 2:
+        # ".../signature/<wert>/ip/<wert>": Wert-Abschnitte hinter sprechenden Namen entfernen
+        segments = path.split("/")
+        for i in range(1, len(segments)):
+            if segments[i - 1].lower() in _LOG_URL_SECRET_SEGMENTS and segments[i]:
+                segments[i] = "…"
+        path = "/".join(segments)
     if tail:
         # Die Video-ID ist kein Geheimnis und für die Fehlersuche der wichtigste Teil
         video = _LOG_URL_VIDEO_RE.search(tail) if _is_youtube_domain(bare_host) or bare_host == "youtu.be" else None
@@ -336,17 +902,147 @@ def _redact_log_url(match):
     return f"{scheme}://{host}{path}{tail}{trailing}"
 
 
-def _redact_secret_value(match):
-    if match.group("val").startswith(LOG_REDACTED[:-1]):
-        return match.group(0)       # bereits geschwärzt
-    return match.group("key") + LOG_REDACTED
-
-
 def _redact_cookie_run(match):
-    return _LOG_COOKIE_PAIR_RE.sub(lambda pair: f"{pair.group(1)}={LOG_REDACTED}", match.group(0))
+    parts = []
+    for segment in match.group(0).split(";"):
+        name, eq, value = segment.partition("=")
+        if eq and value and not value.startswith((LOG_REDACTED, LOG_MASKED)):
+            segment = f"{name}={LOG_REDACTED}"
+        parts.append(segment)
+    return ";".join(parts)
 
 
-_log_home_cache: dict[str, list[str]] = {}
+def _log_word_coverage(text, letters):
+    """Anteil der Buchstaben, die in wortartigen Läufen stehen ("YoutubeDL" ~1, "hJ8kLmN0" ~0)."""
+    if not letters:
+        return 1.0
+    return sum(len(word) for word in _LOG_WORD_RE.findall(text)) / letters
+
+
+def _log_is_opaque(atom):
+    """Sieht ein Abschnitt aus [A-Za-z0-9_+-] nach einem Zufallswert aus (Token, Cookie, Hash)?
+
+    Video-IDs (11 Zeichen) bleiben lesbar, ebenso Wörter, Modul- und Dateinamen,
+    Versionen und Speicheradressen. Ab 12 Zeichen entscheidet, ob die Buchstaben
+    Wörter bilden; die alten, strengeren Grenzen (24/32 Zeichen) gelten unabhängig davon.
+    """
+    core = atom.strip("_-+")
+    n = len(core)
+    if n < 12 or _LOG_HEX_ADDRESS_RE.fullmatch(core):
+        return False
+    digits = lower = upper = 0
+    for ch in core:
+        if ch.isdigit():
+            digits += 1
+        elif ch.islower():
+            lower += 1
+        elif ch.isupper():
+            upper += 1
+    letters = lower + upper
+    for piece in re.split(r"[_+-]", core) if n >= 32 else ():
+        if len(piece) >= 32 and (not piece.isalpha() or all(ch in "abcdefABCDEF" for ch in piece)):
+            return True                 # Hex-Hashes und lange Kennungen, auch als "a_<hash>"
+    if n >= 24 and digits and lower and upper:
+        return True
+    if letters < 6:
+        return False                    # Zahlen, Zeitstempel
+    if digits >= 4 and n >= 16 and letters == sum(ch in "abcdefABCDEF" for ch in core):
+        return True                     # kürzere Hex-Werte ("cafe…" zählt sonst als Wort)
+    coverage = _log_word_coverage(core, letters)
+    if digits:
+        return coverage < 0.5
+    return bool(lower and upper) and n >= 16 and coverage < 0.34
+
+
+def _log_is_natural(part):
+    letters = sum(ch.isalpha() for ch in part)
+    return letters >= 3 and _log_word_coverage(part, letters) >= 0.75
+
+
+def _redact_opaque_run(match):
+    run = match.group(0)
+    if len(run) < 12:
+        return run
+    pieces = _LOG_OPAQUE_SPLIT_RE.split(run)        # Abschnitt, Trenner, Abschnitt, …
+    parts = pieces[0::2]
+    marks = [_log_is_opaque(part) for part in parts]
+    text = match.string
+    before = text[match.start() - 1] if match.start() else ""
+    # Base64 mit "/" (SAPISID: "<16 Zeichen>/<17 Zeichen>"), sofern es kein Pfad ist
+    i = 0
+    while i < len(parts):
+        j = i
+        while 2 * j + 1 < len(pieces) and pieces[2 * j + 1] == "/":
+            j += 1
+        if j > i:
+            group = parts[i:j + 1]
+            joined = "".join(group)
+            prev = before if i == 0 else pieces[2 * i - 1]
+            path_like = not group[0] or prev in ("/", ".", "~", "\\") or "" in group[1:-1] or any(
+                _log_is_natural(part) for part in group)
+            if not path_like and len(joined) >= 12:
+                has_all = (any(ch.isdigit() for ch in joined) and any(ch.islower() for ch in joined)
+                           and any(ch.isupper() for ch in joined))
+                letters = sum(ch.isalpha() for ch in joined)
+                if has_all and (len(joined) >= 24 or (len(group) <= 3 and _log_word_coverage(joined, letters) < 0.5)):
+                    for k in range(i, j + 1):
+                        marks[k] = True
+        i = j + 1
+    if not any(marks):
+        return run
+    # "<zufall>.GaBcDe.<zufall>" (Discord-Token): kurze, nicht wortartige Nachbarn gehören dazu
+    for i, part in enumerate(parts):
+        if marks[i] or len(part) < 4 or not any(ch.isalpha() for ch in part) or _log_is_natural(part):
+            continue
+        neighbours = [k for k in (i - 1, i + 1) if 0 <= k < len(parts) and pieces[2 * min(i, k) + 1] == "."]
+        if any(marks[k] and _log_is_opaque(parts[k]) for k in neighbours):
+            marks[i] = True
+    out = []
+    previous_marked = False
+    for i, part in enumerate(parts):
+        separator = pieces[2 * i - 1] if i else ""
+        if marks[i]:
+            if not previous_marked:
+                out.append(separator)
+                out.append(LOG_REDACTED)
+        else:
+            out.append(separator)
+            out.append(part)
+        previous_marked = marks[i]
+    return "".join(out)
+
+
+def _redact_ipv4(match):
+    text = match.group(0)
+    octets = text.split(".")
+    if any(int(octet) > 255 for octet in octets) or octets[0] in ("127", "0"):
+        return text                     # keine Adresse bzw. nur der eigene Rechner
+    if _LOG_VERSION_CONTEXT_RE.search(match.string, max(0, match.start() - 16), match.start()):
+        return text                     # "Version 6.8.1.0"
+    return "[IP]"
+
+
+def _redact_ipv6(match):
+    text = match.group(0)
+    if text.count(":") < 2 or text in ("::", "::1"):
+        return text
+    groups = text.split(":")
+    if len(groups) == 6 and all(len(group) == 2 for group in groups):
+        return "[IP]"                   # Hardware-Adresse einer Netzwerkkarte
+    if "::" not in text and len(groups) != 8:
+        return text                     # Uhrzeiten ("23:59:59"), C++-Namensräume
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return text
+    return "[IP]"
+
+
+class _LogHome:
+    """Schreibweisen des Home-Verzeichnisses (auch mit aufgelösten Symlinks) als fertiges Muster."""
+
+    home: str | None = None
+    pattern: re.Pattern[str] | None = None
 
 
 def _log_home_dirs():
@@ -355,64 +1051,395 @@ def _log_home_dirs():
         home = os.path.expanduser("~")
     except Exception:
         return []
-    cached = _log_home_cache.get(home)
-    if cached is None:
-        homes = {home}
-        try:
-            homes.add(os.path.realpath(home))
-        except Exception:
-            pass
-        # Sehr kurze Pfade ("/", "C:\\") würden jeden Pfad verstümmeln
-        cached = sorted((h.rstrip("/\\") for h in homes if len(h.rstrip("/\\")) >= 4 and h != "~"), key=len, reverse=True)
-        _log_home_cache.clear()
-        _log_home_cache[home] = cached
-    return cached
+    homes = {home}
+    try:
+        homes.add(os.path.realpath(home))
+    except Exception:
+        pass
+    # Sehr kurze Pfade ("/", "C:\\") würden jeden Pfad verstümmeln
+    return sorted((h.rstrip("/\\") for h in homes if len(h.rstrip("/\\")) >= 4 and h != "~"), key=len, reverse=True)
 
 
-def redact_log_text(text):
-    """Entfernt Geheimnisse und persönliche Pfade aus einem Protokolltext.
+def _log_home_pattern():
+    try:
+        home = os.path.expanduser("~")
+    except Exception:
+        return None
+    if _LogHome.home != home:
+        dirs = _log_home_dirs()
+        flags = re.IGNORECASE if sys.platform == "win32" else 0
+        _LogHome.pattern = re.compile(
+            "(?:" + "|".join(re.escape(d) for d in dirs) + r")(?![A-Za-z0-9_.-])", flags) if dirs else None
+        _LogHome.home = home
+    return _LogHome.pattern
 
-    Die Regeln sind bewusst großzügig: lieber wird ein harmloser Wert zu viel
-    geschwärzt als ein Cookie zu wenig. Mehrfaches Anwenden ändert nichts mehr.
+
+def _redact_core(text):
+    """Alle Regeln für einen Abschnitt von höchstens LOG_CHUNK_LEN Zeichen; liefert (Text, offen)."""
+    open_end = False
+    match = _LOG_SEARCH_PREFIX_RE.search(text)
+    if match is not None:
+        # yt-dlp wiederholt die Suchanfrage hinter "ytsearch5:": ab dort entfällt jede betroffene Zeile
+        out = []
+        last = 0
+        while match is not None:
+            end = _log_line_end(text, match.end())
+            out.append(text[last:match.end()])
+            if text[match.end():end].strip() not in ("", LOG_MASKED):
+                out.append(LOG_MASKED)
+                open_end = end >= len(text)
+            else:
+                out.append(text[match.end():end])
+            last = end
+            match = _LOG_SEARCH_PREFIX_RE.search(text, end)
+        out.append(text[last:])
+        text = "".join(out)
+    home = _log_home_pattern()
+    if home is not None:
+        text = home.sub("~", text)
+    text = _LOG_POSIX_HOME_RE.sub(r"\1[Benutzer]", text)
+    text = _LOG_WINDOWS_HOME_RE.sub(r"\1[Benutzer]", text)
+    text = _LOG_URL_RE.sub(_redact_log_url, text)
+    # Abfrage-Teil ohne Schema davor ("/youtubei/v1/browse?alt=json&key=…"); "?v=<Video-ID>" bleibt
+    text = _LOG_QUERY_RE.sub(lambda m: m.group(0) if _LOG_VIDEO_QUERY_RE.fullmatch(m.group(0)) else "?…", text)
+    # Zugangsdaten und Adressen vor den Schlüssel- und Zufallswert-Regeln: sonst verschluckt eine
+    # davon den Benutzernamen und "…:passwort@host" bliebe ohne erkennbaren Anfang stehen
+    text = _LOG_USERINFO_RE.sub(LOG_REDACTED + "@", text)
+    text = _LOG_EMAIL_RE.sub("[E-Mail]", text)
+    text, open_values = _redact_key_values(text)
+    open_end = open_end or open_values
+    text = _LOG_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {LOG_REDACTED}", text)
+    text = _LOG_COOKIE_RUN_RE.sub(_redact_cookie_run, text)
+    text = _LOG_UUID_RE.sub(LOG_REDACTED, text)
+    text = _LOG_OPAQUE_RUN_RE.sub(_redact_opaque_run, text)
+    text = _LOG_PADDING_RE.sub(r"\1", text)
+    text = _LOG_LONG_NUMBER_RE.sub("[ID]", text)
+    text = _LOG_IPV4_RE.sub(_redact_ipv4, text)
+    text = _LOG_IPV6_RE.sub(_redact_ipv6, text)
+    return text, open_end
+
+
+def _log_marker_count(text):
+    return sum(text.count(marker) for marker in _LOG_MARKERS)
+
+
+def _redact_percent_encoded(text):
+    """Prüft Wörter mit %XX zusätzlich in dekodierter Form ("SAPISID%3D…", "%2F" in Base64)."""
+    out = []
+    last = 0
+    for match in re.finditer(r"\S+", text):
+        token = match.group(0)
+        if "%" not in token or len(token) > LOG_TOKEN_MAX_LEN:
+            continue
+        decoded = token
+        for _ in range(2):              # auch doppelt kodiert ("%253D")
+            try:
+                step = urllib.parse.unquote(decoded, errors="replace")
+            except Exception:
+                break
+            if step == decoded:
+                break
+            decoded = step
+        if decoded == token:
+            continue
+        plain = _redact_core(token)[0]
+        revealed = _redact_core(decoded)[0]
+        if _log_marker_count(revealed) > _log_marker_count(plain):
+            out.append(text[last:match.start()])
+            out.append(revealed)
+            last = match.end()
+    if not out:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _log_precut(text, limit):
+    """Kürzt auf höchstens `limit` Zeichen, ohne ein Wort zu zerteilen: (Text, gekürzt).
+
+    Ein an der Grenze zerschnittenes Token würde von keiner Regel mehr erkannt und
+    bliebe als Anfangsstück stehen - deshalb fällt das angeschnittene Wort ganz weg.
     """
+    if len(text) <= limit:
+        return text, False
+    head = text[:limit + 1]
+    i = len(head) - 1
+    while i >= 0 and not head[i].isspace():
+        i -= 1
+    return (head[:i] if i >= 0 else LOG_REDACTED), True
+
+
+def _log_chunks(text):
+    """Zerlegt in Abschnitte von höchstens LOG_CHUNK_LEN Zeichen, bevorzugt an Zeilenenden.
+
+    Sonst an Leerraum, vor dem kein Trennzeichen steht ("a=1; b=2" bleibt zusammen).
+    Wörter sind hier höchstens LOG_TOKEN_MAX_LEN lang, es gibt also immer eine Stelle.
+    """
+    n = len(text)
+    start = 0
+    while n - start > LOG_CHUNK_LEN:
+        window_end = start + LOG_CHUNK_LEN
+        cut = text.rfind("\n", start + LOG_CHUNK_LEN // 2, window_end)
+        if cut < 0:
+            fallback = -1
+            i = window_end - 1
+            floor = start + LOG_CHUNK_LEN // 4
+            while i > floor:
+                if text[i].isspace():
+                    if fallback < 0:
+                        fallback = i
+                    if text[i - 1] not in ";:=,& \t":
+                        cut = i
+                        break
+                i -= 1
+            if cut < 0:
+                cut = fallback if fallback >= 0 else window_end - 1
+        yield text[start:cut + 1]
+        start = cut + 1
+    if start < n:
+        yield text[start:]
+
+
+def _log_escape_char(match):
+    ch = match.group(0)
+    if ch.isprintable():
+        return ch
+    named = _LOG_ESCAPES.get(ch)
+    if named:
+        return named
+    code = ord(ch)
+    return f"\\x{code:02x}" if code < 0x100 else (f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
+
+
+def _log_escape(text, keep_newlines):
+    """Macht jedes nicht druckbare Zeichen sichtbar (Steuerzeichen, C1, Zeilentrenner, Schreibrichtung)."""
+    if text.isprintable():
+        return text
+    if keep_newlines:
+        return "\n".join(_LOG_NONPRINTABLE_RE.sub(_log_escape_char, line) for line in text.split("\n"))
+    return _LOG_NONPRINTABLE_RE.sub(_log_escape_char, text)
+
+
+def _redact_log_text(text, keep_newlines=True, limit=None):
+    limit = LOG_TEXT_MAX_LEN if limit is None else limit
     if not isinstance(text, str):
         text = str(text)
     if not text:
         return text
-    if len(text) > LOG_TEXT_MAX_LEN:
-        text = text[:LOG_TEXT_MAX_LEN] + " … [gekürzt]"
-    text = _LOG_ANSI_RE.sub("", text)
-    for home in _log_home_dirs():
-        flags = re.IGNORECASE if sys.platform == "win32" else 0
-        text = re.sub(re.escape(home) + r"(?![A-Za-z0-9_.-])", lambda _m: "~", text, flags=flags)
-    text = _LOG_URL_RE.sub(_redact_log_url, text)
-    text = _LOG_HEADER_RE.sub(lambda m: m.group("key") + LOG_REDACTED, text)
-    text = _LOG_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {LOG_REDACTED}", text)
-    text = _LOG_SECRET_KEY_RE.sub(_redact_secret_value, text)
-    text = _LOG_COOKIE_RUN_RE.sub(_redact_cookie_run, text)
-    for pattern in (_LOG_DISCORD_TOKEN_RE, _LOG_UUID_RE, _LOG_HEX_RE, _LOG_BASE64_RE, _LOG_OPAQUE_RE, _LOG_ALNUM_RE):
-        text = pattern.sub(LOG_REDACTED, text)
-    return _LOG_EMAIL_RE.sub("[E-Mail]", text)
+    text, cut = _log_precut(text, limit)
+    if not text.isascii() or "\x1b" in text:
+        text = _LOG_ANSI_RE.sub("", text)
+        text = _LOG_FORMAT_CHARS_RE.sub("", text)
+    if len(text) > LOG_TOKEN_MAX_LEN:
+        # Ein "Wort" dieser Länge ist nie eine lesbare Diagnose - und kein Muster soll es ansehen müssen
+        text = re.sub(r"\S+", lambda m: LOG_REDACTED if len(m.group(0)) > LOG_TOKEN_MAX_LEN else m.group(0), text)
+    out = []
+    skip_line = False
+    for chunk in _log_chunks(text):
+        if skip_line:
+            # Die vorige Schwärzung reichte "bis zum Zeilenende", die Zeile geht hier weiter
+            end = chunk.find("\n")
+            if end < 0:
+                continue
+            chunk = chunk[end:]
+        if "%" in chunk:
+            chunk = _redact_percent_encoded(chunk)
+        redacted, open_end = _redact_core(chunk)
+        skip_line = open_end and not chunk.endswith("\n")
+        out.append(redacted)
+    text = _log_escape("".join(out), keep_newlines)
+    if cut or len(text) > limit:
+        room = max(0, limit - len(LOG_TRUNCATED))
+        if len(text) > room:
+            text = text[:room]
+        text += LOG_TRUNCATED
+    return text
+
+
+def redact_log_text(text):
+    """Entfernt Geheimnisse und persönliche Angaben aus einem Protokolltext, so gut es geht.
+
+    Die Regeln sind bewusst großzügig: lieber wird ein harmloser Wert zu viel
+    geschwärzt als ein Cookie zu wenig. Erst wird geschwärzt, dann gekürzt; nicht
+    druckbare Zeichen erscheinen als \\xNN. Mehrfaches Anwenden ändert nichts mehr.
+    Freier Text ohne erkennbare Form (ein Titel mitten im Satz) bleibt stehen -
+    deshalb geben Aufrufer solche Texte gar nicht erst ins Protokoll.
+    """
+    try:
+        return _redact_log_text(text)
+    except Exception as e:
+        # Ein Fehler in den Regeln darf weder die App stören noch Rohtext durchlassen
+        return f"{LOG_REDACTED} (Schwärzung fehlgeschlagen: {type(e).__name__})"
+
+
+def _log_quoted_is_safe(content, identifiers):
+    if not content or content.startswith(_LOG_MARKERS):
+        return True
+    if _LOG_SAFE_NUMBER_RE.fullmatch(content):
+        return True
+    if content.startswith(("~/", "~\\", "/", "./")) or (len(content) > 2 and content[1] == ":" and content[2] in "\\/"):
+        return True                     # Pfade (Home-Verzeichnis ist bereits ersetzt)
+    if _LOG_SAFE_IDENT_RE.fullmatch(content):
+        # dict-Schlüssel und Attributnamen ('videoId', 'runs'); Typnamen nur bei passenden Ausnahmen
+        return identifiers or not content[0].isupper()
+    return False
+
+
+def _mask_quoted(text, identifiers=False):
+    """Ersetzt den Inhalt von Zeichenketten in Fehlertexten durch […] (Titel, Kontonamen).
+
+    Stehen bleiben Bezeichner ('videoId'), Zahlen und Pfade. Apostrophe in Wörtern
+    ("you've") sind keine Anführungszeichen.
+    """
+    if "'" not in text and '"' not in text:
+        return text
+
+    def replace(match):
+        if _log_quoted_is_safe(match.group(2), identifiers):
+            return match.group(0)
+        return f"{match.group(1)}{LOG_MASKED}{match.group(1)}"
+
+    return _LOG_QUOTED_RE.sub(replace, text)
+
+
+def _log_excerpt(text, limit=None):
+    """Kurzer Auszug eines Fehlertexts: endet vor der ersten eingebetteten Datenstruktur.
+
+    ytmusicapi und yt-dlp hängen an ihre Fehlertexte die Darstellung ganzer
+    Server-Antworten an (Titel, Kontoname, Kanal). Alles ab der ersten "{" bzw. "["
+    entfällt; kurze Marken wie "[youtube]", "[Errno 2]" oder "[geschwärzt]" zählen nicht.
+    """
+    limit = LOG_EXC_MAX_LEN if limit is None else limit
+    cut = text.find("{")
+    cut = len(text) if cut < 0 else cut
+    pos = text.find("[")
+    while 0 <= pos < cut:
+        tag = _LOG_BRACKET_TAG_RE.match(text, pos)
+        if tag is None:
+            cut = pos
+            break
+        pos = text.find("[", tag.end())
+    shortened = cut < len(text)
+    text = text[:cut].rstrip()
+    if len(text) > limit - 1:
+        text, shortened = text[:limit - 1].rstrip(), True
+    return text + "…" if shortened and text else text
+
+
+def _log_exception_text(name, text, limit=None):
+    """Geschwärzter, einzeiliger Auszug eines Ausnahmetexts (Typname `name` entscheidet über Bezeichner)."""
+    text = _LOG_HANDLE_RE.sub("@" + LOG_MASKED, text)
+    return _log_excerpt(_mask_quoted(text, name.rpartition(".")[2] in _LOG_IDENTIFIER_EXCEPTIONS), limit)
+
+
+def _log_hide_pattern(private):
+    """Muster für einen zu verbergenden Text in allen Schreibweisen, in denen Bibliotheken ihn wiederholen.
+
+    Leerraum beliebiger Art und Länge (auch "+" und %20), Groß-/Kleinschreibung,
+    Prozent-Kodierung (quote/quote_plus) und \\x-/\\u-Darstellungen einzelner Zeichen.
+    """
+    words = private.split()
+    if not words or len(private.strip()) < 2:
+        return None
+    parts = []
+    for word in words[:40]:
+        chars = []
+        for ch in word[:200]:
+            forms = {re.escape(ch)}
+            for variant in {ch, ch.lower(), ch.upper()}:
+                raw = variant.encode("utf-8", "surrogatepass")
+                if not (variant.isascii() and variant.isalnum()):
+                    forms.add("".join(f"%{b:02X}" for b in raw))
+                    forms.add("".join(f"\\\\{{1,2}}x{b:02x}" for b in raw))
+                if not variant.isascii() and len(variant) == 1:
+                    forms.add(f"\\\\{{1,2}}u{ord(variant):04x}" if ord(variant) < 0x10000
+                              else f"\\\\{{1,2}}U{ord(variant):08x}")
+            chars.append(forms.pop() if len(forms) == 1 else "(?:" + "|".join(sorted(forms, key=len, reverse=True)) + ")")
+        parts.append("".join(chars))
+    try:
+        return re.compile(r"(?:\s|\+|%20|%09|%0A|%0D|\\[ntr]){1,16}".join(parts), re.IGNORECASE)
+    except re.error:
+        return None
 
 
 def log_exc(exc, hide=()):
-    """Einzeilige, geschwärzte Beschreibung einer Ausnahme für das Protokoll.
+    """Einzeilige, geschwärzte Kurzbeschreibung einer Ausnahme für das Protokoll.
 
-    `hide` nennt Texte, die zusätzlich entfernt werden (z. B. die Suchanfrage,
-    die yt-dlp in seinen Fehlertexten wiederholt).
+    Typname plus ein kurzer, streng bereinigter Auszug des Texts (siehe
+    _log_excerpt, _mask_quoted) - nie der volle Text einer Bibliothek. `hide`
+    nennt Texte, die zusätzlich entfernt werden (z. B. eine Suchanfrage).
     """
+    name = type(exc).__name__
     try:
-        text = " ".join(str(exc).split())
+        text = str(exc)
     except Exception:
         text = ""
-    for private in hide:
-        if isinstance(private, str) and len(private.strip()) >= 2:
-            text = re.sub(re.escape(private.strip()), lambda _m: "[…]", text, flags=re.IGNORECASE)
-    text = redact_log_text(text)
-    if len(text) > LOG_EXC_MAX_LEN:
-        text = text[:LOG_EXC_MAX_LEN - 1] + "…"
-    name = type(exc).__name__
+    try:
+        # Erst begrenzen (ohne ein Wort zu zerteilen), dann schwärzen: die Laufzeit hängt
+        # nie von der Länge eines fremden Fehlertexts ab.
+        text, _cut = _log_precut(text, LOG_EXC_INPUT_MAX_LEN)
+        text = unicodedata.normalize("NFC", " ".join(text.split()))
+        for private in hide:
+            if not isinstance(private, str):
+                continue
+            pattern = _log_hide_pattern(unicodedata.normalize("NFC", private))
+            if pattern is not None:
+                text = pattern.sub(LOG_MASKED, text)
+        text = _log_exception_text(name, _redact_log_text(text, keep_newlines=False))
+    except Exception:
+        text = ""
     return f"{name}: {text}" if text else name
+
+
+def log_exc_type(exc, patterns):
+    """Nur Typ und feste Einordnung einer Ausnahme - für Fehler, deren Text private Eingaben wiederholt.
+
+    `patterns` ist eine Folge (Bezeichnung, Teiltexte); die erste passende Bezeichnung
+    wird genannt. Vom Fehlertext selbst gelangt nichts ins Protokoll.
+    """
+    name = type(exc).__name__
+    try:
+        text = str(exc)[:LOG_EXC_INPUT_MAX_LEN].lower()
+    except Exception:
+        text = ""
+    status = re.search(r"http(?: error)?:? ([1-5][0-9]{2})\b", text)
+    for label, needles in patterns:
+        if any(needle in text for needle in needles):
+            return f"{name} ({label}{', HTTP ' + status.group(1) if status else ''})"
+    return f"{name} (HTTP {status.group(1)})" if status else f"{name} (ohne Einordnung)"
+
+
+def _redact_traceback(text):
+    """Schwärzt einen Traceback und kürzt die Texte der Ausnahmen darin auf bereinigte Auszüge.
+
+    Quelltextzeilen und Dateinamen bleiben (der Quelltext ist öffentlich); der Text
+    hinter "KeyError: " dagegen stammt aus Daten. Jede Zeile erhält ein Präfix, damit
+    ein mehrzeiliger Ausnahmetext keine vollständige Protokollzeile vortäuschen kann.
+    """
+    text = _redact_log_text(text, keep_newlines=True)
+    lines = []
+    in_message = False
+    message_lines = 0
+    for line in text.split("\n"):
+        if line.startswith(_LOG_TRACEBACK_FIXED_LINES) or not line.strip():
+            in_message = False
+        elif line.startswith("  File ") or (not in_message and line[:1] in (" ", "\t")):
+            in_message = False
+        elif in_message:
+            # Folgezeile eines mehrzeiligen Ausnahmetexts oder Notiz (add_note)
+            message_lines += 1
+            if message_lines > 3:
+                continue
+            line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
+        else:
+            match = _LOG_EXC_LINE_RE.fullmatch(line)
+            in_message, message_lines = True, 0
+            if match is not None and match.group(2) is not None:
+                line = f"{match.group(1)}: {_log_exception_text(match.group(1), match.group(2), LOG_EXC_MAX_LEN)}"
+            elif match is None:
+                line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
+        lines.append(LOG_TRACEBACK_PREFIX + line)
+    return "\n".join(lines)
 
 
 def log_id(value):
@@ -423,18 +1450,39 @@ def log_id(value):
 
 
 class RedactingFilter(logging.Filter):
-    """Schwärzt jede Meldung samt Traceback, bevor ein Handler sie zu sehen bekommt."""
+    """Schwärzt jede Meldung samt Traceback, bevor ein Handler sie zu sehen bekommt.
+
+    Der Filter hängt am Logger und an jedem Handler (für früh gepufferte Meldungen);
+    eine Markierung am Datensatz sorgt dafür, dass trotzdem nur einmal geschwärzt wird.
+    """
 
     _formatter = logging.Formatter()
 
+    @staticmethod
+    def _safe(function, text):
+        try:
+            return function(text)
+        except Exception as e:
+            return f"{LOG_REDACTED} (Schwärzung fehlgeschlagen: {type(e).__name__})"
+
+    @staticmethod
+    def _line(text):
+        # Zeilenumbrüche aus Fremdtexten könnten sonst gefälschte Protokollzeilen einschleusen
+        return _redact_log_text(text, keep_newlines=False)
+
     def filter(self, record):
+        if getattr(record, "yplayer_redacted", False):
+            return True
         try:
             message = record.getMessage()
         except Exception:
             message = str(record.msg)
-        # Zeilenumbrüche aus Fremdtexten könnten sonst gefälschte Protokollzeilen einschleusen
-        record.msg = redact_log_text(message).replace("\r", "\\r").replace("\n", "\\n")
+        record.msg = self._safe(self._line, message)
         record.args = None
+        # Auch der Thread-Name steht in jeder Zeile und kann von außen stammen
+        name = record.threadName
+        if isinstance(name, str) and not (name.isascii() and name.isprintable() and len(name) <= 48):
+            record.threadName = self._safe(self._line, name[:48])
         if record.exc_info and not record.exc_text:
             try:
                 record.exc_text = self._formatter.formatException(record.exc_info)
@@ -443,14 +1491,52 @@ class RedactingFilter(logging.Filter):
         # Das Ausnahmeobjekt selbst (mit womöglich geheimen Argumenten) nicht weiterreichen
         record.exc_info = None
         if record.exc_text:
-            record.exc_text = redact_log_text(record.exc_text)
+            record.exc_text = self._safe(_redact_traceback, record.exc_text)
         if record.stack_info:
-            record.stack_info = redact_log_text(record.stack_info)
+            record.stack_info = self._safe(_redact_traceback, record.stack_info)
+        record.yplayer_redacted = True
         return True
+
+
+def _eprint(message):
+    """Kurze Meldung auf stderr (Debug-Starter, Terminal) - geschwärzt wie das Protokoll.
+
+    Wer YPlayer-debug.bat benutzt, kopiert diese Ausgabe in einen Fehlerbericht. Ohne
+    Konsole (pythonw, gepackter Build) ist sys.stderr None; dann entfällt die Ausgabe.
+    """
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(f"[YPlayer] {RedactingFilter._safe(RedactingFilter._line, str(message))}\n")
+    except Exception:
+        pass
+
+
+def _eprint_traceback(exc_type, exc, tb, header=""):
+    """Ersatz für die Standardausgabe einer unbehandelten Ausnahme: derselbe Traceback, aber geschwärzt."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        stream.write(header + RedactingFilter._safe(_redact_traceback, text.rstrip("\n")) + "\n")
+    except Exception:
+        pass
 
 
 _REDACTING_FILTER = RedactingFilter()
 log.addFilter(_REDACTING_FILTER)
+
+
+def _clear_nonblocking(fd):
+    """Stellt einen mit O_NONBLOCK geöffneten Dateideskriptor wieder auf blockierend (nur POSIX)."""
+    # sys.platform, damit die Typprüfung den Zweig unter Windows ausblendet (dort gibt es kein O_NONBLOCK)
+    if sys.platform != "win32":
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            pass
 
 
 class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
@@ -466,12 +1552,18 @@ class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
         path = self.baseFilename
         if os.path.islink(path):
             raise OSError(f"{os.path.basename(path)} ist ein Symlink")
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        # O_NONBLOCK: Liegt dort eine FIFO, wartete open() sonst für immer auf einen Leser
+        # und der Programmstart hinge. Nach der Prüfung auf eine normale Datei wird es gelöscht.
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                 | nonblock)
         fd = os.open(path, flags, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{os.path.basename(path)} ist keine normale Datei")
+            if nonblock:
+                _clear_nonblocking(fd)
             # sys.platform zusätzlich, damit die Typprüfung den Zweig unter Windows ausblendet
             if sys.platform != "win32" and os.name == "posix":
                 if st.st_uid != os.geteuid() or st.st_nlink != 1:
@@ -538,7 +1630,11 @@ def _log_uncaught_exception(exc_type, exc, tb):
     except Exception:
         pass
     previous = _log_state["sys_hook"] or sys.__excepthook__
-    previous(exc_type, exc, tb)
+    if previous is sys.__excepthook__:
+        # Die Standardausgabe schriebe den Traceback ungeschwärzt auf stderr
+        _eprint_traceback(exc_type, exc, tb)
+    else:
+        previous(exc_type, exc, tb)
 
 
 def _log_uncaught_thread_exception(args):
@@ -550,7 +1646,13 @@ def _log_uncaught_thread_exception(args):
     except Exception:
         pass
     previous = _log_state["thread_hook"] or threading.__excepthook__
-    previous(args)
+    if previous is threading.__excepthook__:
+        if args.exc_type is not SystemExit:
+            name = getattr(args.thread, "name", None) or "?"
+            _eprint_traceback(args.exc_type, args.exc_value, args.exc_traceback,
+                              f"Exception in thread {RedactingFilter._safe(RedactingFilter._line, str(name)[:48])}:\n")
+    else:
+        previous(args)
 
 
 def _qt_message_to_log(msg_type, context, message):
@@ -560,6 +1662,10 @@ def _qt_message_to_log(msg_type, context, message):
     aus beliebigen Qt-Threads aufgerufen und darf deshalb nie eine Ausnahme werfen.
     """
     try:
+        # Qt nennt Dateien, URLs und Gerätenamen: wie jeden Fremdtext schwärzen, Zeichenketten maskieren
+        message = _mask_quoted(RedactingFilter._safe(RedactingFilter._line, str(message)), identifiers=True)
+        if len(message) > QT_LOG_MESSAGE_MAX_LEN:
+            message = message[:QT_LOG_MESSAGE_MAX_LEN - 1] + "…"
         if sys.stderr is not None:
             try:
                 sys.stderr.write(f"{message}\n")
@@ -722,19 +1828,32 @@ def _quarantine_corrupt_file(filepath, reason):
     try:
         os.replace(filepath, backup)
         _restrict_permissions(backup, 0o600)
-        print(f"[YPlayer] {filepath.name} ist beschädigt ({reason}); Sicherung unter {backup}", file=sys.stderr)
+        _eprint(f"{filepath.name} ist beschädigt; Sicherung unter {backup}")
         log.warning("%s ist beschädigt (%s); Sicherung unter %s", filepath.name, reason, backup.name)
     except OSError as e:
-        print(f"[YPlayer] {filepath.name} ist beschädigt ({reason}); Sicherung fehlgeschlagen: {e}", file=sys.stderr)
+        _eprint(f"{filepath.name} ist beschädigt; Sicherung fehlgeschlagen: {log_exc(e)}")
         log.warning("%s ist beschädigt (%s); Sicherung fehlgeschlagen: %s", filepath.name, reason, log_exc(e))
 
 
+# Größte JSON-Datei, die noch geladen wird. Alle Zustandsdateien sind im Normalfall
+# wenige Kilobyte groß; selbst FAVORITES_MAX Favoriten mit voll ausgeschöpften
+# Feldlängen bleiben darunter (siehe normalize_track). Eine größere Datei ist
+# beschädigt oder untergeschoben und würde nur den Start ausbremsen.
+JSON_MAX_BYTES = 8 * 1024 * 1024
+
+
 def load_json(filepath, default_value):
-    """Lädt JSON; bei fehlender, beschädigter oder typfremder Datei wird default_value geliefert."""
+    """Lädt JSON; bei fehlender, beschädigter, übergroßer oder typfremder Datei wird default_value geliefert."""
     filepath = Path(filepath)
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        with open(filepath, "rb") as f:
+            # Höchstens ein Byte mehr als erlaubt lesen: die Größe wird so an genau der
+            # Datei geprüft, die auch gelesen wird (kein Wettlauf mit einem stat() davor).
+            raw = f.read(JSON_MAX_BYTES + 1)
+        if len(raw) > JSON_MAX_BYTES:
+            _quarantine_corrupt_file(filepath, f"größer als {JSON_MAX_BYTES // (1024 * 1024)} MB")
+            return default_value
+        data = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return default_value
     except ValueError as e:
@@ -742,7 +1861,7 @@ def load_json(filepath, default_value):
         _quarantine_corrupt_file(filepath, str(e))
         return default_value
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Laden von {filepath.name}: {e}", file=sys.stderr)
+        _eprint(f"Fehler beim Laden von {filepath.name}: {log_exc(e)}")
         log.warning("Fehler beim Laden von %s: %s", filepath.name, log_exc(e))
         return default_value
     # Aufrufer verlassen sich darauf, dass der Typ zum Standardwert passt (Liste bzw. Dict)
@@ -772,7 +1891,7 @@ def save_json(filepath, data):
         os.replace(tmp_path, target)
         return True
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Speichern von {Path(filepath).name}: {e}", file=sys.stderr)
+        _eprint(f"Fehler beim Speichern von {Path(filepath).name}: {log_exc(e)}")
         log.warning("Fehler beim Speichern von %s: %s", Path(filepath).name, log_exc(e))
         if tmp_path:
             try:
@@ -832,7 +1951,7 @@ def clear_discord_session():
         if DISCORD_SESSION_FILE.exists():
             DISCORD_SESSION_FILE.unlink()
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Löschen der Discord-Sitzung: {e}")
+        _eprint(f"Fehler beim Löschen der Discord-Sitzung: {log_exc(e)}")
         log.warning("Fehler beim Löschen der Discord-Sitzung: %s", log_exc(e))
 
 
@@ -873,7 +1992,7 @@ def download_discord_avatar(user_id, avatar_hash):
     # Atomar schreiben, damit ein Abbruch kein halbes Bild im Cache hinterlässt
     if data and _write_bytes_atomic(cache_path, data):
         return str(cache_path)
-    print("[YPlayer] Discord-Avatar Download fehlgeschlagen.")
+    _eprint("Discord-Avatar Download fehlgeschlagen.")
     log.debug("Discord-Avatar Download fehlgeschlagen")
     if cache_path.exists():
         return str(cache_path)
@@ -1120,15 +2239,31 @@ def _cookie_expiry_unix(cookie):
     return expires
 
 
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}")      # "token" nach RFC 6265/7230
+_COOKIE_VALUE_RE = re.compile(r"[\x21-\x3a\x3c-\x7e]{0,4096}")          # sichtbares ASCII ohne ";"
+
+
 def _is_safe_cookie(cookie):
-    """Abgelaufene Cookies und solche mit Steuer-/Trennzeichen (Header-Injection) verwerfen."""
-    name, value = cookie.name or "", cookie.value or ""
-    if not isinstance(name, str) or not isinstance(value, str) or not name:
+    """Abgelaufene Cookies und solche mit unzulässigen Zeichen verwerfen.
+
+    Der Name muss ein Token nach RFC 6265 sein, der Wert aus sichtbaren ASCII-Zeichen
+    ohne ";" bestehen. Das schließt Header-Injection (CR, LF, NUL) aus, ebenso Tab und
+    andere Steuerzeichen - und alles außerhalb von Latin-1: Ein "€" im Wert ließe
+    http.client sonst erst beim Senden mit UnicodeEncodeError scheitern, also bei jeder
+    Anfrage nach einer scheinbar gelungenen Anmeldung.
+    """
+    name, value = cookie.name, cookie.value
+    value = "" if value is None else value
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not _COOKIE_NAME_RE.fullmatch(name) or not _COOKIE_VALUE_RE.fullmatch(value):
         return False
     expiry = _cookie_expiry_unix(cookie)
-    if cookie.is_expired() or (expiry is not None and expiry <= time.time()):
-        return False
-    return not any(ch in ";\r\n\x00" for ch in name + value)
+    try:
+        expired = cookie.is_expired()
+    except Exception:
+        return False            # Ablaufzeit von unbrauchbarem Typ
+    return not (expired or (expiry is not None and expiry <= time.time()))
 
 
 def _sapisid_or_none(cookie_str):
@@ -1191,7 +2326,7 @@ def _session_log(message):
     """Meldet ein Problem der Sitzungsablage einmal pro Programmlauf (nie mit Inhalten)."""
     if message not in _session_log_seen:
         _session_log_seen.add(message)
-        print(f"[YPlayer] {message}", file=sys.stderr)
+        _eprint(message)
         log.warning("Sitzungsablage: %s", message)
 
 
@@ -1237,7 +2372,7 @@ def _remove_session_files(*bases):
             f.unlink(missing_ok=True)
         except OSError as e:
             ok = False
-            print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}", file=sys.stderr)
+            _eprint(f"Fehler beim Löschen von {f.name}: {log_exc(e)}")
             log.warning("Fehler beim Löschen von %s: %s", f.name, log_exc(e))
     return ok
 
@@ -1256,7 +2391,7 @@ def _write_private_bytes(filepath, data):
         os.replace(tmp_path, target)
         return True
     except Exception as e:
-        print(f"[YPlayer] Fehler beim Speichern von {Path(filepath).name}: {e}", file=sys.stderr)
+        _eprint(f"Fehler beim Speichern von {Path(filepath).name}: {log_exc(e)}")
         log.warning("Fehler beim Speichern von %s: %s", Path(filepath).name, log_exc(e))
         if tmp_path:
             try:
@@ -1634,12 +2769,17 @@ def clear_google_session_storage(timeout=KEYRING_UI_TIMEOUT):
 #   "google_browser"          "auto" (Standard) oder eine Kennung aus GOOGLE_BROWSERS
 #   "google_browser_profile"  optional: Profilname oder Profilpfad (nur bei fester
 #                             Browserwahl; so lassen sich auch Firefox-Ableger nutzen)
+#   "google_browser_container" optional, nur Firefox/LibreWolf: Name eines Containers
+#                             ("Arbeit"). Standard "none": nur die Anmeldung außerhalb
+#                             aller Container - nie ein Gemisch mehrerer Konten.
 #   "google_browser_last"     von YPlayer gepflegt: Browser der letzten Anmeldung
 #
 # "auto" probiert die Browser der Reihe nach und nimmt den ersten, in dem
 # tatsächlich jemand bei YouTube angemeldet ist - nicht den ersten, der existiert.
-# Es verlassen nur Cookies der Domain youtube.com diese Funktionen; der Rest des
-# Cookie-Bestands wird sofort verworfen. Cookie-Werte werden nie protokolliert.
+# Es verlassen nur Cookies diese Funktionen, die ein Browser an
+# https://music.youtube.com/ senden würde (Domain, Pfad, Secure-Präfixe, nicht
+# partitioniert); der Rest des Cookie-Bestands wird sofort verworfen. Cookie-Werte
+# werden nie protokolliert.
 # -----------------------------------------------------------------------------
 GOOGLE_BROWSERS = {
     "firefox": "Firefox",
@@ -1655,6 +2795,9 @@ GOOGLE_BROWSERS = {
 GOOGLE_BROWSER_AUTO = "auto"
 GOOGLE_BROWSER_FIREFOX_BASED = frozenset({"firefox", "librewolf"})
 GOOGLE_BROWSER_PROFILE_MAX_LEN = 1024
+GOOGLE_BROWSER_NO_CONTAINER = "none"            # Firefox: nur Cookies außerhalb aller Container (Standard)
+GOOGLE_BROWSER_CONTAINER_MAX_LEN = 64
+YTM_COOKIE_HOST = "music.youtube.com"           # an diesen Host gehen die Cookies (siehe _cookie_matches_ytmusic)
 GOOGLE_SESSION_COOKIE = "__Secure-3PAPISID"   # daraus leitet ytmusicapi den Authorization-Header ab
 # Je Browser: yt-dlp kann auf den Schlüsselbund bzw. kwallet-query warten (kein eigenes Zeitlimit)
 BROWSER_COOKIE_TIMEOUT = 30.0
@@ -1679,15 +2822,21 @@ class _BrowserCookieError(Exception):
 class _CookieExtractLog:
     """Logger für yt-dlp: sammelt Hinweise zur Einordnung, gibt nichts aus."""
 
+    _DATABASE_RE = re.compile(r'Extracting cookies from: "([^"\n]{1,4096})"')
+
     def __init__(self):
         self.notes = []
+        self.database = None        # Pfad der Cookie-Datenbank, die yt-dlp gewählt hat
 
     def _note(self, message, *args, **kwargs):
         if len(self.notes) < 50:
             self.notes.append(str(message).lower())
 
     def debug(self, message, *args, **kwargs):
-        pass
+        if self.database is None and isinstance(message, str):
+            match = self._DATABASE_RE.search(message[:8192])
+            if match:
+                self.database = match.group(1)
 
     info = warning = error = _note
 
@@ -1709,6 +2858,31 @@ def sanitize_google_browser_profile(value):
     if len(value) > GOOGLE_BROWSER_PROFILE_MAX_LEN or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return ""
     return value
+
+
+def sanitize_google_browser_container(value):
+    """Firefox-Container aus den Einstellungen (Name wie in Firefox); alles Unbrauchbare wird zu "none".
+
+    "none" (Standard) liest nur Cookies, die zu keinem Container gehören - also die
+    Anmeldung im normalen Fenster. Ein Name wählt genau diesen Container.
+    """
+    if not isinstance(value, str):
+        return GOOGLE_BROWSER_NO_CONTAINER
+    value = value.strip()
+    if (not value or len(value) > GOOGLE_BROWSER_CONTAINER_MAX_LEN or not value.isprintable()
+            or value.lower() == GOOGLE_BROWSER_NO_CONTAINER):
+        return GOOGLE_BROWSER_NO_CONTAINER
+    return value
+
+
+def google_browser_container_setting():
+    """Liest "google_browser_container" aus settings.json (optional, ohne Eintrag in der Oberfläche)."""
+    try:
+        settings = load_json(SETTINGS_FILE, {})
+        value = settings.get("google_browser_container") if isinstance(settings, dict) else None
+    except Exception:
+        value = None
+    return sanitize_google_browser_container(value)
 
 
 def google_browser_label(browser):
@@ -1754,10 +2928,183 @@ def _librewolf_roots():
     )]
 
 
-def _extract_browser_jar(browser, profile, log):
+def _browser_profile_roots(browser):
+    """Ordner, unter denen die Profile eines Browsers üblicherweise liegen (laut yt-dlp)."""
+    roots = []
+    try:
+        if browser == "librewolf":
+            roots = list(_librewolf_roots())
+        elif browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            roots = list(_ytdlp_cookies._firefox_browser_dirs())
+        else:
+            roots = [_ytdlp_cookies._get_chromium_based_browser_settings(browser)["browser_dir"]]
+    except Exception:
+        roots = []
+    return [root for root in roots if isinstance(root, str) and root]
+
+
+def _is_unc_path(path):
+    return path.startswith(("\\\\", "//"))
+
+
+def _checked_profile_path(browser, profile):
+    """Prüft einen eingestellten Profil-PFAD und liefert ihn aufgelöst; sonst _BrowserCookieError("profile").
+
+    yt-dlp durchsucht bei Chromium-Browsern den ganzen Baum unter dem Pfad nach einer
+    Datei "Cookies". Mit "/" oder "~" liefe das über die gesamte Platte - und der Thread
+    dafür lässt sich nicht abbrechen. Zulässig ist deshalb nur ein vorhandener Ordner,
+    der die Cookie-Datenbank direkt enthält oder unter einem bekannten Profilordner des
+    Browsers liegt. Netzwerkpfade (UNC) sind ausgeschlossen: schon das Auflösen spräche
+    einen fremden Server an.
+    """
+    path = _expand_profile_path(profile)
+    if _is_unc_path(path) or _is_unc_path(profile):
+        raise _BrowserCookieError("profile")
+    try:
+        real = os.path.realpath(path)
+        if _is_unc_path(real) or not os.path.isdir(real):
+            raise _BrowserCookieError("profile")
+        databases: tuple[str, ...] = ("Cookies", os.path.join("Network", "Cookies"))
+        if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            databases = ("cookies.sqlite",)
+        if any(os.path.isfile(os.path.join(real, name)) for name in databases):
+            return real
+        for root in _browser_profile_roots(browser):
+            root = os.path.realpath(root)
+            if real == root or real.startswith(root.rstrip("/\\") + os.sep):
+                return real
+    except (OSError, ValueError):
+        pass
+    raise _BrowserCookieError("profile")
+
+
+# Privates Arbeitsverzeichnis für yt-dlp: Es kopiert die Cookie-Datenbank des Browsers
+# (bei Chromium alle Websites, bei Firefox im Klartext), bevor es sie liest - sonst nach
+# $TMPDIR. Dort bliebe die Kopie liegen, wenn der Lesevorgang am Schlüsselbund hängt
+# und die App beendet wird. Hier liegt sie unter dem 0700-Datenverzeichnis, wird nach
+# jedem Lesen, beim Zeitlimit und beim Beenden entfernt, und Reste eines abgestürzten
+# Laufs räumt der nächste Start weg.
+BROWSER_TMP_DIR = DATA_DIR / "browser-tmp"
+BROWSER_TMP_MAX_AGE = 600.0             # ältere Reste gehören keinem laufenden Lesevorgang mehr
+_cookie_tmp_local = threading.local()
+_cookie_tmp_lock = threading.Lock()
+_cookie_tmp_active: set[str] = set()
+_cookie_tmp_state = {"shim": False, "atexit": False}
+# Verlassene Lesevorgänge (Zeitlimit/Abbruch), die noch laufen: Browser-Kennung -> Thread
+_cookie_abandoned: dict[str, threading.Thread] = {}
+
+
+class _CookieTempfile:
+    """Stellvertreter für das Modul `tempfile` innerhalb von yt_dlp.cookies.
+
+    Reicht alles durch; nur TemporaryDirectory() legt sein Verzeichnis im privaten
+    Ordner des aufrufenden Threads an. Das ist je Thread getrennt - anders als
+    tempfile.tempdir oder TMPDIR, die für den ganzen Prozess gälten und nebenläufige
+    Downloads träfen.
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def TemporaryDirectory(self, *args, **kwargs):
+        private = getattr(_cookie_tmp_local, "dir", None)
+        if private and len(args) < 3 and kwargs.get("dir") is None:
+            kwargs["dir"] = private
+        return self._real.TemporaryDirectory(*args, **kwargs)
+
+
+def _install_cookie_tempfile():
+    """Hängt _CookieTempfile einmalig in yt_dlp.cookies ein; False, wenn yt-dlp anders gebaut ist."""
+    with _cookie_tmp_lock:
+        if not _cookie_tmp_state["shim"]:
+            current = getattr(_ytdlp_cookies, "tempfile", None)
+            if current is tempfile:
+                _ytdlp_cookies.tempfile = _CookieTempfile(tempfile)     # type: ignore[attr-defined]
+                _cookie_tmp_state["shim"] = True
+            elif isinstance(current, _CookieTempfile):
+                _cookie_tmp_state["shim"] = True
+        return _cookie_tmp_state["shim"]
+
+
+def _remove_tree(path):
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def sweep_browser_tmp(max_age=BROWSER_TMP_MAX_AGE):
+    """Entfernt liegen gebliebene Arbeitsverzeichnisse früherer Läufe; liefert deren Anzahl."""
+    removed = 0
+    try:
+        entries = list(BROWSER_TMP_DIR.iterdir())
+    except OSError:
+        return 0
+    now = time.time()
+    for entry in entries:
+        try:
+            with _cookie_tmp_lock:
+                if str(entry) in _cookie_tmp_active:
+                    continue
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            elif now - entry.lstat().st_mtime >= max_age:
+                _remove_tree(entry)
+            else:
+                continue
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _remove_active_browser_tmp():
+    with _cookie_tmp_lock:
+        active = list(_cookie_tmp_active)
+    for path in active:
+        _remove_tree(path)
+
+
+def _create_browser_tmp():
+    """Legt das private Arbeitsverzeichnis eines Lesevorgangs an (0700); None, wenn das nicht geht."""
+    if not _install_cookie_tempfile():
+        log.debug("Browser-Cookies: yt-dlp nutzt kein umlenkbares tempfile; Kopie entsteht im System-Temp")
+        return None
+    try:
+        BROWSER_TMP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if BROWSER_TMP_DIR.is_symlink():
+            raise OSError("browser-tmp ist ein Symlink")
+        _restrict_permissions(BROWSER_TMP_DIR, 0o700)
+        path = tempfile.mkdtemp(prefix="read-", dir=str(BROWSER_TMP_DIR))
+    except OSError as e:
+        log.debug("Browser-Cookies: kein privates Arbeitsverzeichnis: %s", log_exc(e))
+        return None
+    with _cookie_tmp_lock:
+        _cookie_tmp_active.add(path)
+        if not _cookie_tmp_state["atexit"]:
+            _cookie_tmp_state["atexit"] = True
+            atexit.register(_remove_active_browser_tmp)
+    return path
+
+
+def _discard_browser_tmp(path):
+    if not path:
+        return
+    _remove_tree(path)
+    if not os.path.lexists(path):
+        with _cookie_tmp_lock:
+            _cookie_tmp_active.discard(path)
+
+
+def _extract_browser_jar(browser, profile, log, container=GOOGLE_BROWSER_NO_CONTAINER):
     """Ruft yt-dlp für einen Browser auf; liefert dessen (ungefilterten) Cookie-Bestand."""
     if profile and _is_profile_path(profile):
-        profile = _expand_profile_path(profile)
+        profile = _checked_profile_path(browser, profile)
+    elif profile in (".", ".."):
+        raise _BrowserCookieError("profile")
     if browser == "librewolf":
         # Firefox-Ableger: gleiche Datenbank, anderer Ordner -> als Profilpfad übergeben
         if profile and _is_profile_path(profile):
@@ -1767,8 +3114,129 @@ def _extract_browser_jar(browser, profile, log):
         roots = [root for root in roots if os.path.isdir(root)]
         if not roots:
             raise FileNotFoundError("kein LibreWolf-Profil")
-        return extract_cookies_from_browser("firefox", roots[0], log)
+        return extract_cookies_from_browser("firefox", roots[0], log, container=container)
+    if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+        # Ohne `container` mischt yt-dlp die Cookies aller Firefox-Container (letzte Zeile
+        # gewinnt): privates Konto und Arbeitskonto ergäben eine zufällige Identität.
+        return extract_cookies_from_browser(browser, profile or None, log, container=container)
     return extract_cookies_from_browser(browser, profile or None, log)
+
+
+def _origin_attributes(value):
+    """Zerlegt Firefox' originAttributes ("^userContextId=2&partitionKey=…") in ein dict."""
+    if not isinstance(value, str):
+        return {}
+    return dict(urllib.parse.parse_qsl(value.lstrip("^"), keep_blank_values=True))
+
+
+def _unpartitioned_cookie_keys(browser, database, tmpdir, container):
+    """Liest, welche Cookies NICHT partitioniert sind: ("allow", Menge) | ("deny", Menge) | None.
+
+    Partitionierte Cookies (CHIPS, Firefox' partitionKey) gehören zu einer Einbettung
+    auf einer fremden Website und wären beim direkten Aufruf von music.youtube.com nie
+    dabei. yt-dlp liest sie mit und unterscheidet sie nicht. Dafür wird die Datenbank
+    ein zweites Mal geöffnet (als Kopie im privaten Arbeitsverzeichnis) und nur nach
+    den Schlüsselspalten gefragt:
+      Firefox   "allow": (Host, Name, Pfad) -> Werte aller unpartitionierten Zeilen
+      Chromium  "deny":  (Host, Name, Pfad) aller partitionierten Zeilen (die Werte
+                sind verschlüsselt und lassen sich nicht vergleichen)
+    None: Datenbank unbekannt oder nicht lesbar - dann bleibt es bei yt-dlps Auswahl.
+    """
+    if not database or not tmpdir or not os.path.isfile(database):
+        return None
+    copy = os.path.join(tmpdir, "partition-check.sqlite")
+    connection = None
+    try:
+        shutil.copyfile(database, copy)
+        connection = sqlite3.connect(copy)
+        cursor = connection.cursor()
+        if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(moz_cookies)")}
+            if "originAttributes" not in columns:
+                return None
+            allowed: dict[tuple[Any, Any, Any], set[Any]] = {}
+            for host, name, path, value, attributes in cursor.execute(
+                    "SELECT host, name, path, value, originAttributes FROM moz_cookies"):
+                attrs = _origin_attributes(attributes)
+                if attrs.get("partitionKey"):
+                    continue
+                if bool(attrs.get("userContextId")) != (container != GOOGLE_BROWSER_NO_CONTAINER):
+                    continue
+                allowed.setdefault((host, name, path), set()).add(value)
+            return "allow", allowed
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(cookies)")}
+        if "top_frame_site_key" not in columns:
+            return None
+        connection.text_factory = lambda raw: raw.decode("utf-8", "replace")
+        return "deny", set(cursor.execute(
+            "SELECT host_key, name, path FROM cookies WHERE top_frame_site_key IS NOT NULL AND top_frame_site_key != ''"))
+    except Exception as e:
+        log.debug("Browser-Cookies: Partitionierung nicht prüfbar (%s)", type(e).__name__)
+        return None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        try:
+            os.unlink(copy)
+        except OSError:
+            pass
+
+
+def _cookie_matches_ytmusic(cookie):
+    """Würde ein Browser dieses Cookie an https://music.youtube.com/ senden? (RFC 6265, Abschnitt 5.4)
+
+    Domain: Ein Cookie mit führendem Punkt gilt für die Domain und ihre Subdomains,
+    eines ohne nur für genau diesen Host ("studio.youtube.com" also nicht). Pfad: nur
+    "/" passt auf jede Anfrage. Secure: Die Verbindung ist HTTPS, also dürfen auch
+    Cookies ohne Secure mit - außer sie tragen ein __Secure-/__Host-Präfix, das ohne
+    Secure-Attribut nur von einer unverschlüsselten Seite untergeschoben sein kann.
+    """
+    domain = getattr(cookie, "domain", None)
+    if not isinstance(domain, str) or not domain:
+        return False
+    domain = domain.lower()
+    host = YTM_COOKIE_HOST
+    if domain.startswith("."):
+        bare = domain.lstrip(".")
+        if not _is_youtube_domain(bare) or not (host == bare or host.endswith("." + bare)):
+            return False
+    elif domain != host:
+        return False
+    if (getattr(cookie, "path", None) or "/") != "/":
+        return False
+    name = cookie.name.lower() if isinstance(cookie.name, str) else ""
+    if name.startswith(("__secure-", "__host-")) and not getattr(cookie, "secure", False):
+        return False
+    if name.startswith("__host-") and domain.startswith("."):
+        return False
+    return True
+
+
+def _select_youtube_cookies(jar, browser="", database=None, tmpdir=None, container=GOOGLE_BROWSER_NO_CONTAINER):
+    """Die Cookies eines Browser-Bestands, die an music.youtube.com gehen dürfen."""
+    partition = _unpartitioned_cookie_keys(browser, database, tmpdir, container)
+    selected = []
+    for cookie in jar:
+        if not _cookie_matches_ytmusic(cookie) or not _is_safe_cookie(cookie):
+            continue
+        if partition is not None:
+            mode, keys = partition
+            key = (cookie.domain, cookie.name, getattr(cookie, "path", None))
+            if mode == "deny" and key in keys:
+                continue
+            if mode == "allow":
+                values = keys.get(key, ())
+                if cookie.value not in values:
+                    # yt-dlp behält je (Host, Name, Pfad) die zuletzt gelesene Zeile - das kann die
+                    # partitionierte gewesen sein. Gibt es genau einen unpartitionierten Wert, gilt der.
+                    if len(values) != 1:
+                        continue
+                    cookie.value = next(iter(values))
+        selected.append(cookie)
+    return selected
 
 
 def _classify_cookie_exception(exc):
@@ -1778,7 +3246,9 @@ def _classify_cookie_exception(exc):
     text = str(exc).lower()
     modules = {cls.__module__.split(".")[0] for cls in type(exc).__mro__}
     if isinstance(exc, FileNotFoundError):
-        return "not_found"
+        return "container" if "containers.json" in text else "not_found"
+    if isinstance(exc, ValueError) and "could not find firefox container" in text:
+        return "container"
     # yt-dlp meldet beides als DownloadError mit Verweis auf seine Issues #7271 bzw. #10927
     if "could not copy chrome cookie database" in text:
         return "locked"
@@ -1795,24 +3265,53 @@ def _classify_cookie_exception(exc):
     return "error"
 
 
-def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None):
+def _abandoned_reader_blocks(browser):
+    """Läuft noch ein verlassener Lesevorgang, der denselben Browser bzw. denselben Schlüsselbund belegt?"""
+    with _cookie_tmp_lock:
+        for other, thread in list(_cookie_abandoned.items()):
+            if not thread.is_alive():
+                del _cookie_abandoned[other]
+            elif other == browser or (browser not in GOOGLE_BROWSER_FIREFOX_BASED
+                                      and other not in GOOGLE_BROWSER_FIREFOX_BASED):
+                return True
+    return False
+
+
+def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None,
+                          container=GOOGLE_BROWSER_NO_CONTAINER):
     """YouTube-Cookies eines Browsers mit Zeitlimit lesen; sonst _BrowserCookieError.
 
     Der Aufruf läuft in einem eigenen Daemon-Thread, weil yt-dlp ohne eigenes
     Zeitlimit auf den Schlüsselbund bzw. kwallet-query warten kann. Gefiltert wird
     noch in diesem Thread: der übrige Cookie-Bestand des Browsers verlässt ihn nie.
+
+    Ein Thread lässt sich nicht abbrechen. Nach Zeitlimit oder Abbruch wird sein
+    Ergebnis verworfen und seine Kopie der Cookie-Datenbank sofort gelöscht; solange
+    er noch lebt, wird für denselben Browser (und für alle Chromium-Browser, die am
+    selben Schlüsselbund hingen) kein weiterer gestartet - sonst sammelten sich mit
+    jedem Versuch wartende Threads an.
     """
+    if _abandoned_reader_blocks(browser):
+        raise _BrowserCookieError("busy")
     lock = threading.Lock()
-    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": ()}
+    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": (),
+                             "tmpdir": None}
 
     def runner():
         log = _CookieExtractLog()
         cookies, error = None, None
+        tmpdir = _create_browser_tmp()
+        with lock:
+            state["tmpdir"] = tmpdir
+        _cookie_tmp_local.dir = tmpdir
         try:
-            jar = _extract_browser_jar(browser, profile, log)
-            cookies = [c for c in jar if _is_youtube_domain(c.domain) and _is_safe_cookie(c)]
+            jar = _extract_browser_jar(browser, profile, log, container)
+            cookies = _select_youtube_cookies(jar, browser, log.database, tmpdir, container)
         except BaseException as e:
             error = e
+        finally:
+            _cookie_tmp_local.dir = None
+            _discard_browser_tmp(tmpdir)
         with lock:
             if not state["abandoned"]:
                 state.update(done=True, cookies=cookies, error=error, notes=tuple(log.notes))
@@ -1829,7 +3328,14 @@ def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, c
         if not state["done"]:
             # Der Thread lässt sich nicht abbrechen: sein Ergebnis wird verworfen
             state["abandoned"] = True
+            tmpdir = state["tmpdir"]
             cancelled = cancel is not None and cancel.is_set()
+            with _cookie_tmp_lock:
+                _cookie_abandoned[browser] = thread
+            # Die Kopie der Cookie-Datenbank nicht liegen lassen, bis der Schlüsselbund antwortet
+            # (unter Windows scheitert das an der offenen Datei; dann räumen der Thread selbst,
+            # das Programmende oder der nächste Start auf).
+            _discard_browser_tmp(tmpdir)
             raise _BrowserCookieError("cancelled" if cancelled else "timeout")
         cookies, error, notes = state["cookies"], state["error"], state["notes"]
     if error is not None:
@@ -1859,6 +3365,12 @@ _BROWSER_FAILURE_TEXT = {
     "no_access": "{b}: kein Lesezugriff auf das Browserprofil.",
     "unreadable": "{b}: Die Cookie-Datenbank ist nicht lesbar. {b} schließen und erneut versuchen.",
     "unsupported": "{b} wird auf diesem System nicht unterstützt.",
+    "busy": "{b}: Ein früherer Leseversuch wartet noch (vermutlich auf den Schlüsselbund bzw. KWallet). "
+            "Die Abfrage dort beantworten oder YPlayer neu starten, dann erneut versuchen.",
+    "profile": "{b}: Der eingestellte Profilpfad (google_browser_profile) ist kein Browserprofil. Er muss "
+               "auf den Profilordner zeigen, der die Cookie-Datenbank enthält, oder ein Profilname sein.",
+    "container": "{b}: Der eingestellte Firefox-Container (google_browser_container) wurde im Profil "
+                 "nicht gefunden.",
     "cancelled": "Anmeldung abgebrochen.",
     "error": "{b}: Die Cookies konnten nicht gelesen werden{d}.",
 }
@@ -1885,8 +3397,9 @@ def _describe_auto_failure(failures):
     return "\n".join(lines)
 
 
-def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None, container=None):
     """Sucht eine YouTube-Anmeldung im Browser; liefert (Browser-Kennung, Cookies, Fehlertext)."""
+    container = google_browser_container_setting() if container is None else sanitize_google_browser_container(container)
     browser = sanitize_google_browser(browser)
     auto = browser == GOOGLE_BROWSER_AUTO
     profile = "" if auto else sanitize_google_browser_profile(profile)
@@ -1898,23 +3411,23 @@ def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", 
         if keyring_stuck and candidate not in GOOGLE_BROWSER_FIREFOX_BASED:
             continue    # die übrigen Chromium-Browser würden am selben Schlüsselbund hängen
         try:
-            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel), None
+            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel, container), None
         except _BrowserCookieError as e:
             if e.code == "cancelled":
                 return None, None, describe_browser_failure(candidate, "cancelled")
-            keyring_stuck = keyring_stuck or e.code == "timeout"
+            keyring_stuck = keyring_stuck or e.code in ("timeout", "busy")
             failures.append((candidate, e.code, e.detail))
             # Nur Browser und Grund protokollieren, nie Inhalte
-            print(f"[YPlayer] Google-Anmeldung: {candidate}: {e.code}", file=sys.stderr)
+            _eprint(f"Google-Anmeldung: {candidate}: {e.code}")
     if auto:
         return None, None, _describe_auto_failure(failures)
     return None, None, describe_browser_failure(*failures[0])
 
 
-def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None, container=None):
     """Meldet über Browser-Cookies an; liefert (YTMusic, Fehlertext, Browser-Kennung)."""
     try:
-        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel)
+        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel, container)
         if not yt_cookies:
             log.warning("Google-Anmeldung: keine nutzbare YouTube-Sitzung im Browser gefunden")
             return None, err, ""
@@ -1940,7 +3453,7 @@ def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferre
         return yt, None, used
     except Exception as e:
         log.warning("Google-Anmeldung fehlgeschlagen: %s", log_exc(e), exc_info=log.isEnabledFor(logging.DEBUG))
-        return None, str(e), ""
+        return None, _short_error(e), ""
 
 
 def build_ytmusic_from_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
@@ -1966,7 +3479,7 @@ def build_ytmusic_from_saved():
         log.info("Gespeicherte Google-Sitzung wiederhergestellt (Ablage: %s)", google_session_storage_kind())
         return yt
     except Exception as e:
-        print(f"[YPlayer] Gespeicherte Google-Sitzung konnte nicht geladen werden: {e}", file=sys.stderr)
+        _eprint(f"Gespeicherte Google-Sitzung konnte nicht geladen werden: {log_exc(e)}")
         log.warning("Gespeicherte Google-Sitzung konnte nicht geladen werden: %s", log_exc(e))
     return None
 
@@ -1985,6 +3498,14 @@ AUDIO_MAX_FILE_BYTES = 500 * 1024 * 1024
 MIN_CACHED_AUDIO_BYTES = 100 * 1024
 # Endungen unfertiger/temporärer yt-dlp-Dateien (z.B. <id>.webm.part, <id>.webm.ytdl)
 TEMP_AUDIO_EXTENSIONS = {"part", "ytdl", "tmp", "temp"}
+# Nur Dateien mit diesen Endungen gelten als abspielbare Cache-Einträge. YouTube liefert
+# für "bestaudio/best" webm (Opus) oder m4a (AAC), im Rückfall mp4, historisch 3gp/flv;
+# die übrigen sind gängige Audio-Container, falls ein Cache von Hand befüllt wurde.
+# Bewusst nicht dabei: Wiedergabelisten und Manifeste (m3u8, mpd, ...), die FFmpeg auf
+# beliebige weitere Dateien und Adressen verweisen könnten, und alles Nicht-Mediale.
+AUDIO_CACHE_EXTENSIONS = frozenset({
+    "webm", "m4a", "mp4", "opus", "ogg", "oga", "weba", "mka", "mkv", "mp3", "aac", "flac", "wav", "3gp", "flv",
+})
 # Obergrenze des Audio-Caches (0 = unbegrenzt); überschreibbar per Einstellung "audio_cache_max_mb"
 AUDIO_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 # Scheitern so viele Titel in Folge am Laden (Netzwerk), fehlt vermutlich die Verbindung:
@@ -2027,6 +3548,7 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
     stream = None
     try:
         stream = open(LOG_FILE, "a", encoding="utf-8")  # noqa: SIM115 - bleibt bis zum Prozessende offen
+        _restrict_permissions(LOG_FILE, 0o600)
     except OSError:
         try:
             if sys.stderr is not None:
@@ -2093,6 +3615,42 @@ def _remove_partial_audio(track_id):
                 path.unlink()
         except OSError:
             pass
+
+
+def _remove_blocking_cache_entries(track_id):
+    """Räumt Einträge "<id>.<ext>" weg, die keine gewöhnliche, abspielbare Datei sind.
+
+    get_cached_audio_path ignoriert Symlinks, Ordner und fremde Endungen. yt-dlp hält
+    einen solchen Eintrag aber womöglich für "bereits heruntergeladen" und lädt nichts:
+    der Titel bliebe dauerhaft unabspielbar. Unfertige Downloads (".part") bleiben
+    liegen, damit yt-dlp sie fortsetzen kann.
+    """
+    if not is_valid_track_id(track_id):
+        return
+    try:
+        entries = list(CACHE_AUDIO.glob(f"{track_id}.*"))
+    except OSError:
+        return
+    for path in entries:
+        prefix, _, ext = path.name.rpartition(".")
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode):
+                # Gewöhnliche Datei: nur fertige Dateien mit fremder Endung stören
+                # (z.B. "<id>.unknown_video"); leere Dateien ebenfalls.
+                finished = prefix == track_id and ext.lower() not in TEMP_AUDIO_EXTENSIONS
+                if not finished or (ext.lower() in AUDIO_CACHE_EXTENSIONS and st.st_size > 0):
+                    continue
+                os.unlink(path)
+            elif stat.S_ISDIR(st.st_mode):
+                # Echter Ordner im eigenen Cache (rmtree folgt keinen Symlinks)
+                shutil.rmtree(path)
+            else:
+                # Symlink, FIFO, ...: nur den Eintrag selbst entfernen, nie das Ziel
+                os.unlink(path)
+            log.warning("Störenden Cache-Eintrag entfernt: id=%s (.%s)", track_id, ext)
+        except OSError as e:
+            log.warning("Störender Cache-Eintrag nicht entfernbar: id=%s: %s", track_id, log_exc(e))
 
 
 def is_valid_track_id(track_id):
@@ -2173,11 +3731,13 @@ def get_cached_audio_path(track_id, min_size=1):
         # Nur fertige Dateien "<id>.<ext>" akzeptieren. Unfertige Downloads heißen
         # "<id>.<ext>.part" / ".ytdl" / ".part-Frag1" und dürfen nie abgespielt werden.
         prefix, _, ext = m.name.rpartition(".")
-        # yt-dlp vergibt auch Endungen mit Unterstrich ("unknown_video")
-        if prefix != track_id or not ext.replace("_", "").isalnum() or ext.lower() in TEMP_AUDIO_EXTENSIONS:
+        if prefix != track_id or ext.lower() not in AUDIO_CACHE_EXTENSIONS:
             continue
         try:
-            if m.is_file() and m.stat().st_size >= min_size:
+            # lstat: ein Symlink zählt nie, auch nicht auf eine echte Audiodatei - der
+            # Pfad geht an FFmpeg und bekommt per os.utime einen neuen Zeitstempel.
+            st = os.lstat(m)
+            if stat.S_ISREG(st.st_mode) and st.st_size >= min_size:
                 return str(m)
         except OSError:
             continue
@@ -2241,6 +3801,7 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
 
         log.info("Download gestartet: id=%s (yt-dlp %s)", track_id, _yt_dlp_version())
         _note_download_activity(track_id)
+        _remove_blocking_cache_entries(track_id)
         too_large = f"Titel ist zu groß (mehr als {AUDIO_MAX_FILE_BYTES // (1024 * 1024)} MB)"
         rejected = []
 
@@ -2267,6 +3828,8 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
             # "/best" bleibt als Rückfall für die seltenen Einträge ohne reine Audiospur;
             # die Größe ist in jedem Fall durch AUDIO_MAX_FILE_BYTES gedeckelt.
             "format": "bestaudio/best",
+            "allowed_extractors": list(YTDLP_EXTRACTORS_VIDEO),
+            **ytdlp_helper_options(),
             "match_filter": match_filter,
             "max_filesize": AUDIO_MAX_FILE_BYTES,
             "outtmpl": str(CACHE_AUDIO / f"{track_id}.%(ext)s"),
@@ -2296,6 +3859,8 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
         # daher gilt hier auch eine sehr kleine Datei als vollständig.
         path = get_cached_audio_path(track_id, min_size=1)
         if path:
+            # yt-dlp legt Dateien mit der umask des Prozesses an (meist 0644)
+            _restrict_permissions(path, 0o600)
             try:
                 if os.path.getsize(path) > AUDIO_MAX_FILE_BYTES:
                     _remove_partial_audio(track_id)
@@ -2484,6 +4049,7 @@ class ThumbCachePruneWorker(QRunnable):
 SEARCH_MAX_RESULTS = 50                 # Obergrenze für ytsearchN
 SEARCH_SOCKET_TIMEOUT = 15              # Sekunden pro Netzwerkzugriff von yt-dlp
 LIBRARY_TRACK_LIMIT = 5000              # Playlists / Lieblingslieder (vorher still bei 200 abgeschnitten)
+LIBRARY_COLLECTION_LIMIT = 1000         # Playlists bzw. Alben der Bibliothek (Abruf und Anzeige)
 IMAGE_MAX_BYTES = 5 * 1024 * 1024       # Thumbnails & Avatare: maximal 5 MB
 IMAGE_MAX_DIMENSION = 4096              # Größte akzeptierte Kantenlänge (maxres-Thumbnail: 1280x720)
 IMAGE_ALLOC_LIMIT_MB = 128              # Obergrenze je dekodiertem Bild (4096x4096 RGBA = 64 MB)
@@ -2498,6 +4064,11 @@ IMAGE_HOST_SUFFIXES = ("ytimg.com", "ggpht.com", "googleusercontent.com", "youtu
 DISCORD_AVATAR_HOSTS = ("cdn.discordapp.com",)
 THUMB_CACHE_MAX_BYTES = 200 * 1024 * 1024   # Obergrenze des Thumbnail-Caches auf der Platte
 THUMB_PRUNE_INTERVAL = 600              # Sekunden zwischen zwei Bereinigungen des Thumbnail-Caches
+THUMB_PRUNE_TARGET = 0.8                # beim Überschreiten wird auf diesen Anteil der Obergrenze gekürzt
+THUMB_WINDOW_SECONDS = 600              # Zeitfenster der Download-Begrenzung
+THUMB_WINDOW_MAX_BYTES = THUMB_CACHE_MAX_BYTES          # so viel Bilddaten je Zeitfenster ...
+THUMB_SESSION_MAX_BYTES = 5 * THUMB_CACHE_MAX_BYTES     # ... und so viel je Programmlauf
+THUMB_KINDS = ("track", "playlist", "album")
 ERROR_MAX_LEN = 200
 
 _YOUTUBE_HOSTS = {"youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be"}
@@ -2529,10 +4100,17 @@ def _short_error(error, limit=ERROR_MAX_LEN):
     steht dort der Name der Ausnahme bzw. "Unbekannter Fehler".
     """
     text = ""
-    for line in _ANSI_ESCAPE_RE.sub("", str(error)).splitlines():
+    try:
+        raw = str(error)[:LOG_EXC_INPUT_MAX_LEN]
+    except Exception:
+        raw = ""
+    for line in _ANSI_ESCAPE_RE.sub("", raw).splitlines():
         line = _ERROR_PREFIX_RE.sub("", _CONTROL_CHARS_RE.sub(" ", line).strip()).strip()
         if line:
-            text = line
+            # Wie im Protokoll: vor der ersten eingebetteten Datenstruktur enden. ytmusicapi hängt
+            # an seine Fehlertexte ganze Server-Antworten an (Titel, Kontoname).
+            # Besteht die Zeile nur aus Daten, nennt die Anzeige unten den Typ der Ausnahme.
+            text = _log_excerpt(line, limit=len(line) + 2)
             break
     if not text:
         text = type(error).__name__ if isinstance(error, BaseException) else "Unbekannter Fehler"
@@ -2540,6 +4118,163 @@ def _short_error(error, limit=ERROR_MAX_LEN):
     if len(text) > limit:
         text = text[:limit - 1] + "…"
     return text
+
+
+# Grenzen für Track-Metadaten. Titel, Interpreten & Co. stammen von YouTube bzw. aus
+# JSON-Dateien im Datenverzeichnis und landen in Labels, in der Warteschlange, bei
+# Discord und wieder in den JSON-Dateien - also nie unbegrenzt und nie mit Steuerzeichen.
+TRACK_TEXT_MAX = 300                    # Titel und Interpret
+TRACK_SHORT_TEXT_MAX = 32               # Laufzeit-Text, Jahr, Titelanzahl
+TRACK_URL_MAX = 1024                    # Thumbnail-Adresse
+TRACK_MAX_SECONDS = 100 * 3600 - 1      # 99:59:59 - längere Angaben sind Unsinn
+ACCOUNT_TEXT_MAX = 100                  # Kontoname / Handle des Google-Kontos
+FAVORITES_MAX = 2000                    # Favoriten (Datei und Liste)
+HISTORY_MAX = 100                       # Hörverlauf
+
+# Steuerzeichen (C0, DEL, C1), Zeilen-/Absatztrenner und einzelne Surrogate (die sich
+# nicht als UTF-8 speichern lassen) werden zu einem Leerzeichen.
+_TEXT_CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
+# Bidi-Einbettungen, -Überschreibungen und -Isolate (U+202A-202E, U+2066-2069) können die
+# Anzeige umkehren ("exe.gpj" statt "jpg.exe") und werden entfernt. Die harmlosen
+# Richtungsmarken (LRM/RLM/ALM) und Joiner bleiben: echte Titel brauchen sie.
+_TEXT_BIDI_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
+_DURATION_TEXT_RE = re.compile(r"[0-9]{1,3}(?::[0-9]{2}){1,2}")
+
+
+def clean_text(value, limit=TRACK_TEXT_MAX, default=""):
+    """Einzeiliger Anzeigetext aus Fremddaten: ohne Steuerzeichen, begrenzt, sonst `default`.
+
+    Zahlen werden zu Text, alles andere (None, Listen, Dicts, bool) ergibt `default`.
+    Gültiges Unicode (Umlaute, CJK, Emoji) bleibt unverändert.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str):
+        return default
+    limit = max(1, int(limit))
+    # Erst grob kürzen: die Arbeit hängt dann nicht mehr von der Eingabelänge ab
+    text = _TEXT_CONTROL_RE.sub(" ", value[:limit * 4 + 64])
+    text = _TEXT_BIDI_RE.sub("", text).strip()
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return text or default
+
+
+def normalize_track(entry):
+    """Bringt einen Titel in das eine Format, das UI, Warteschlange und Dateien benutzen.
+
+    Jede Quelle von Titeln läuft hier durch: Suchergebnisse (yt-dlp), die Bibliothek
+    (ytmusicapi) und favorites.json / history.json. Das Ergebnis enthält nur die
+    bekannten Schlüssel mit geprüften Typen und begrenzten Längen; ohne gültige
+    Video-ID gibt es keinen Titel (None).
+    """
+    if not isinstance(entry, dict):
+        return None
+    track_id = entry.get("id")
+    if not is_valid_track_id(track_id):
+        return None
+    seconds = _as_seconds(entry.get("duration_sec"))
+    duration = entry.get("duration")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        duration = format_duration(_as_seconds(duration))
+    else:
+        duration = clean_text(duration, TRACK_SHORT_TEXT_MAX)
+        if not _DURATION_TEXT_RE.fullmatch(duration):
+            duration = format_duration(seconds)
+    thumbnail = entry.get("thumbnail")
+    if not isinstance(thumbnail, str) or len(thumbnail) > TRACK_URL_MAX:
+        thumbnail = ""
+    track = {
+        "id": track_id,
+        "title": clean_text(entry.get("title"), TRACK_TEXT_MAX, "Unbekannter Titel"),
+        "uploader": clean_text(entry.get("uploader"), TRACK_TEXT_MAX, "Unbekannter Interpret"),
+        "duration": duration,
+        "thumbnail": _normalize_image_url(thumbnail),
+    }
+    if "duration_sec" in entry:
+        track["duration_sec"] = seconds
+    return track
+
+
+def normalize_tracks(data, dedupe=True, limit=None):
+    """Liste bereinigter Titel (siehe normalize_track); höchstens `limit` Einträge."""
+    result: list[dict] = []
+    if not isinstance(data, (list, tuple)):
+        return result
+    seen = set()
+    for entry in data:
+        if limit is not None and len(result) >= limit:
+            break
+        track = normalize_track(entry)
+        if track is None:
+            continue
+        if dedupe:
+            if track["id"] in seen:
+                continue
+            seen.add(track["id"])
+        result.append(track)
+    return result
+
+
+# -----------------------------------------------------------------------------
+# Meldungsdialoge
+#
+# Alle Dialoge laufen über message_information / message_warning / message_question.
+# QMessageBox deutet seinen Text von sich aus als HTML, sobald er danach aussieht
+# (Qt.TextFormat.AutoText) - samt anklickbarer Links und nachgeladener Bilder. Texte
+# enthalten aber Fehlermeldungen fremder Bibliotheken und Server. Deshalb: immer
+# reiner Text, keine Steuerzeichen, begrenzte Länge. Die statischen Funktionen
+# QMessageBox.information/warning/question/critical werden nirgends direkt benutzt.
+# -----------------------------------------------------------------------------
+DIALOG_TEXT_MAX = 2000
+DIALOG_LINE_MAX = 500
+
+
+def dialog_text(text, limit=DIALOG_TEXT_MAX):
+    """Mehrzeiliger Dialogtext: Zeilenumbrüche bleiben, alles andere wie bei clean_text."""
+    raw = str(text if text is not None else "")[:limit * 4]
+    lines = [clean_text(line, DIALOG_LINE_MAX) for line in raw.replace("\r\n", "\n").split("\n")]
+    result = "\n".join(lines).strip("\n")
+    if len(result) > limit:
+        result = result[:limit - 1] + "…"
+    return result
+
+
+def _build_message_box(icon, parent, title, text, buttons, default):
+    box = QMessageBox(parent)
+    box.setIcon(icon)
+    box.setWindowTitle(clean_text(title, 100))
+    # Reihenfolge ist wichtig: erst das Format festlegen, dann den Text setzen
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(dialog_text(text))
+    box.setStandardButtons(buttons)
+    if default != QMessageBox.StandardButton.NoButton:
+        box.setDefaultButton(default)
+    return box
+
+
+def _message_box(icon, parent, title, text, buttons=QMessageBox.StandardButton.Ok,
+                 default=QMessageBox.StandardButton.NoButton):
+    """Zeigt einen modalen Dialog mit reinem Text und liefert die gewählte Schaltfläche."""
+    box = _build_message_box(icon, parent, title, text, buttons, default)
+    try:
+        return QMessageBox.StandardButton(box.exec())
+    finally:
+        box.deleteLater()
+
+
+def message_information(parent, title, text):
+    return _message_box(QMessageBox.Icon.Information, parent, title, text)
+
+
+def message_warning(parent, title, text):
+    return _message_box(QMessageBox.Icon.Warning, parent, title, text)
+
+
+def message_question(parent, title, text,
+                     buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                     default=QMessageBox.StandardButton.No):
+    return _message_box(QMessageBox.Icon.Question, parent, title, text, buttons, default)
 
 
 def _text(value, default=""):
@@ -2552,11 +4287,14 @@ def _text(value, default=""):
 
 
 def _as_seconds(value):
+    """Ganze Sekunden zwischen 0 und TRACK_MAX_SECONDS; alles Unbrauchbare (None, NaN, Inf, bool) ergibt 0."""
+    if isinstance(value, bool):
+        return 0
     try:
         seconds = int(value)
     except (TypeError, ValueError, OverflowError):
         return 0
-    return seconds if seconds > 0 else 0
+    return min(seconds, TRACK_MAX_SECONDS) if seconds > 0 else 0
 
 
 def _clean_dict_list(value):
@@ -2569,7 +4307,7 @@ def _clean_dict_list(value):
 def _clean_artists(value):
     artists = []
     for artist in _clean_dict_list(value):
-        name = _text(artist.get("name"))
+        name = clean_text(artist.get("name"))
         if not name:
             continue
         artist["name"] = name
@@ -2602,10 +4340,10 @@ def _clean_ytm_track(track):
         return None
     clean = dict(track)
     clean["videoId"] = video_id
-    clean["title"] = _text(track.get("title"), "Unbekannter Titel")
+    clean["title"] = clean_text(track.get("title"), default="Unbekannter Titel")
     clean["artists"] = _clean_artists(track.get("artists"))
     clean["thumbnails"] = _clean_thumbnails(track.get("thumbnails"))
-    duration = _text(track.get("duration"))
+    duration = clean_text(track.get("duration"), TRACK_SHORT_TEXT_MAX)
     if not duration:
         seconds = _as_seconds(track.get("duration_seconds"))
         duration = format_duration(seconds) if seconds else ""
@@ -2622,13 +4360,15 @@ def _clean_ytm_tracks(tracks):
     return [t for t in (_clean_ytm_track(raw) for raw in tracks) if t]
 
 
-def _clean_ytm_collection(items, id_key, default_title):
-    """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen."""
+def _clean_ytm_collection(items, id_key, default_title, limit=LIBRARY_COLLECTION_LIMIT):
+    """Bereinigt Playlist-/Album-Listen; Einträge ohne nutzbare ID entfallen, höchstens `limit` bleiben."""
     result: list[dict] = []
     seen = set()
     if not isinstance(items, (list, tuple)):
         return result
     for item in items:
+        if len(result) >= limit:
+            break
         if not isinstance(item, dict):
             continue
         item_id = item.get(id_key)
@@ -2636,14 +4376,14 @@ def _clean_ytm_collection(items, id_key, default_title):
             continue
         seen.add(item_id)
         clean = dict(item)
-        clean["title"] = _text(item.get("title"), default_title)
+        clean["title"] = clean_text(item.get("title"), default=default_title)
         clean["thumbnails"] = _clean_thumbnails(item.get("thumbnails"))
         if "artists" in item:
             clean["artists"] = _clean_artists(item.get("artists"))
         if "year" in item:
-            clean["year"] = _text(item.get("year"))
+            clean["year"] = clean_text(item.get("year"), TRACK_SHORT_TEXT_MAX)
         if "count" in item:
-            clean["count"] = _text(item.get("count"))
+            clean["count"] = clean_text(item.get("count"), TRACK_SHORT_TEXT_MAX)
         result.append(clean)
     return result
 
@@ -2653,7 +4393,7 @@ def _clean_ytm_detail(data, default_title):
     if not isinstance(data, dict):
         raise ValueError("Unerwartete Antwort von YouTube Music")
     clean = dict(data)
-    clean["title"] = _text(data.get("title"), default_title)
+    clean["title"] = clean_text(data.get("title"), default=default_title)
     clean["artists"] = _clean_artists(data.get("artists"))
     clean["tracks"] = _clean_ytm_tracks(data.get("tracks"))
     return clean
@@ -2823,10 +4563,15 @@ def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE
 
 
 def _write_bytes_atomic(path, data):
-    """Schreibt erst in eine temporäre Datei und ersetzt dann das Ziel."""
+    """Schreibt erst in eine temporäre Datei (nur für den Benutzer lesbar) und ersetzt dann das Ziel."""
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp_path.write_bytes(data)
+        # Modus 0600 schon beim Anlegen - unabhängig von der umask des Prozesses, die
+        # sich zwischen mehreren Threads nicht gefahrlos umstellen lässt. O_EXCL: der
+        # zufällige Name darf noch nicht existieren (auch nicht als Symlink).
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp_path, path)
         return True
     except Exception:
@@ -2915,6 +4660,30 @@ def _extract_youtube_video_id(query):
     return None
 
 
+# ytmusicapi meldet HTTP-Fehler als YTMusicServerError, dessen Text es selbst mit
+# "Server returned HTTP <Status>: <Grund>." beginnt (ytmusic.py: _send_request); erst
+# danach folgt Text vom Server. Einen Statuscode als Attribut gibt es nicht.
+_YTM_HTTP_STATUS_RE = re.compile(r"\AServer returned HTTP ([0-9]{3}):")
+
+
+def ytm_http_status(exc):
+    """HTTP-Status eines ytmusicapi-Serverfehlers; None bei jeder anderen Ausnahme."""
+    if not isinstance(exc, YTMusicServerError):
+        return None
+    match = _YTM_HTTP_STATUS_RE.match(str(exc))
+    return int(match.group(1)) if match else None
+
+
+def is_google_auth_rejection(exc):
+    """True nur, wenn Google die Anfrage mit HTTP 401 abgelehnt hat.
+
+    Entschieden wird am Typ der Ausnahme und am Statuscode - nie daran, ob irgendwo
+    im Fehlertext "sign in" oder "unauthorized" vorkommt: Fehlertexte enthalten
+    Fremddaten (z. B. den Titel einer Playlist in einem Parser-Fehler).
+    """
+    return ytm_http_status(exc) == 401
+
+
 class _WorkerThread(QThread):
     """Basis für die Worker: hält laufende Threads am Leben und sorgt dafür,
     dass keine Ausnahme aus run() entweicht (PyQt würde sonst abbrechen)."""
@@ -2937,10 +4706,29 @@ class _WorkerThread(QThread):
         with _YT_API_LOCK:
             return getattr(yt, method_name)(*args, **kwargs)
 
+    def _emit_google_error(self, exc):
+        """Fehler eines Google-Workers: Kurztext plus das Merkmal "Sitzung abgelehnt (HTTP 401)"."""
+        self._log_failure(exc)
+        self.error.emit(_short_error(exc), is_google_auth_rejection(exc))    # type: ignore[attr-defined]
+
     def _log_failure(self, exc, hide=()):
         """Protokolliert einen Worker-Fehler; mit --debug samt Traceback."""
         log.warning("%s fehlgeschlagen: %s", type(self).__name__, log_exc(exc, hide),
                     exc_info=log.isEnabledFor(logging.DEBUG) and not hide)
+
+
+# Einordnung von Suchfehlern fürs Protokoll (log_exc_type): Bezeichnung, Teiltexte in Kleinbuchstaben
+SEARCH_ERROR_KINDS = (
+    ("Zeitüberschreitung", ("timed out", "timeout")),
+    ("keine Namensauflösung", ("getaddrinfo", "name resolution", "name or service not known", "nodename nor servname")),
+    ("Zertifikatsfehler", ("certificate", "ssl:")),
+    ("keine Verbindung", ("connection refused", "connection reset", "network is unreachable", "no route to host",
+                          "connection aborted", "remote end closed", "urlopen error")),
+    ("Anmeldung oder Bestätigung verlangt", ("sign in", "not a bot", "login required", "confirm you")),
+    ("zu viele Anfragen", ("too many requests", "rate limit")),
+    ("Seite nicht abrufbar", ("unable to download",)),
+    ("Antwort nicht auswertbar", ("unable to extract", "failed to parse", "unsupported url")),
+)
 
 
 class SearchWorker(_WorkerThread):
@@ -2969,14 +4757,14 @@ class SearchWorker(_WorkerThread):
         thumb = _normalize_image_url(entry.get("thumbnail"))
         if not thumb:
             thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-        return {
+        return normalize_track({
             "id": video_id,
-            "title": _text(entry.get("title"), "Unbekannter Titel"),
-            "uploader": _text(entry.get("uploader")) or _text(entry.get("channel")) or "Unbekannter Interpret",
+            "title": entry.get("title"),
+            "uploader": clean_text(entry.get("uploader")) or entry.get("channel"),
             "duration": format_duration(dur),
             "duration_sec": dur,
             "thumbnail": thumb
-        }
+        })
 
     def _search(self):
         if not self.query:
@@ -2994,6 +4782,8 @@ class SearchWorker(_WorkerThread):
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": SEARCH_SOCKET_TIMEOUT,
+            "allowed_extractors": list(YTDLP_EXTRACTORS_SEARCH),
+            **ytdlp_helper_options(),
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(target, download=False)
@@ -3017,7 +4807,9 @@ class SearchWorker(_WorkerThread):
         try:
             results = self._search()
         except Exception as e:
-            self._log_failure(e, hide=(self.query,))
+            # Der Fehlertext von yt-dlp wiederholt die Suchanfrage (auch gekürzt, kodiert oder
+            # umgebrochen): ins Protokoll gelangen deshalb nur Typ und feste Einordnung.
+            log.warning("%s fehlgeschlagen: %s", type(self).__name__, log_exc_type(e, SEARCH_ERROR_KINDS))
             self.error.emit(_short_error(e))
             return
         self.finished.emit(results)
@@ -3026,10 +4818,12 @@ class SearchWorker(_WorkerThread):
 class GoogleLoginWorker(_WorkerThread):
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
+    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", container=None):
         super().__init__()
         self.browser = sanitize_google_browser(browser)
         self.profile = sanitize_google_browser_profile(profile)
+        # None: login_with_browser_cookies liest "google_browser_container" selbst aus settings.json
+        self.container = None if container is None else sanitize_google_browser_container(container)
         self.preferred = preferred
         self.browser_used = ""      # nach Erfolg: Kennung des Browsers, der die Sitzung geliefert hat
         self._cancel_event = threading.Event()
@@ -3040,8 +4834,9 @@ class GoogleLoginWorker(_WorkerThread):
 
     def run(self):
         try:
+            extra = {} if self.container is None else {"container": self.container}
             yt, err, used = login_with_browser_cookies(
-                self.browser, self.profile, self.preferred, self._cancel_event)
+                self.browser, self.profile, self.preferred, self._cancel_event, **extra)
         except Exception as e:
             self._log_failure(e)
             yt, err, used = None, _short_error(e), ""
@@ -3053,9 +4848,15 @@ class GoogleLoginWorker(_WorkerThread):
             self.finished.emit(False, _text(err, "Anmeldung fehlgeschlagen"))
 
 
+def _clean_account_value(key, value):
+    """Textfeld der Google-Kontodaten: Name und Handle kurz, alles andere (Adressen) begrenzt."""
+    return clean_text(value, ACCOUNT_TEXT_MAX if key in ("accountName", "channelHandle") else TRACK_URL_MAX)
+
+
 class GoogleAccountWorker(_WorkerThread):
     finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3084,7 +4885,9 @@ class GoogleAccountWorker(_WorkerThread):
         for key, value in raw.items():
             if not isinstance(key, str) or key == "avatar_path":
                 continue
-            if value is None or isinstance(value, (str, int, float, bool)):
+            if isinstance(value, str):
+                info[key] = _clean_account_value(key, value)
+            elif value is None or isinstance(value, (int, float, bool)):
                 info[key] = value
         try:
             avatar_path = self._load_avatar(info)
@@ -3097,23 +4900,23 @@ class GoogleAccountWorker(_WorkerThread):
 
     def run(self):
         if not self.yt:
-            self.error.emit("Keine aktive Google-Sitzung")
+            self.error.emit("Keine aktive Google-Sitzung", False)
             return
         try:
             info = self._fetch()
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         if info:
             self.finished.emit(info)
         else:
-            self.error.emit("Keine Kontoinformationen erhalten")
+            self.error.emit("Keine Kontoinformationen erhalten", False)
 
 
 class PlaylistsWorker(_WorkerThread):
     finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3121,19 +4924,20 @@ class PlaylistsWorker(_WorkerThread):
 
     def run(self):
         try:
-            # limit=None lädt alle Playlists (vorher wurde still bei 50 abgeschnitten)
-            raw = self._call_yt("get_library_playlists", limit=None)
+            # Begrenzt: der Abruf hält _YT_API_LOCK, und "alle" (limit=None) wäre bei
+            # einer riesigen oder manipulierten Bibliothek ein Abruf ohne Ende.
+            raw = self._call_yt("get_library_playlists", limit=LIBRARY_COLLECTION_LIMIT)
             playlists = _clean_ytm_collection(raw, "playlistId", "Unbenannte Playlist")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(playlists)
 
 
 class PlaylistTracksWorker(_WorkerThread):
     finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance, playlist_id):
         super().__init__()
@@ -3142,21 +4946,21 @@ class PlaylistTracksWorker(_WorkerThread):
 
     def run(self):
         if not isinstance(self.playlist_id, str) or not self.playlist_id.strip():
-            self.error.emit("Ungültige Playlist-ID")
+            self.error.emit("Ungültige Playlist-ID", False)
             return
         try:
             raw = self._call_yt("get_playlist", self.playlist_id, limit=LIBRARY_TRACK_LIMIT)
             data = _clean_ytm_detail(raw, "Playlist")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(data)
 
 
 class AlbumsWorker(_WorkerThread):
     finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3164,19 +4968,19 @@ class AlbumsWorker(_WorkerThread):
 
     def run(self):
         try:
-            # limit=None lädt alle Alben (vorher wurde still bei 50 abgeschnitten)
-            raw = self._call_yt("get_library_albums", limit=None)
+            # Begrenzt wie die Playlists (siehe PlaylistsWorker)
+            raw = self._call_yt("get_library_albums", limit=LIBRARY_COLLECTION_LIMIT)
             albums = _clean_ytm_collection(raw, "browseId", "Unbekanntes Album")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(albums)
 
 
 class AlbumTracksWorker(_WorkerThread):
     finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance, browse_id):
         super().__init__()
@@ -3185,21 +4989,21 @@ class AlbumTracksWorker(_WorkerThread):
 
     def run(self):
         if not isinstance(self.browse_id, str) or not self.browse_id.strip():
-            self.error.emit("Ungültige Album-ID")
+            self.error.emit("Ungültige Album-ID", False)
             return
         try:
             raw = self._call_yt("get_album", self.browse_id)
             data = _clean_ytm_detail(raw, "Album")
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(data)
 
 
 class LikedSongsWorker(_WorkerThread):
     finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    # (Kurztext, Sitzung von Google mit HTTP 401 abgelehnt)
+    error = pyqtSignal(str, bool)
 
     def __init__(self, yt_instance):
         super().__init__()
@@ -3212,31 +5016,148 @@ class LikedSongsWorker(_WorkerThread):
                 raise ValueError("Unerwartete Antwort von YouTube Music")
             tracks = _clean_ytm_tracks(raw.get("tracks"))
         except Exception as e:
-            self._log_failure(e)
-            self.error.emit(_short_error(e))
+            self._emit_google_error(e)
             return
         self.finished.emit(tracks)
 
 
+class GoogleSessionCheckWorker(_WorkerThread):
+    """Fragt Google mit einem einzelnen, leichten Aufruf, ob die Sitzung noch gilt.
+
+    Läuft nur, nachdem ein anderer Aufruf mit HTTP 401 gescheitert ist. Erst wenn auch
+    diese Gegenprobe ein 401 ergibt, darf die gespeicherte Sitzung gelöscht werden.
+    """
+    finished = pyqtSignal(bool)     # True = Google lehnt die Sitzung ab
+
+    def __init__(self, yt_instance):
+        super().__init__()
+        self.yt = yt_instance
+
+    def run(self):
+        rejected = False
+        try:
+            self._call_yt("get_account_info")
+        except Exception as e:
+            rejected = is_google_auth_rejection(e)
+            log.info("Prüfung der Google-Sitzung: %s", "abgelehnt (HTTP 401)" if rejected else log_exc(e))
+        self.finished.emit(rejected)
+
+
+def _dir_size(directory):
+    """Summe der Dateigrößen eines Ordners (ohne Unterordner, ohne Symlinks zu folgen)."""
+    total = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+class _ThumbCacheBudget:
+    """Hält den Thumbnail-Cache auch zwischen den regelmäßigen Bereinigungen in Grenzen.
+
+    Zwei Zähler, beide threadsicher (die Lader laufen in einem Thread-Pool):
+      - geschriebene Bytes auf der Platte: überschreitet die laufende Summe
+        THUMB_CACHE_MAX_BYTES, wird sofort - im Lader-Thread, nie im UI-Thread -
+        mit prune_thumb_cache auf THUMB_PRUNE_TARGET der Obergrenze gekürzt. Der
+        Ordner wird dafür nur beim ersten Schreiben und nach einer Bereinigung
+        durchgezählt, sonst wird bloß addiert.
+      - geladene Bytes aus dem Netz: höchstens THUMB_WINDOW_MAX_BYTES je
+        THUMB_WINDOW_SECONDS und THUMB_SESSION_MAX_BYTES je Programmlauf. Danach
+        werden keine weiteren Bilder geladen (bereits gecachte erscheinen weiter).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._prune_lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._disk_total = None         # None = unbekannt, wird beim nächsten Schreiben gezählt
+            self._session_bytes = 0
+            self._window_start = None
+            self._window_bytes = 0
+
+    def allow_download(self):
+        now = time.monotonic()
+        with self._lock:
+            if self._session_bytes >= THUMB_SESSION_MAX_BYTES:
+                return False
+            if self._window_start is None or now - self._window_start >= THUMB_WINDOW_SECONDS:
+                self._window_start = now
+                self._window_bytes = 0
+            return self._window_bytes < THUMB_WINDOW_MAX_BYTES
+
+    def note_download(self, size):
+        with self._lock:
+            self._session_bytes += size
+            self._window_bytes += size
+
+    def note_write(self, size):
+        """Nach jedem geschriebenen Bild aufrufen; bereinigt, sobald die Obergrenze überschritten ist."""
+        with self._lock:
+            if self._disk_total is None:
+                self._disk_total = _dir_size(CACHE_THUMBS)     # enthält die neue Datei bereits
+            else:
+                self._disk_total += size
+            over = self._disk_total > THUMB_CACHE_MAX_BYTES
+        # Nur eine Bereinigung gleichzeitig; die anderen Lader warten nicht darauf
+        if not over or not self._prune_lock.acquire(blocking=False):
+            return False
+        try:
+            prune_thumb_cache(int(THUMB_CACHE_MAX_BYTES * THUMB_PRUNE_TARGET))
+        except Exception as e:
+            log.warning("Bereinigung des Thumbnail-Caches fehlgeschlagen: %s", log_exc(e))
+        finally:
+            with self._lock:
+                self._disk_total = None
+            self._prune_lock.release()
+        return True
+
+
+_THUMB_BUDGET = _ThumbCacheBudget()
+
+
+def thumb_cache_path(kind, item_id, url):
+    """Cache-Datei eines Vorschaubilds: Art + ID + Kurz-Hash der (geprüften) Bildadresse.
+
+    Titel, Playlists und Alben teilen sich so keinen Namensraum mehr, und unter
+    derselben ID kann nicht das Bild einer anderen Adresse liegen bleiben. Dateien
+    nach dem alten Schema "<id>.jpg" werden nicht mehr gelesen und altern heraus.
+    """
+    if kind not in THUMB_KINDS:
+        kind = THUMB_KINDS[0]
+    digest = hashlib.sha256(_normalize_image_url(url).encode("utf-8")).hexdigest()[:12]
+    return CACHE_THUMBS / f"{kind}_{_cache_file_stem(item_id)}_{digest}.jpg"
+
+
 class ThumbnailLoader(QRunnable):
-    def __init__(self, url, track_id, callback):
+    def __init__(self, url, track_id, callback, kind="track"):
         super().__init__()
         self.url = url
         self.track_id = track_id
         self.callback = callback
+        self.kind = kind
 
     def run(self):
         # Keine Ausnahme darf den Threadpool-Thread verlassen (PyQt bricht sonst ab)
         try:
             self._load()
         except Exception as e:
-            print(f"[YPlayer] Thumbnail konnte nicht geladen werden: {e}")
+            _eprint(f"Thumbnail konnte nicht geladen werden: {log_exc(e)}")
             log.debug("Thumbnail konnte nicht geladen werden: %s", log_exc(e))
 
     def _load(self):
         if not self.track_id or not isinstance(self.track_id, str):
             return
-        cache_file = CACHE_THUMBS / f"{_cache_file_stem(self.track_id)}.jpg"
+        cache_file = thumb_cache_path(self.kind, self.track_id, self.url)
 
         data = _read_cached_image(cache_file)
         if data is not None:
@@ -3247,10 +5168,12 @@ class ThumbnailLoader(QRunnable):
                     os.utime(cache_file, None)
             except OSError:
                 pass
-        else:
+        elif _THUMB_BUDGET.allow_download():
             data = _fetch_image_bytes(self.url, timeout=4)
             if data:
-                _write_bytes_atomic(cache_file, data)
+                _THUMB_BUDGET.note_download(len(data))
+                if _write_bytes_atomic(cache_file, data):
+                    _THUMB_BUDGET.note_write(len(data))
 
         if data:
             self.callback(self.track_id, data)
@@ -4428,7 +6351,7 @@ class DiscordRPCWorker(QThread):
                     # nicht in einer Schleife erneut senden.
                     err = resp.get("data") if isinstance(resp.get("data"), dict) else {}
                     reason = _discord_clean_text(err.get("message"), 200)
-                    print(f"[YPlayer] Discord hat die Aktivität abgelehnt: {reason}")
+                    _eprint(f"Discord hat die Aktivität abgelehnt: {reason}")
                     log.warning("Discord hat die Aktivität abgelehnt: %s", reason)
             return True
         except Exception as e:
@@ -4607,8 +6530,8 @@ class YPlayerWindow(QMainWindow):
         # State
         self.queue = []
         self.current_index = -1
-        self.favorites = self._sanitize_tracks(load_json(FAVORITES_FILE, []))
-        self.history = self._sanitize_tracks(load_json(HISTORY_FILE, []))[:100]
+        self.favorites = normalize_tracks(load_json(FAVORITES_FILE, []), limit=FAVORITES_MAX)
+        self.history = normalize_tracks(load_json(HISTORY_FILE, []), limit=HISTORY_MAX)
         self.repeat_mode = "off"
         self.is_shuffle = False
         self.is_seeking = False
@@ -4700,43 +6623,25 @@ class YPlayerWindow(QMainWindow):
 
     @staticmethod
     def _sanitize_tracks(data, dedupe=True):
-        """Bereinigt Track-Listen aus Dateien/Netzwerk: nur Dicts mit gültiger ID bleiben."""
-        if not isinstance(data, list):
-            return []
-        result = []
-        seen = set()
-        for entry in data:
-            if not isinstance(entry, dict):
-                continue
-            t_id = entry.get("id")
-            if not isinstance(t_id, str) or not t_id.strip():
-                continue
-            if dedupe:
-                if t_id in seen:
-                    continue
-                seen.add(t_id)
-            track = dict(entry)
-            for key, default in (("title", "Unbekannter Titel"), ("uploader", "Unbekannter Interpret"), ("duration", "--:--")):
-                value = track.get(key)
-                if isinstance(value, str) and value:
-                    continue
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    track[key] = str(value)
-                else:
-                    track[key] = default
-            if not isinstance(track.get("thumbnail"), str):
-                track["thumbnail"] = ""
-            result.append(track)
-        return result
+        """Bereinigt Track-Listen aus Dateien/Netzwerk (siehe normalize_track)."""
+        return normalize_tracks(data, dedupe=dedupe)
 
     @staticmethod
     def _sanitize_google_account(data):
         """google_account.json kann beschädigt/manipuliert sein: nur ein Dict mit sicherem Avatar-Pfad."""
         if not isinstance(data, dict):
             return None
-        info = dict(data)
-        if "avatar_path" in info and _safe_google_avatar_path(info.get("avatar_path")) is None:
-            del info["avatar_path"]
+        info = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or len(key) > ACCOUNT_TEXT_MAX:
+                continue
+            if key == "avatar_path":
+                if _safe_google_avatar_path(value) is not None:
+                    info[key] = value
+            elif isinstance(value, str):
+                info[key] = _clean_account_value(key, value)
+            elif value is None or isinstance(value, (int, float, bool)):
+                info[key] = value
         return info
 
     @staticmethod
@@ -6147,7 +8052,7 @@ class YPlayerWindow(QMainWindow):
         save_json(SETTINGS_FILE, self.settings)
         self.update_google_status_ui()
         status_txt = "aktiviert" if new_val else "deaktiviert"
-        QMessageBox.information(self, "Automatische Anmeldung", f"Automatische Google-Anmeldung beim Programmstart wurde {status_txt}.")
+        message_information(self, "Automatische Anmeldung", f"Automatische Google-Anmeldung beim Programmstart wurde {status_txt}.")
 
     def fetch_google_account_info(self):
         if not self.yt_instance:
@@ -6165,22 +8070,14 @@ class YPlayerWindow(QMainWindow):
         save_json(GOOGLE_ACCOUNT_FILE, info)
         self.update_google_status_ui()
 
-    def _on_google_account_error(self, message):
-        if self._is_google_auth_error(message):
-            self._expire_google_session()
-
-    @staticmethod
-    def _is_google_auth_error(message):
-        """Erkennt Fehlermeldungen, die auf eine abgelaufene/ungültige Google-Sitzung hindeuten."""
-        text = str(message or "").lower()
-        markers = ("http 401", "unauthorized", "unauthenticated", "please provide authentication", "sign in")
-        return any(m in text for m in markers)
+    def _on_google_account_error(self, message, auth_rejected=False):
+        if auth_rejected:
+            self._suspend_google_session()
 
     def _clear_google_session(self):
         """Entfernt die Google-Sitzung vollständig: Speicher, Dateien, Avatar und geladene Listen."""
-        for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
-                     "albums_worker", "adetail_worker", "liked_worker"):
-            self._invalidate_worker(attr)
+        self._invalidate_worker("google_check_worker")
+        self._drop_google_session()
 
         # Sitzung aus allen Ablagen entfernen (Datei samt Kopien, DPAPI-Datei, Schlüsselbund)
         clear_google_session_storage()
@@ -6200,9 +8097,15 @@ class YPlayerWindow(QMainWindow):
             try:
                 f.unlink(missing_ok=True)
             except OSError as e:
-                print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}")
+                _eprint(f"Fehler beim Löschen von {f.name}: {log_exc(e)}")
 
         log.info("Google-Konto abgemeldet, lokale Kontodaten entfernt")
+
+    def _drop_google_session(self):
+        """Vergisst die Google-Sitzung im Arbeitsspeicher; gespeicherte Daten bleiben unberührt."""
+        for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
+                     "albums_worker", "adetail_worker", "liked_worker"):
+            self._invalidate_worker(attr)
         self.yt_instance = None
         self.google_account_info = None
         self.playlists_data = []
@@ -6214,25 +8117,43 @@ class YPlayerWindow(QMainWindow):
             self._clear_list(list_w)
         self.update_google_status_ui()
 
-    def _expire_google_session(self):
-        """Die gespeicherte Sitzung wird von Google abgelehnt: als abgemeldet darstellen."""
-        if not self.yt_instance:
+    def _suspend_google_session(self):
+        """Google hat eine Anfrage mit HTTP 401 abgelehnt: abmelden, aber nichts löschen.
+
+        Ein einzelnes 401 ist nur ein Verdacht. Die Sitzung wird deshalb lediglich aus
+        dem Arbeitsspeicher genommen und der Benutzer um eine neue Anmeldung gebeten;
+        die gespeicherte Sitzung bleibt liegen. Erst wenn eine eigene Gegenprobe
+        (GoogleSessionCheckWorker) ebenfalls ein 401 liefert, wird sie gelöscht.
+        """
+        yt = self.yt_instance
+        if not yt:
             return
-        log.warning("Google-Sitzung abgelaufen oder abgelehnt; Konto wird abgemeldet")
-        self._clear_google_session()
+        log.warning("Google hat die Sitzung abgelehnt (HTTP 401); neue Anmeldung nötig, gespeicherte Sitzung bleibt")
+        self._drop_google_session()
+        # Die nächste Anmeldung soll frische Cookies aus dem Browser holen, statt
+        # dieselbe abgelehnte Sitzung noch einmal aus der Ablage zu laden.
+        self._google_relogin_needed = True
         if self.content_stack.currentIndex() in (PAGE_PLAYLISTS, PAGE_PLAYLIST_DETAIL, PAGE_ALBUMS, PAGE_ALBUM_DETAIL, PAGE_LIKED):
             self.switch_view(PAGE_HOME)
-        QMessageBox.warning(
+        self._start_worker("google_check_worker", GoogleSessionCheckWorker(yt), self._on_google_session_checked)
+        message_warning(
             self, "Google-Sitzung abgelaufen",
-            "Deine Google-Sitzung ist abgelaufen oder ungültig.\nBitte melde dich erneut an."
+            "Google hat die Sitzung abgelehnt.\nBitte melde dich erneut an."
         )
+
+    def _on_google_session_checked(self, rejected):
+        """Ergebnis der Gegenprobe: nur ein bestätigtes 401 löscht die gespeicherte Sitzung."""
+        if not rejected or self.yt_instance or not getattr(self, "_google_relogin_needed", False):
+            return
+        log.warning("Google-Sitzung ist bestätigt ungültig; gespeicherte Sitzung wird entfernt")
+        self._clear_google_session()
 
     def handle_google_auth(self):
         if self._google_login_running():
             return
 
         if self.yt_instance:
-            reply = QMessageBox.question(
+            reply = message_question(
                 self,
                 "Google-Konto abmelden",
                 "Möchtest du dich wirklich von deinem Google-Konto abmelden?",
@@ -6241,20 +8162,20 @@ class YPlayerWindow(QMainWindow):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self._clear_google_session()
-                QMessageBox.information(self, "Abgemeldet", "Google-Konto wurde getrennt.")
+                message_information(self, "Abgemeldet", "Google-Konto wurde getrennt.")
                 self.switch_view(PAGE_HOME)
             return
 
         # Anmelden: Falls bereits Sitzung gespeichert ist (Datei, DPAPI oder
         # Schlüsselbund), sofort wiederverwenden
         self.lbl_google_status.setText("● VERBINDE...")
-        saved_yt = build_ytmusic_from_saved()
+        saved_yt = None if getattr(self, "_google_relogin_needed", False) else build_ytmusic_from_saved()
         if saved_yt:
             self.yt_instance = saved_yt
             self.update_google_status_ui()
             self.fetch_google_account_info()
             self.refresh_home_view()
-            QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
+            message_information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
             return
 
         # Falls keine Sitzung existiert, aus den Browser-Cookies importieren
@@ -6272,6 +8193,9 @@ class YPlayerWindow(QMainWindow):
             message = "Die gespeicherte Sitzung konnte nicht geladen werden."
         if saved_yt:
             self.yt_instance = saved_yt
+            # Frische Sitzung: ein älterer Verdacht (und dessen Gegenprobe) gilt nicht mehr
+            self._google_relogin_needed = False
+            self._invalidate_worker("google_check_worker")
             # Browser merken, der die Sitzung geliefert hat: "auto" probiert ihn künftig zuerst
             used = sanitize_google_browser(getattr(getattr(self, "google_worker", None), "browser_used", ""))
             source = ""
@@ -6285,7 +8209,7 @@ class YPlayerWindow(QMainWindow):
             # Der Login-Worker ist an dieser Stelle fertig: Button wieder freigeben
             self.btn_google_auth.setEnabled(True)
             self.fetch_google_account_info()
-            QMessageBox.information(
+            message_information(
                 self, "Erfolg",
                 "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar."
                 f"\n\n{google_session_storage_label()}.{source}"
@@ -6294,7 +8218,7 @@ class YPlayerWindow(QMainWindow):
         else:
             self.update_google_status_ui()
             self.btn_google_auth.setEnabled(True)
-            QMessageBox.warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in deinem Browser (am zuverlässigsten: Firefox) auf youtube.com angemeldet bist.")
+            message_warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in deinem Browser (am zuverlässigsten: Firefox) auf youtube.com angemeldet bist.")
 
     # -------------------------------------------------------------------------
     # Discord Authentifizierung & RPC Handhabung
@@ -6330,8 +8254,16 @@ class YPlayerWindow(QMainWindow):
         if not self.discord_user:
             return
 
-        same_user = str(self.discord_user.get("id")) == user["id"]
-        logged_in_at = self.discord_user.get("logged_in_at") if same_user else None
+        if str(self.discord_user.get("id")) != user["id"]:
+            # Der Discord-Client meldet ein anderes Konto als das in YPlayer angemeldete
+            # (Kontowechsel in Discord - oder ein fremder Prozess, der sich als Discord
+            # ausgibt). Die gespeicherte Identität wird nie stillschweigend ersetzt:
+            # Rich Presence anhalten und eine ausdrückliche neue Anmeldung verlangen.
+            # Ein verspätet eintreffendes Profilbild (mit "avatar_path") ist kein Handshake.
+            if not has_avatar:
+                self._on_discord_identity_mismatch()
+            return
+        logged_in_at = self.discord_user.get("logged_in_at")
         user["logged_in_at"] = logged_in_at if isinstance(logged_in_at, int) else int(time.time())
 
         if user != self.discord_user:
@@ -6343,6 +8275,16 @@ class YPlayerWindow(QMainWindow):
         # dieses Signal (dann mit "avatar_path") zurück.
         if not has_avatar and hasattr(self, "discord_worker"):
             self.discord_worker.request_avatar(user)
+
+    def _on_discord_identity_mismatch(self):
+        if getattr(self, "_discord_identity_mismatch", False):
+            return
+        log.warning("Discord meldet ein anderes Konto als das angemeldete; Rich Presence angehalten")
+        self._discord_identity_mismatch = True
+        if hasattr(self, "discord_worker"):
+            self.discord_worker.clear_track()
+        self._sync_discord_worker_enabled()
+        self.update_discord_account_ui()
 
     def update_discord_account_ui(self):
         if not hasattr(self, "discord_card"):
@@ -6373,7 +8315,14 @@ class YPlayerWindow(QMainWindow):
             else:
                 self.discord_avatar_lbl.setPixmap(IconFactory.discord(color="#5865f2", size=20).pixmap(20, 20))
 
-            if not enabled:
+            self.discord_card.setToolTip("")
+            if getattr(self, "_discord_identity_mismatch", False):
+                self.lbl_discord_status.setText("DISCORD: ANDERES KONTO")
+                self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #f43f5e; letter-spacing: 0.5px;")
+                self.discord_card.setToolTip(
+                    "Im Discord-Client ist ein anderes Konto angemeldet als in YPlayer.\n"
+                    "Rich Presence ist angehalten. Zum Wechseln des Kontos hier abmelden und neu anmelden.")
+            elif not enabled:
                 self.lbl_discord_status.setText("DISCORD: STUMM")
                 self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
             elif connected:
@@ -6403,12 +8352,16 @@ class YPlayerWindow(QMainWindow):
     def _sync_discord_worker_enabled(self):
         # Rich Presence läuft nur, wenn sie eingeschaltet UND ein Konto angemeldet ist.
         if hasattr(self, "discord_worker"):
-            self.discord_worker.set_enabled(bool(self.settings.get("discord_rpc", True)) and bool(self.discord_user))
+            self.discord_worker.set_enabled(
+                bool(self.settings.get("discord_rpc", True)) and bool(self.discord_user)
+                and not getattr(self, "_discord_identity_mismatch", False))
 
     def toggle_discord_rpc(self):
         new_state = not self.settings.get("discord_rpc", True)
         self.settings["discord_rpc"] = new_state
         save_json(SETTINGS_FILE, self.settings)
+        # Aus- und wieder Einschalten prüft erneut, welches Konto Discord meldet
+        self._discord_identity_mismatch = False
         self._sync_discord_worker_enabled()
         self.update_discord_account_ui()
         if new_state:
@@ -6416,7 +8369,7 @@ class YPlayerWindow(QMainWindow):
 
     def handle_discord_auth_click(self):
         if self.discord_user:
-            reply = QMessageBox.question(
+            reply = message_question(
                 self,
                 "Discord-Konto abmelden",
                 "Möchtest du dein Discord-Konto wirklich abmelden?",
@@ -6501,6 +8454,7 @@ class YPlayerWindow(QMainWindow):
             clean["logged_in_at"] = int(time.time())
             save_discord_session(clean)
             self.discord_user = clean
+            self._discord_identity_mismatch = False
             self._sync_discord_worker_enabled()
             self.update_discord_account_ui()
             self.lbl_login_status.setText(message)
@@ -6534,6 +8488,7 @@ class YPlayerWindow(QMainWindow):
             except OSError:
                 pass
         self.discord_user = None
+        self._discord_identity_mismatch = False
         if hasattr(self, "discord_worker"):
             self.discord_worker.clear_track()
         self._sync_discord_worker_enabled()
@@ -6543,8 +8498,9 @@ class YPlayerWindow(QMainWindow):
     def update_discord_status(self, is_playing=True):
         if not hasattr(self, "discord_worker"):
             return
-        if not self.settings.get("discord_rpc", True) or not self.discord_user:
-            # Stumm oder nicht angemeldet: nichts anzeigen (und Altes entfernen)
+        if (not self.settings.get("discord_rpc", True) or not self.discord_user
+                or getattr(self, "_discord_identity_mismatch", False)):
+            # Stumm, nicht angemeldet oder anderes Konto im Client: nichts anzeigen (und Altes entfernen)
             self.discord_worker.clear_track()
             return
         if self.current_index >= 0 and self.current_index < len(self.queue):
@@ -6659,10 +8615,10 @@ class YPlayerWindow(QMainWindow):
             return  # Ergebnis einer überholten Anfrage
         handler(*args)
 
-    def _on_google_view_error(self, label, message):
-        """Fehler beim Laden einer Google-Ansicht: abgelaufene Sitzung erkennen, sonst anzeigen."""
-        if self._is_google_auth_error(message):
-            self._expire_google_session()
+    def _on_google_view_error(self, label, message, auth_rejected=False):
+        """Fehler beim Laden einer Google-Ansicht: abgelehnte Sitzung behandeln, sonst anzeigen."""
+        if auth_rejected:
+            self._suspend_google_session()
             return
         label.setText(f"Fehler: {message}")
 
@@ -6702,13 +8658,15 @@ class YPlayerWindow(QMainWindow):
             video_id = t.get("videoId")
             if not isinstance(video_id, str) or not video_id:
                 continue
-            tracks.append({
+            track = normalize_track({
                 "id": video_id,
-                "title": self._ytm_text(t.get("title"), "Unbekannter Titel"),
+                "title": t.get("title"),
                 "uploader": self._ytm_artist_names(t) or fallback_artist,
-                "duration": self._ytm_text(t.get("duration"), "--:--"),
+                "duration": t.get("duration"),
                 "thumbnail": self._ytm_thumb_url(t) or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
             })
+            if track is not None:
+                tracks.append(track)
         return tracks
 
     def _clear_list(self, list_widget):
@@ -6732,38 +8690,66 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "playlists_worker", PlaylistsWorker(self.yt_instance),
             self.on_playlists_loaded,
-            lambda e: self._on_google_view_error(self.lbl_playlists_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_playlists_title, e, rejected)
         )
 
     def on_playlists_loaded(self, playlists):
         playlists = [p for p in (playlists if isinstance(playlists, list) else []) if isinstance(p, dict) and p.get("playlistId")]
+        playlists = playlists[:LIBRARY_COLLECTION_LIMIT]
         self.playlists_data = playlists
         self.lbl_playlists_title.setText(f"MEINE GOOGLE PLAYLISTS ({len(playlists)})")
-        self._clear_list(self.list_playlists)
 
+        rows = []
         for p in playlists:
-            item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 56))
-
             count = p.get("count")
-            track_repr = {
+            rows.append(({
                 "id": self._ytm_text(p.get("playlistId")),
                 "title": self._ytm_text(p.get("title"), "Unbenannte Playlist"),
                 "uploader": f"{count} Titel" if count not in (None, "") else "Playlist",
                 "duration": "PLAYLIST",
                 "thumbnail": self._ytm_thumb_url(p)
-            }
+            }, p))
+        self._populate_collection(self.list_playlists, rows, "playlist", "Playlist öffnen", self.open_playlist_detail)
 
-            row = TrackRowWidget(track_repr, is_queue=False)
-            row.play_btn.setToolTip("Playlist öffnen")
-            row.play_btn.clicked.disconnect()
-            row.play_btn.clicked.connect(lambda checked=False, pl=p: self.open_playlist_detail(pl))
-            row.queue_btn.hide()
-            row.fav_btn.hide()
+    def _populate_collection(self, list_widget, rows, kind, tooltip, opener):
+        """Füllt eine Playlist-/Alben-Übersicht; `rows` sind Paare (Zeilendaten, Eintrag für `opener`).
 
-            self.list_playlists.addItem(item)
-            self.list_playlists.setItemWidget(item, row)
-            self.request_thumbnail(track_repr, row)
+        Wie populate_list: die billigen Einträge sofort, die Zeilen-Widgets blockweise.
+        """
+        gen = getattr(list_widget, "_populate_gen", 0) + 1
+        list_widget._populate_gen = gen
+        list_widget.clear()
+        for _ in rows:
+            item = QListWidgetItem()
+            item.setSizeHint(QSize(0, 56))
+            list_widget.addItem(item)
+        self._populate_collection_rows(list_widget, rows, kind, tooltip, opener, gen, 0)
+
+    def _populate_collection_rows(self, list_widget, rows, kind, tooltip, opener, gen, start):
+        try:
+            if getattr(list_widget, "_populate_gen", None) != gen:
+                return  # Liste wurde inzwischen neu befüllt oder geleert
+            end = min(start + self.POPULATE_BATCH, len(rows))
+            for i in range(start, end):
+                item = list_widget.item(i)
+                if item is None:
+                    return
+                track_repr, entry = rows[i]
+                row = TrackRowWidget(track_repr, is_queue=False)
+                row.play_btn.setToolTip(tooltip)
+                row.play_btn.clicked.disconnect()
+                row.play_btn.clicked.connect(lambda checked=False, e=entry: opener(e))
+                row.queue_btn.hide()
+                row.fav_btn.hide()
+
+                list_widget.setItemWidget(item, row)
+                self.request_thumbnail(track_repr, row, kind=kind)
+        except RuntimeError:
+            return  # Liste/Fenster wurde inzwischen zerstört
+
+        if end < len(rows):
+            QTimer.singleShot(
+                0, lambda: self._populate_collection_rows(list_widget, rows, kind, tooltip, opener, gen, end))
 
     def on_playlist_item_clicked(self, item):
         row = self.list_playlists.row(item)
@@ -6791,7 +8777,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "pdetail_worker", PlaylistTracksWorker(self.yt_instance, pid),
             self.on_playlist_detail_loaded,
-            lambda e: self._on_google_view_error(self.lbl_pdetail_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_pdetail_title, e, rejected)
         )
 
     def on_playlist_detail_loaded(self, data):
@@ -6828,37 +8814,23 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "albums_worker", AlbumsWorker(self.yt_instance),
             self.on_albums_loaded,
-            lambda e: self._on_google_view_error(self.lbl_albums_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_albums_title, e, rejected)
         )
 
     def on_albums_loaded(self, albums):
         albums = [a for a in (albums if isinstance(albums, list) else []) if isinstance(a, dict) and a.get("browseId")]
+        albums = albums[:LIBRARY_COLLECTION_LIMIT]
         self.albums_data = albums
         self.lbl_albums_title.setText(f"MEINE GOOGLE ALBEN ({len(albums)})")
-        self._clear_list(self.list_albums)
 
-        for a in albums:
-            item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 56))
-
-            track_repr = {
-                "id": self._ytm_text(a.get("browseId")),
-                "title": self._ytm_text(a.get("title"), "Unbekanntes Album"),
-                "uploader": self._ytm_artist_names(a) or self._ytm_text(a.get("year")),
-                "duration": "ALBUM",
-                "thumbnail": self._ytm_thumb_url(a)
-            }
-
-            row = TrackRowWidget(track_repr, is_queue=False)
-            row.play_btn.setToolTip("Album öffnen")
-            row.play_btn.clicked.disconnect()
-            row.play_btn.clicked.connect(lambda checked=False, alb=a: self.open_album_detail(alb))
-            row.queue_btn.hide()
-            row.fav_btn.hide()
-
-            self.list_albums.addItem(item)
-            self.list_albums.setItemWidget(item, row)
-            self.request_thumbnail(track_repr, row)
+        rows = [({
+            "id": self._ytm_text(a.get("browseId")),
+            "title": self._ytm_text(a.get("title"), "Unbekanntes Album"),
+            "uploader": self._ytm_artist_names(a) or self._ytm_text(a.get("year")),
+            "duration": "ALBUM",
+            "thumbnail": self._ytm_thumb_url(a)
+        }, a) for a in albums]
+        self._populate_collection(self.list_albums, rows, "album", "Album öffnen", self.open_album_detail)
 
     def on_album_item_clicked(self, item):
         row = self.list_albums.row(item)
@@ -6886,7 +8858,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "adetail_worker", AlbumTracksWorker(self.yt_instance, bid),
             self.on_album_detail_loaded,
-            lambda e: self._on_google_view_error(self.lbl_adetail_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_adetail_title, e, rejected)
         )
 
     def on_album_detail_loaded(self, data):
@@ -6925,7 +8897,7 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "liked_worker", LikedSongsWorker(self.yt_instance),
             self.on_liked_songs_loaded,
-            lambda e: self._on_google_view_error(self.lbl_liked_title, e)
+            lambda e, rejected=False: self._on_google_view_error(self.lbl_liked_title, e, rejected)
         )
 
     def on_liked_songs_loaded(self, tracks):
@@ -7024,12 +8996,15 @@ class YPlayerWindow(QMainWindow):
             QTimer.singleShot(
                 0, lambda lw=list_widget, tr=tracks, q=is_queue, g=gen, e=end: self._populate_rows(lw, tr, q, g, e))
 
-    def request_thumbnail(self, track, row_widget):
+    def request_thumbnail(self, track, row_widget, kind="track"):
         import weakref
 
-        t_id = track.get("id") if isinstance(track, dict) else None
-        if not isinstance(t_id, str) or not t_id:
+        item_id = track.get("id") if isinstance(track, dict) else None
+        if not isinstance(item_id, str) or not item_id:
             return
+        # Schlüssel der Bilder im Speicher: Titel unter ihrer Video-ID (so findet sie auch
+        # die Wiedergabeleiste), Playlists und Alben in einem eigenen Namensraum.
+        t_id = item_id if kind == "track" else f"{kind}:{item_id}"
         if t_id in self.cached_pixmaps:
             # Als "zuletzt benutzt" markieren (LRU)
             pix = self.cached_pixmaps.pop(t_id)
@@ -7059,7 +9034,7 @@ class YPlayerWindow(QMainWindow):
         max_edge = self.THUMB_MAX_EDGE
         image_signal = self.thumb_image_signal
 
-        def on_done(tid, bytes_data):
+        def on_done(_item_id, bytes_data, tid=t_id):
             # Läuft im Pool-Thread: Dekodieren & Verkleinern blockiert so nicht die UI.
             # _decode_image prüft Format/Abmessungen und dekodiert direkt in Zielgröße.
             img = _decode_image(bytes_data, max_edge=max_edge)
@@ -7070,7 +9045,7 @@ class YPlayerWindow(QMainWindow):
             except RuntimeError:
                 pass  # Fenster wurde inzwischen geschlossen
 
-        task = ThumbnailLoader(url, t_id, on_done)
+        task = ThumbnailLoader(url, item_id, on_done, kind)
         self.thumb_pool.start(task)
 
     def on_thumb_loaded(self, t_id, bytes_data):
@@ -7560,7 +9535,7 @@ class YPlayerWindow(QMainWindow):
             try:
                 background_step()
             except Exception as e:
-                print(f"[YPlayer] {background_step.__name__} fehlgeschlagen: {e}", file=sys.stderr)
+                _eprint(f"[YPlayer] {background_step.__name__} fehlgeschlagen: {e}")
                 log.warning("%s fehlgeschlagen: %s", background_step.__name__, log_exc(e))
         self._guarded(self.update_discord_status, is_playing=True)
 
@@ -8119,6 +10094,9 @@ class YPlayerWindow(QMainWindow):
         existing = [f for f in self.favorites if f.get("id") == track_id]
         if existing:
             self.favorites = [f for f in self.favorites if f.get("id") != track_id]
+        elif len(self.favorites) >= FAVORITES_MAX:
+            self.lbl_stream_status.setText(f"FEHLER: Favoritenliste ist voll (max. {FAVORITES_MAX})")
+            return
         else:
             self.favorites.insert(0, track)
         self._note_save_result(save_json(FAVORITES_FILE, self.favorites), "Favoriten")
@@ -8161,7 +10139,7 @@ class YPlayerWindow(QMainWindow):
             return
         self.history = [h for h in self.history if isinstance(h, dict) and h.get("id") != track_id]
         self.history.insert(0, track)
-        self.history = self.history[:100]
+        self.history = self.history[:HISTORY_MAX]
         self._note_save_result(save_json(HISTORY_FILE, self.history), "Verlauf")
         if self.content_stack.currentIndex() == PAGE_HOME:
             self.refresh_home_recent()
@@ -8341,10 +10319,17 @@ class YPlayerWindow(QMainWindow):
 # Main Entry Point
 # -----------------------------------------------------------------------------
 def main():
+    _leave_untrusted_cwd()
     # Diagnoseprotokoll zuerst: auch ein Fehler beim Aufbau der Oberfläche soll darin landen
     debug = debug_logging_requested()
     setup_logging(debug=debug, qt_messages=True)
     log_startup_info(debug)
+    # Reste eines abgestürzten Laufs entfernen (Kopien von Browser-Cookie-Datenbanken)
+    try:
+        if sweep_browser_tmp():
+            log.info("Liegen gebliebene Arbeitskopien von Browser-Cookies entfernt")
+    except Exception as e:
+        log.debug("Aufräumen von %s fehlgeschlagen: %s", BROWSER_TMP_DIR.name, log_exc(e))
 
     if sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
@@ -8371,7 +10356,7 @@ def main():
     window.exit_watchdog_enabled = True
     window.show()
     if STARTUP_WARNINGS:
-        QMessageBox.warning(
+        message_warning(
             window,
             "YPlayer",
             "Einige Daten können nicht gespeichert werden:\n\n" + "\n".join(STARTUP_WARNINGS)

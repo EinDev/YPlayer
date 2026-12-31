@@ -163,10 +163,10 @@ def dialogs(yp, monkeypatch):
         def _fn(*args, **kwargs):
             calls.append((kind, args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else ""))
             return yp.QMessageBox.StandardButton.Ok
-        return staticmethod(_fn)
+        return _fn
 
-    for kind in ("information", "warning", "question", "critical"):
-        monkeypatch.setattr(yp.QMessageBox, kind, record(kind))
+    for kind in ("information", "warning", "question"):
+        monkeypatch.setattr(yp, f"message_{kind}", record(kind))
     return types.SimpleNamespace(calls=calls)
 
 
@@ -718,7 +718,7 @@ def test_build_from_saved_uses_keyring(yp, keyring, monkeypatch):
 
 def test_cookie_login_stores_session_in_keyring(yp, keyring, monkeypatch):
     cookie = types.SimpleNamespace(name="__Secure-3PAPISID", value=SECRET, domain=".youtube.com",
-                                   is_expired=lambda: False)
+                                   path="/", secure=True, is_expired=lambda: False)
     monkeypatch.setattr(yp, "YTMusic", _FakeYTMusic)
     monkeypatch.setattr(yp, "extract_cookies_from_browser", lambda browser, *a, **k: [cookie])
     yt, err = yp.build_ytmusic_from_cookies()

@@ -4,9 +4,31 @@
 # bleiben (`pip install -U yt-dlp`), weil YouTube ältere Versionen regelmäßig
 # bricht. Release-Builds protokollieren die tatsächlich verwendeten Versionen
 # per `pip freeze` als Build-Artefakt (siehe .github/workflows/release.yml).
+#
+# Jede Untergrenze hat einen Grund (siehe Kommentare); wer eine ändert, lässt
+# danach requirements/compile.sh laufen.
+#
+# PyQt6: 6.5 ist die älteste Version, deren API YPlayer nutzt.
 PyQt6>=6.5.0
+# Die Qt-Bibliotheken selbst (von PyQt6 mitgezogen). Erst das Wheel 6.5.3 enthält
+# libwebp 1.3.2 (CVE-2023-4863, Heap-Überlauf beim Dekodieren von WebP-Bildern -
+# YPlayer dekodiert Vorschaubilder aus dem Netz mit genau diesem Plugin).
+PyQt6-Qt6>=6.5.3
 yt-dlp[default]>=2026.10.26
-ytmusicapi>=1.5.0
+# 1.6.0 führt YTMusic.get_account_info() ein (Anzeige des Google-Kontos).
+ytmusicapi>=1.6.0
 # Optional (YPlayer läuft auch ohne): legt die Google-Sitzung unter Linux im
 # Schlüsselbund des Desktops ab. Unter Windows nicht nötig (dort DPAPI).
 keyring>=24.0.0; sys_platform == "linux"
+
+# Sicherheits-Untergrenzen für indirekte Abhängigkeiten. yt-dlp und ytmusicapi
+# lassen hier verwundbare Versionen zu (brotli ohne Untergrenze, urllib3>=2.0.2,
+# requests>=2.22), und `pip install --upgrade -r requirements.txt` hebt indirekte
+# Pakete in einem vorhandenen Venv nur an, wenn eine Untergrenze es verlangt.
+# Alle drei verarbeiten Antworten fremder Server:
+#   brotli   < 1.2.1   GHSA-9v8h-qqgm-4m35 (Schreibzugriff außerhalb des Puffers im Dekoder)
+#   urllib3  < 2.8.0   GHSA-vxq7-64xx-v4gw, GHSA-8988-9cw3-xx77, GHSA-gh4c-6fx4-qh6g
+#   requests < 2.33.0  GHSA-gc5v-m9x4-r6x2, GHSA-9hjg-9r4m-mvj7
+brotli>=1.2.1
+urllib3>=2.8.0
+requests>=2.33.0

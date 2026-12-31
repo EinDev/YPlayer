@@ -14,6 +14,9 @@ rem   - Nur ASCII verwenden (keine Umlaute), die Codepage der Konsole ist unbeka
 rem   - Zeilenenden muessen CRLF sein (siehe .gitattributes).
 rem   - Keine Klammerbloecke, sondern goto: so stimmt errorlevel immer, und
 rem     Pfade mit Klammern oder kaufmaennischem Und koennen nichts zerlegen.
+rem   - Rueckgabewerte nur mit "if errorlevel" pruefen, nie als Variable
+rem     einsetzen: die liesse sich durch eine gleichnamige Umgebungsvariable
+rem     ueberdecken.
 rem   - Nach dem pushd werden nur relative Pfade benutzt.
 rem   - Aufrufargumente (Prozent-1 bis Prozent-9, Prozent-Stern, auch mit Tilde)
 rem     werden NIRGENDS eingesetzt. cmd.exe ersetzt sie als reinen Text, bevor
@@ -137,12 +140,23 @@ exit /b 0
 echo Starte YPlayer im Debug-Modus (dieses Fenster bleibt offen)...
 echo.
 "%VENV_PY%" "YPlayer.py"
-set "RC=%errorlevel%"
+rem Kein Prozent-errorlevel-Prozent: eine gleichnamige Umgebungsvariable des
+rem Aufrufers wuerde den echten Rueckgabewert verdecken. "if errorlevel" liest
+rem immer den echten Wert.
+if errorlevel 1 goto :debug_failed
 echo.
-echo YPlayer wurde beendet (Rueckgabewert %RC%).
+echo YPlayer wurde beendet.
 pause
 popd
-exit /b %RC%
+exit /b 0
+
+:debug_failed
+echo.
+echo YPlayer wurde mit einem Fehler beendet. Die Meldung steht oben und im
+echo Diagnoseprotokoll yplayer.log.
+pause
+popd
+exit /b 1
 
 rem --- Fehlermeldungen -------------------------------------------------------
 :err_folder
