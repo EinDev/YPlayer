@@ -6,13 +6,19 @@ Ein minimalistischer, nativer Desktop-Musikplayer für Linux & Windows mit Googl
 
 > YPlayer ist ein inoffizielles Hobbyprojekt und steht in keiner Verbindung zu Google, YouTube oder Discord – siehe [Rechtliches](#rechtliches).
 
+![YPlayer-Startseite mit Schnellzugriff, zuletzt gehörten Titeln und Stimmungs-Mixen](docs/screenshot.png)
+
+**Inhalt:** [Funktionen](#funktionen) · [Voraussetzungen](#voraussetzungen) · [Installation](#installation--downloads) · [Tastatur-Shortcuts](#tastatur-shortcuts) · [Google-Anmeldung](#google-anmeldung) · [Datenschutz & Sicherheit](#datenschutz--sicherheit) · [Fehlerbehebung](#fehlerbehebung) · [Entwicklung](#entwicklung) · [Lizenz](#lizenz)
+
+*English summary:* YPlayer is a small native desktop music player for Linux and Windows (PyQt6) that plays YouTube Music via yt-dlp, with optional Google library access and Discord Rich Presence. The interface and this documentation are in German. Licensed under GPL-3.0-or-later.
+
 ## Funktionen
 
 - **Nativ auf dem Desktop:** Schnelle PyQt6-Oberfläche für Linux (Wayland & X11) und Windows.
 - **Home-Bildschirm:** Startseite mit Schnellzugriff auf Lieblingslieder, Playlists, Alben, Warteschlange, Favoriten und Suche, dazu „Zuletzt gehört“ und sechs Stimmungs-Mixe.
 - **Suche:** Titel, Interpret oder Album suchen – oder direkt eine YouTube-URL einfügen.
 - **Warteschlange, Favoriten & Verlauf:** Favoriten und die letzten 100 gehörten Titel werden lokal gespeichert; Zufallswiedergabe und Wiederholung (Aus / Alle / Einzeln) per Schaltfläche.
-- **Lokales Audio-Caching:** Jeder Titel wird vor dem Abspielen vollständig heruntergeladen und lokal abgespielt – ohne Verbindungsabbrüche. Der nächste Titel der Warteschlange wird im Hintergrund vorgeladen.
+- **Lokales Audio-Caching:** Jeder Titel wird vor dem Abspielen vollständig heruntergeladen und lokal abgespielt – ohne Verbindungsabbrüche. Der nächste Titel der Warteschlange wird im Hintergrund vorgeladen; der Cache ist standardmäßig auf 2 GB begrenzt. Schlägt ein Titel fehl, springt YPlayer nach kurzer Pause zum nächsten.
 - **Google-Konto-Verbindung (optional):** Zugriff auf persönliche Playlists, Alben und Lieblingslieder. Die Anmeldung übernimmt die YouTube-Sitzung aus **Firefox** – siehe [Google-Anmeldung](#google-anmeldung).
 - **Discord-Konto & Rich Presence (optional):**
   - Verbindung über den lokalen Discord-IPC-Socket (Linux Unix-Sockets & Windows Named Pipes) – ohne Passwort oder Token.
@@ -26,7 +32,7 @@ Ein minimalistischer, nativer Desktop-Musikplayer für Linux & Windows mit Googl
 Die [fertigen Builds](#fertige-builds-releases) bringen Python und alle Pakete mit (optional zusätzlich `deno`, siehe unten). Für den Start aus dem Quellcode:
 
 - **Python 3.11 oder neuer** (64 Bit) – unter Windows am einfachsten mit aktivierter Option „Add python.exe to PATH“. Unter Debian/Ubuntu zusätzlich das Paket `python3-venv`.
-- **Internetverbindung** – beim ersten Start für die Python-Pakete aus `requirements.txt` (PyQt6, yt-dlp, ytmusicapi, pypresence).
+- **Internetverbindung** – beim ersten Start für die Python-Pakete aus `requirements.txt` (PyQt6, yt-dlp, ytmusicapi; unter Linux zusätzlich keyring).
 - **Firefox** – nur für die Google-Anmeldung.
 - **Discord-Desktop-App** – nur für Rich Presence.
 - **`ffmpeg`** – *optional*. YPlayer lädt die Audiospur unverändert herunter (keine Umwandlung), und die PyQt6-Pakete von PyPI bringen ihr eigenes FFmpeg-Backend für die Wiedergabe mit. Ist `ffmpeg` installiert, kann yt-dlp damit kleinere Fehler in den heruntergeladenen Dateien korrigieren; empfehlenswert, aber nicht erforderlich.
@@ -46,7 +52,17 @@ Die Links zeigen immer auf die neueste Version der [GitHub Releases](https://git
   ./YPlayer-x86_64.AppImage
   ```
 
-Die Builds sind nicht signiert; Windows SmartScreen kann deshalb beim ersten Start warnen.
+Die Builds sind nicht signiert; Windows SmartScreen kann deshalb beim ersten Start warnen („Weitere Informationen“ → „Trotzdem ausführen“).
+
+**Download prüfen (ab der nächsten Version):** Jedem Release liegt eine Datei `SHA256SUMS.txt` bei, und die Builds tragen einen Herkunftsnachweis von GitHub Actions.
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing                       # Prüfsumme (Linux)
+gh attestation verify YPlayer-x86_64.AppImage --repo LunaByteGirl/YPlayer   # Herkunft (GitHub CLI)
+```
+```powershell
+Get-FileHash .\YPlayer-Setup-x64.exe -Algorithm SHA256             # mit SHA256SUMS.txt vergleichen
+```
 
 ---
 
@@ -86,7 +102,7 @@ Erscheint kein Fenster, zeigt `YPlayer.bat --debug` die Fehlermeldung in der Kon
    - legt den Menüeintrag `~/.local/share/applications/YPlayer.desktop` und das Icon an,
    - verlinkt den Befehl `yplayer` nach `~/.local/bin`.
 
-   Das Repository wird dabei nicht kopiert – der Menüeintrag zeigt auf diesen Ordner. Nach dem Verschieben des Ordners einfach `./install.sh` erneut ausführen. Mit `./install.sh --uninstall` wird alles wieder entfernt (persönliche Daten bleiben erhalten).
+   Das Repository wird dabei nicht kopiert – der Menüeintrag zeigt auf diesen Ordner. Nach dem Verschieben des Ordners einfach `./install.sh` erneut ausführen. Mit `./install.sh --uninstall` wird alles wieder entfernt (persönliche Daten bleiben erhalten). Das Skript löscht dabei nur, was es selbst angelegt hat: eine Python-Umgebung nur mit seiner Markierungsdatei `.yplayer-venv`, Menüeintrag und Icons nur, wenn sie auf diesen Ordner zeigen. Ordnerpfade mit einem `%` werden nicht unterstützt.
 
    **Oder** von Hand mit einer lokalen virtuellen Umgebung:
    ```bash
@@ -121,7 +137,7 @@ Zufallswiedergabe und Wiederholung haben keine Tastenkürzel; sie werden über d
 YPlayer fragt **kein** Google-Passwort ab und öffnet kein Anmeldefenster. Stattdessen:
 
 1. In **Firefox** auf [youtube.com](https://www.youtube.com) anmelden. Andere Browser (Chrome, Edge, …) werden derzeit nicht unterstützt.
-2. In YPlayer auf „MIT GOOGLE ANMELDEN“ klicken. YPlayer liest die YouTube-Cookies aus dem Firefox-Profil und speichert die Sitzung in `google_session.json` im [Datenverzeichnis](#datenschutz--sicherheit).
+2. In YPlayer auf „MIT GOOGLE ANMELDEN“ klicken. YPlayer liest die YouTube-Cookies aus dem Firefox-Profil und speichert die Sitzung geschützt – im Schlüsselbund (Linux) bzw. verschlüsselt mit dem Windows-Konto, siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung).
 
 Nach einem Neustart ist YPlayer zunächst wieder abgemeldet; ein Klick auf „MIT GOOGLE ANMELDEN“ verwendet dann die gespeicherte Sitzung, ohne Firefox erneut zu lesen. Der kleine Schalter „AN/AUS“ in der Google-Karte der Seitenleiste aktiviert die automatische Anmeldung beim Programmstart (standardmäßig aus).
 
@@ -142,7 +158,7 @@ Dateien im Datenverzeichnis:
 - `google_account.json` – Name, Handle und Profilbild-Adresse des Google-Kontos.
 - `discord_session.json` – öffentliche Profildaten des Discord-Kontos (ID, Name, Avatar). Enthält **kein** Passwort und kein Token.
 - `favorites.json`, `history.json` – Favoriten und die letzten 100 gehörten Titel.
-- `settings.json` – Schalter für Rich Presence und Auto-Login.
+- `settings.json` – Schalter für Rich Presence und Auto-Login sowie optional `audio_cache_max_mb` (Größe des Audio-Caches).
 - Unter Linux liegt hier zusätzlich die von `install.sh` erstellte Python-Umgebung `venv` (keine persönlichen Daten).
 
 **Abmelden:** Ein Klick auf die Google- bzw. Discord-Schaltfläche in der Seitenleiste meldet das angemeldete Konto nach Rückfrage ab und löscht die Google-Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`) sowie `google_account.json` bzw. `discord_session.json`. Wichtig: Ist Auto-Login aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Firefox-Anmeldung selbst bleibt davon unberührt.
@@ -165,7 +181,7 @@ Die Sitzungscookies werden so gut geschützt, wie es ohne eigenes Passwort geht.
 
 Zur Fehlersuche lässt sich die Ablage mit der Umgebungsvariable `YPLAYER_SESSION_STORE` festlegen: `auto` (Standard), `file` (immer die Datei), `keyring` oder `dpapi`. Ist die gewünschte Ablage nicht verfügbar, gilt die Datei.
 
-**Audio-Cache:** Jeder abgespielte (und der jeweils vorgeladene nächste) Titel bleibt als Audiodatei im Cache und wird beim nächsten Abspielen wiederverwendet. Der Cache wird nicht automatisch geleert und kann mit der Zeit groß werden. Leeren, während YPlayer beendet ist:
+**Audio-Cache:** Jeder abgespielte (und der jeweils vorgeladene nächste) Titel bleibt als Audiodatei im Cache und wird beim nächsten Abspielen wiederverwendet. Der Cache ist auf 2 GB begrenzt; ist er voll, werden die am längsten nicht gespielten Titel gelöscht. Die Grenze lässt sich in `settings.json` mit `"audio_cache_max_mb": 4096` ändern (Wert in MB, `0` schaltet die Begrenzung ab). Cover und Profilbilder sind auf 200 MB begrenzt. Von Hand leeren, während YPlayer beendet ist:
 
 ```bash
 rm -rf ~/.cache/yplayer/audio          # Linux
@@ -176,7 +192,7 @@ rmdir /s /q "%LOCALAPPDATA%\YPlayer\cache\audio"
 
 **Alles löschen:** Daten- und Cache-Verzeichnis entfernen (unter Linux danach ggf. `./install.sh` erneut ausführen, da die Python-Umgebung im Datenverzeichnis liegt).
 
-**Discord Rich Presence** spricht ausschließlich mit dem lokal laufenden Discord-Client (IPC-Socket bzw. Named Pipe); YPlayer meldet sich nicht selbst bei Discord an. Übermittelt werden Titel, Interpret, Cover-Adresse, Laufzeit und der YouTube-Link des aktuellen Titels – Discord zeigt sie im eigenen Profil an. Rich Presence ist standardmäßig aktiv, sobald Discord läuft, und lässt sich über den Schalter „AN/AUS“ in der Seitenleiste abschalten. Das Profilbild wird von `cdn.discordapp.com` geladen.
+**Discord Rich Presence** spricht ausschließlich mit dem lokal laufenden Discord-Client (IPC-Socket bzw. Named Pipe); YPlayer meldet sich nicht selbst bei Discord an. Übermittelt werden Titel, Interpret, Cover-Adresse, Laufzeit und der YouTube-Link des aktuellen Titels – Discord zeigt sie im eigenen Profil an. Rich Presence ist nur aktiv, wenn man sich in YPlayer mit Discord angemeldet hat; im Gast-Modus baut YPlayer keine Verbindung zu Discord auf. Über den Schalter „AN/AUS“ in der Seitenleiste lässt sie sich abschalten. Hinweis: Der Link zum laufenden Titel wird im Profil angezeigt – auch bei nicht gelisteten Videos. Das Profilbild wird von `cdn.discordapp.com` geladen.
 
 Alle übrigen **Netzwerkverbindungen** gehen zu YouTube/Google (Suche, Audio, Cover, Kontodaten).
 
@@ -201,13 +217,16 @@ Sicherheitslücken bitte vertraulich melden – siehe [SECURITY.md](SECURITY.md)
     venv\Scripts\python.exe -m pip install -U "yt-dlp[default,deno]"
     ```
   - *Fertige Builds:* `deno` systemweit installieren (<https://docs.deno.com/runtime/getting_started/installation/>), sodass es über `PATH` gefunden wird, und YPlayer neu starten.
+- **„Livestreams können nicht abgespielt werden“ oder ein Titel wird abgelehnt:** YPlayer lädt Titel vollständig herunter und lehnt deshalb Livestreams, geplante Premieren sowie Titel über 4 Stunden oder 500 MB ab. Auch Titel ohne gültige YouTube-ID (z. B. eigene Uploads in YouTube Music) werden übersprungen.
+- **Wiedergabe springt weiter oder stoppt mit „FEHLER“:** Nach einem Fehler springt YPlayer automatisch zum nächsten Titel; nach drei Fehlern in Folge (z. B. ohne Internet) hält die Wiedergabe an.
 - **`YPlayer benötigt Python 3.11 oder neuer`:** Das verwendete Python ist zu alt. Neueres Python installieren und unter Linux `./install.sh` erneut ausführen; unter Windows baut `YPlayer.bat` die Umgebung beim nächsten Start selbst neu auf.
 - **Windows: Nach dem Start erscheint kein Fenster:** `YPlayer.bat --debug` in einer Eingabeaufforderung starten und die Fehlermeldung lesen. Bei beschädigter Umgebung den Ordner `venv` löschen und `YPlayer.bat` erneut starten.
 - **Linux: `Could not load the Qt platform plugin "xcb"`:** Es fehlt eine Systembibliothek, unter Debian/Ubuntu meist `libxcb-cursor0` (`sudo apt install libxcb-cursor0`).
 - **Linux: Wayland oder X11 erzwingen:** YPlayer versucht zuerst Wayland, dann X11. Bei Darstellungsproblemen lässt sich das überschreiben: `QT_QPA_PLATFORM=xcb ./run_yplayer.sh` (bzw. `wayland`).
 - **Linux: Kein Ton oder Titel startet nicht, obwohl er geladen wurde:** Qt Multimedia benötigt einen laufenden Audiodienst (PipeWire oder PulseAudio). Wer PyQt6 aus den Paketquellen der Distribution statt von PyPI verwendet, braucht zusätzlich deren Multimedia- und SVG-Pakete samt Codecs (z. B. `python3-pyqt6.qtmultimedia` und `python3-pyqt6.qtsvg` unter Debian/Ubuntu).
 - **`Fehlende Python-Pakete: …` beim Start von `run_yplayer.sh`:** `./install.sh` ausführen.
-- **Google-Anmeldung schlägt fehl:** Prüfen, ob man in Firefox auf youtube.com angemeldet ist. Ist die gespeicherte Sitzung abgelaufen (Playlists bleiben leer), in YPlayer ab- und wieder anmelden.
+- **Google-Anmeldung schlägt fehl:** Prüfen, ob man in Firefox auf youtube.com angemeldet ist. Eine abgelaufene Sitzung erkennt YPlayer selbst, meldet das Konto mit einem Hinweis ab und löscht die gespeicherte Sitzung – danach einfach erneut anmelden.
+- **Linux: Entsperr-Abfrage des Schlüsselbunds beim Start oder kurzes Hängen bei der Anmeldung:** YPlayer liest die Google-Sitzung aus dem Schlüsselbund. Wer das nicht möchte, startet mit `YPLAYER_SESSION_STORE=file ./run_yplayer.sh` (Ablage als Datei, nur für den eigenen Benutzer lesbar).
 - **Discord wird nicht gefunden:** Die Discord-Desktop-App muss laufen (auch als Flatpak oder Vesktop); Discord im Browser funktioniert nicht.
 
 ## Entwicklung
@@ -221,7 +240,7 @@ python -m pytest                     # Tests (ohne sichtbares Fenster, isolierte
 ruff check .                         # Linting
 ```
 
-Tests und Linting laufen auch automatisch in der CI (GitHub Actions). Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen. Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
+Tests und Linting laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Ein Release entsteht durch einen Versions-Tag (`git tag v1.2.3 && git push origin v1.2.3`): die CI baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen. Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen. Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Projektstruktur
 
@@ -239,8 +258,10 @@ Tests und Linting laufen auch automatisch in der CI (GitHub Actions). Änderunge
 | `installer.iss` | Inno-Setup-Skript für den Windows-Installer. |
 | `requirements.txt`, `requirements-dev.txt` | Laufzeit- bzw. Entwicklungsabhängigkeiten. |
 | `pyproject.toml` | Konfiguration für ruff und pytest. |
-| `tests/` | pytest-Tests. |
-| `.github/workflows/` | CI und Release-Builds. |
+| `tests/`, `conftest.py` | pytest-Tests und ihre gemeinsame Einrichtung. |
+| `docs/` | Bilder für diese README. |
+| `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md` | Lizenztext, Meldeweg für Sicherheitslücken, Hinweise zum Mitwirken. |
+| `.github/` | CI (`ci.yml`), Release-Builds (`release.yml`) und Dependabot-Konfiguration. |
 
 ## Rechtliches
 

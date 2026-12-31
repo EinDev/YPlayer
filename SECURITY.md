@@ -29,7 +29,7 @@ YPlayer hat keinen eigenen Server; alle Daten liegen lokal im Benutzerprofil –
 | `google_account.json` | Name, Handle und Profilbild-Adresse des Google-Kontos | personenbezogen |
 | `discord_session.json` | öffentliche Discord-Profildaten (ID, Name, Avatar) – kein Passwort, kein Token | personenbezogen |
 | `favorites.json`, `history.json` | Favoriten und Hörverlauf (letzte 100 Titel) | personenbezogen |
-| `settings.json` | Schalter für Rich Presence und Auto-Login | gering |
+| `settings.json` | Schalter für Rich Presence und Auto-Login, optional Cache-Größe | gering |
 | Cache `audio`, `thumbs` | heruntergeladene Audiodateien, Cover, Profilbilder | gering |
 
 Speicherorte:
@@ -43,8 +43,8 @@ Unter Linux sind das Datenverzeichnis (`0700`) und die Sitzungs- und Kontodateie
 
 - **Google-Anmeldung:** YPlayer liest die YouTube-Cookies aus dem lokalen Firefox-Profil (über `yt-dlp`). Es wird kein Passwort abgefragt. Die Cookies werden ausschließlich an YouTube-/Google-Server gesendet.
 - **Discord:** Kommunikation nur mit dem lokal laufenden Discord-Client über dessen IPC-Socket (Linux) bzw. Named Pipe (Windows). Übermittelt werden Titel, Interpret, Cover-Adresse, Laufzeit und YouTube-Link des laufenden Titels. Das Profilbild wird von `cdn.discordapp.com` geladen.
-- **Netzwerk:** Suche und Audio-Download über `yt-dlp`, Kontodaten über `ytmusicapi`, Cover und Profilbilder per HTTPS.
+- **Netzwerk:** Suche und Audio-Download über `yt-dlp`, Kontodaten über `ytmusicapi`, Cover und Profilbilder per HTTPS. Bilder werden nur von YouTube-/Google-Hosts geladen (Weiterleitungen werden geprüft), auf 5 MB begrenzt und vor dem Anzeigen validiert; Audio-Downloads sind auf 4 Stunden bzw. 500 MB je Titel begrenzt.
 - **Sitzungsablage:** Schlüsselbund bzw. DPAPI schützen die ruhenden Cookies (andere Benutzer, Backups, kopierte Dateien), nicht aber vor Programmen, die unter demselben Benutzerkonto laufen. Einzelheiten im README, Abschnitt „Schutz der Google-Sitzung“.
-- **Abhängigkeiten:** PyQt6, yt-dlp, ytmusicapi, pypresence und (nur Linux, optional) keyring werden von PyPI installiert; die fertigen Builds bündeln die zum Build-Zeitpunkt aktuellen Versionen und sind nicht signiert.
+- **Abhängigkeiten:** PyQt6, yt-dlp, ytmusicapi und (nur Linux, optional) keyring werden von PyPI installiert; die fertigen Builds bündeln die zum Build-Zeitpunkt aktuellen Versionen und sind nicht signiert.
 
 Sicherheitslücken in diesen Abhängigkeiten bitte direkt bei den jeweiligen Projekten melden.

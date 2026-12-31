@@ -28,6 +28,8 @@ ruff check .            # Linting
 - Die Tests öffnen kein sichtbares Fenster (Qt läuft „offscreen“) und verwenden ein temporäres Home-Verzeichnis – echte Sitzungsdateien werden nie angefasst.
 - Shell-Skripte: `bash -n <Skript>` und `shellcheck <Skript>` müssen ohne Meldung durchlaufen.
 - Neue Funktionen und Fehlerkorrekturen sollten nach Möglichkeit einen Test in `tests/` mitbringen.
+- Signale aus Hintergrund-Threads (`QThread`, `QRunnable`) immer mit gebundenen Methoden des Fensters verbinden, nie mit `lambda` oder `functools.partial` – sonst kann PyQt nach einer Speicherbereinigung ein bereits freigegebenes Objekt aufrufen (Absturz). Threads nie mit `terminate()` beenden.
+- Tests dürfen weder das Netz noch einen echten Discord-Client oder Schlüsselbund ansprechen; die Fixtures in `conftest.py` und `tests/conftest.py` sorgen dafür.
 
 ## Regeln für den Code
 

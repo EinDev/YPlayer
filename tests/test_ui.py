@@ -973,3 +973,9 @@ def test_google_avatar_pixmap_handles_bad_paths(yp, window):
     assert window.get_google_avatar_pixmap() is None
     window.google_account_info = None
     assert window.get_google_avatar_pixmap() is None
+
+
+def test_nav_search_label_shows_ampersand(window):
+    # Ein einzelnes "&" wäre in Qt ein Tastenkürzel-Marker und würde als "_" dargestellt.
+    assert "&&" in window.btn_nav_search.text()
+    assert window.btn_nav_search.shortcut().isEmpty()

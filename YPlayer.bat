@@ -92,7 +92,7 @@ goto :start_app
 
 :install_deps
 echo.
-echo [2/2] Installiere Abhaengigkeiten (PyQt6, yt-dlp, ytmusicapi, pypresence)...
+echo [2/2] Installiere Abhaengigkeiten (PyQt6, yt-dlp, ytmusicapi)...
 if exist "%STAMP%" del /q "%STAMP%"
 "%VENV_PY%" -m pip install --upgrade pip
 if errorlevel 1 echo [HINWEIS] pip konnte nicht aktualisiert werden - es geht mit der vorhandenen Version weiter.

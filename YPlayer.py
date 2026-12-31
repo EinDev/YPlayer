@@ -3796,7 +3796,7 @@ class YPlayerWindow(QMainWindow):
         self.btn_nav_home.clicked.connect(lambda: self.switch_view(PAGE_HOME))
         sb_layout.addWidget(self.btn_nav_home)
 
-        self.btn_nav_search = QPushButton("  Suche & Entdecken")
+        self.btn_nav_search = QPushButton("  Suche && Entdecken")
         self.btn_nav_search.setIcon(IconFactory.search("#8e99ac", 18))
         self.btn_nav_search.setIconSize(QSize(18, 18))
         self.btn_nav_search.setObjectName("nav_button")
