@@ -1,42 +1,196 @@
 @echo off
+setlocal EnableExtensions DisableDelayedExpansion
 title YPlayer
-cd /d "%~dp0"
+
+rem ---------------------------------------------------------------------------
+rem  YPlayer aus dem Quellcode starten (Windows).
+rem
+rem    YPlayer.bat            normal starten (ohne Konsolenfenster)
+rem    YPlayer.bat --debug    mit Konsole starten, um Fehlermeldungen zu sehen
+rem
+rem  Hinweise fuer Aenderungen an dieser Datei:
+rem   - Nur ASCII verwenden (keine Umlaute), die Codepage der Konsole ist unbekannt.
+rem   - Zeilenenden muessen CRLF sein (siehe .gitattributes).
+rem   - Keine Klammerbloecke, sondern goto: so stimmt errorlevel immer, und
+rem     Pfade mit Klammern oder kaufmaennischem Und koennen nichts zerlegen.
+rem   - Nach dem pushd werden nur relative Pfade benutzt.
+rem ---------------------------------------------------------------------------
+
+rem pushd statt cd /d: funktioniert auch auf Netzwerkpfaden (UNC).
+pushd "%~dp0"
+if errorlevel 1 goto :err_folder
+
+set "DEBUG="
+if /i "%~1"=="--debug" set "DEBUG=1"
+if /i "%~1"=="/debug" set "DEBUG=1"
+
+set "VENV_PY=venv\Scripts\python.exe"
+set "VENV_PYW=venv\Scripts\pythonw.exe"
+set "STAMP=venv\yplayer-requirements.stamp"
 
 echo ====================================================
-echo  YPlayer - Native YouTube & YouTube Music Player
+echo  YPlayer - Native YouTube ^& YouTube Music Player
 echo ====================================================
 
-:: 1. Python-Pruefung
-python --version >nul 2>&1
-if %errorlevel% neq 0 (
-    echo.
-    echo [FEHLER] Python wurde auf diesem System nicht gefunden!
-    echo Bitte lade Python herunter: https://www.python.org/downloads/
-    echo WICHTIG: Setze bei der Installation das Haekchen bei "Add Python to PATH"!
-    echo.
-    pause
-    exit /b 1
-)
+if not exist "YPlayer.py" goto :err_files
+if not exist "requirements.txt" goto :err_files
 
-:: 2. Virtuelle Umgebung einrichten (falls nicht vorhanden)
-if not exist "venv\Scripts\python.exe" (
-    echo.
-    echo [1/2] Richte virtuelle Umgebung fuer Windows ein...
-    python -m venv venv
-    call venv\Scripts\activate.bat
-    echo [2/2] Installiere Abhaengigkeiten (PyQt6, yt-dlp, ytmusicapi, pypresence)...
-    python -m pip install --upgrade pip
-    pip install -r requirements.txt
-    echo.
-    echo Installation erfolgreich abgeschlossen!
-) else (
-    call venv\Scripts\activate.bat
-)
+rem --- 1. Vorhandene virtuelle Umgebung pruefen ------------------------------
+if not exist "%VENV_PY%" goto :create_venv
+"%VENV_PY%" -c "import sys" >nul 2>&1
+if not errorlevel 1 goto :check_deps
+echo.
+echo Die virtuelle Umgebung ist defekt und wird neu erstellt...
+rmdir /s /q "venv"
+if exist "%VENV_PY%" goto :err_venv_locked
 
-:: 3. YPlayer starten (ohne Terminalfenster via pythonw)
+rem --- 2. Virtuelle Umgebung erstellen ---------------------------------------
+:create_venv
+rem Zuerst den Python-Launcher "py" versuchen, dann "python". Jeder Kandidat
+rem muss wirklich Code ausfuehren koennen: der Microsoft-Store-Platzhalter
+rem "python.exe" tut das nicht und scheidet dadurch aus.
+set "PY="
+py -3 -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>&1
+if not errorlevel 1 set "PY=py -3"
+if defined PY goto :have_python
+python -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>&1
+if not errorlevel 1 set "PY=python"
+if defined PY goto :have_python
+
+rem Kein passendes Python: unterscheiden zwischen "zu alt" und "nicht vorhanden".
+py -3 -c "import sys" >nul 2>&1
+if not errorlevel 1 goto :err_python_old
+python -c "import sys" >nul 2>&1
+if not errorlevel 1 goto :err_python_old
+goto :err_python_missing
+
+:have_python
+echo.
+echo [1/2] Richte virtuelle Umgebung ein...
+%PY% -m venv "venv"
+if errorlevel 1 goto :err_venv
+if not exist "%VENV_PY%" goto :err_venv
+goto :install_deps
+
+rem --- 3. Abhaengigkeiten pruefen --------------------------------------------
+:check_deps
+rem Der Stempel ist eine Kopie der requirements.txt der letzten erfolgreichen
+rem Installation. Fehlt er oder weicht er ab (z. B. nach einem Update), wird
+rem neu installiert. So wird auch eine abgebrochene Installation repariert.
+if not exist "%STAMP%" goto :install_deps
+fc /b "requirements.txt" "%STAMP%" >nul 2>&1
+if errorlevel 1 goto :install_deps
+"%VENV_PY%" -c "import importlib.util as u, sys; sys.exit(0 if all(u.find_spec(m) for m in ('PyQt6', 'yt_dlp', 'ytmusicapi')) else 1)" >nul 2>&1
+if errorlevel 1 goto :install_deps
+goto :start_app
+
+:install_deps
+echo.
+echo [2/2] Installiere Abhaengigkeiten (PyQt6, yt-dlp, ytmusicapi, pypresence)...
+if exist "%STAMP%" del /q "%STAMP%"
+"%VENV_PY%" -m pip install --upgrade pip
+if errorlevel 1 echo [HINWEIS] pip konnte nicht aktualisiert werden - es geht mit der vorhandenen Version weiter.
+"%VENV_PY%" -m pip install --upgrade -r "requirements.txt"
+if errorlevel 1 goto :err_pip
+rem Erst wenn sich alles wirklich laden laesst, gilt die Installation als gelungen.
+"%VENV_PY%" -c "import PyQt6.QtWidgets, PyQt6.QtSvg, PyQt6.QtMultimedia, yt_dlp, ytmusicapi"
+if errorlevel 1 goto :err_import
+copy /y "requirements.txt" "%STAMP%" >nul
+if errorlevel 1 echo [HINWEIS] Der Installationsstempel konnte nicht geschrieben werden.
+echo.
+echo Installation erfolgreich abgeschlossen!
+
+rem --- 4. YPlayer starten ----------------------------------------------------
+:start_app
+if defined DEBUG goto :start_debug
 echo Starte YPlayer...
-if exist "venv\Scripts\pythonw.exe" (
-    start "" "venv\Scripts\pythonw.exe" YPlayer.py
-) else (
-    start "" python YPlayer.py
-)
+rem pythonw hat keine Konsole: Fehler beim Start waeren unsichtbar. Dafuer gibt
+rem es den Debug-Modus weiter unten.
+if exist "%VENV_PYW%" goto :start_windowed
+start "" "%VENV_PY%" "YPlayer.py"
+goto :started
+:start_windowed
+start "" "%VENV_PYW%" "YPlayer.py"
+:started
+if errorlevel 1 goto :err_start
+echo.
+echo Falls kein Fenster erscheint: "YPlayer.bat --debug" zeigt die Fehlermeldung.
+popd
+exit /b 0
+
+:start_debug
+echo Starte YPlayer im Debug-Modus (dieses Fenster bleibt offen)...
+echo.
+"%VENV_PY%" "YPlayer.py"
+set "RC=%errorlevel%"
+echo.
+echo YPlayer wurde beendet (Rueckgabewert %RC%).
+pause
+popd
+exit /b %RC%
+
+rem --- Fehlermeldungen -------------------------------------------------------
+:err_folder
+echo.
+echo [FEHLER] Der Programmordner konnte nicht geoeffnet werden.
+pause
+exit /b 1
+
+:err_files
+echo.
+echo [FEHLER] YPlayer.py oder requirements.txt fehlt neben dieser Datei.
+echo Bitte das Repository vollstaendig entpacken und YPlayer.bat dort starten.
+goto :fail
+
+:err_python_missing
+echo.
+echo [FEHLER] Python wurde auf diesem System nicht gefunden!
+echo Bitte lade Python 3.10 oder neuer (64 Bit) herunter:
+echo   https://www.python.org/downloads/
+echo WICHTIG: Setze bei der Installation das Haekchen bei "Add python.exe to PATH"!
+goto :fail
+
+:err_python_old
+echo.
+echo [FEHLER] Die installierte Python-Version ist zu alt.
+echo YPlayer benoetigt Python 3.10 oder neuer (64 Bit):
+echo   https://www.python.org/downloads/
+goto :fail
+
+:err_venv
+echo.
+echo [FEHLER] Die virtuelle Umgebung konnte nicht erstellt werden.
+echo Pruefe, ob in diesem Ordner geschrieben werden darf und genug Speicherplatz frei ist.
+if exist "venv" rmdir /s /q "venv"
+goto :fail
+
+:err_venv_locked
+echo.
+echo [FEHLER] Der Ordner "venv" konnte nicht geloescht werden.
+echo Bitte YPlayer beenden, den Ordner "venv" von Hand loeschen und erneut starten.
+goto :fail
+
+:err_pip
+echo.
+echo [FEHLER] Die Abhaengigkeiten konnten nicht installiert werden.
+echo Pruefe die Internetverbindung und starte YPlayer.bat erneut.
+echo Hinweis: PyQt6 gibt es nur fuer 64-Bit-Python.
+goto :fail
+
+:err_import
+echo.
+echo [FEHLER] Die Abhaengigkeiten sind installiert, lassen sich aber nicht laden.
+echo Die Meldung oben nennt die Ursache. Oft hilft es, den Ordner "venv" zu
+echo loeschen und YPlayer.bat erneut zu starten.
+goto :fail
+
+:err_start
+echo.
+echo [FEHLER] YPlayer konnte nicht gestartet werden.
+goto :fail
+
+:fail
+echo.
+pause
+popd
+exit /b 1

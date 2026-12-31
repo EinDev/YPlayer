@@ -3,9 +3,16 @@
 import os
 import sys
 
+# realpath statt abspath: der Starter darf verlinkt sein (z. B.
+# ~/.local/bin/yplayer -> <Repo>/YPlayer); YPlayer.py liegt neben dem Linkziel.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
-from YPlayer import main  # noqa: E402  (lädt YPlayer.py aus demselben Ordner)
+# "YPlayer" wird immer zu YPlayer.py aufgelöst, obwohl im selben Ordner auch
+# diese endungslose Datei und YPlayer.pyw liegen: Dateien ohne Endung sind für
+# den Import unsichtbar, und ".py" steht in der Suffix-Reihenfolge vor ".pyw"
+# (das zudem nur unter Windows importierbar ist) - auch auf Dateisystemen ohne
+# Unterscheidung von Groß-/Kleinschreibung.
+from YPlayer import main  # noqa: E402
 
 if __name__ == "__main__":
     main()
