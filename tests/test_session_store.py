@@ -718,7 +718,7 @@ def test_build_from_saved_uses_keyring(yp, keyring, monkeypatch):
 
 def test_cookie_login_stores_session_in_keyring(yp, keyring, monkeypatch):
     cookie = types.SimpleNamespace(name="__Secure-3PAPISID", value=SECRET, domain=".youtube.com",
-                                   is_expired=lambda: False)
+                                   path="/", secure=True, is_expired=lambda: False)
     monkeypatch.setattr(yp, "YTMusic", _FakeYTMusic)
     monkeypatch.setattr(yp, "extract_cookies_from_browser", lambda browser, *a, **k: [cookie])
     yt, err = yp.build_ytmusic_from_cookies()

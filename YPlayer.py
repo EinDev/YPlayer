@@ -181,6 +181,8 @@ import math
 import random
 import platform
 import re
+import shutil
+import sqlite3
 import stat
 import tempfile
 import datetime
@@ -216,6 +218,7 @@ from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 # yt-dlp & ytmusicapi
 import yt_dlp
+import yt_dlp.cookies as _ytdlp_cookies
 from yt_dlp.cookies import extract_cookies_from_browser
 from ytmusicapi.auth.browser import sapisid_from_cookie, get_authorization, YTM_DOMAIN, initialize_headers
 from ytmusicapi import YTMusic
@@ -1967,15 +1970,31 @@ def _cookie_expiry_unix(cookie):
     return expires
 
 
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}")      # "token" nach RFC 6265/7230
+_COOKIE_VALUE_RE = re.compile(r"[\x21-\x3a\x3c-\x7e]{0,4096}")          # sichtbares ASCII ohne ";"
+
+
 def _is_safe_cookie(cookie):
-    """Abgelaufene Cookies und solche mit Steuer-/Trennzeichen (Header-Injection) verwerfen."""
-    name, value = cookie.name or "", cookie.value or ""
-    if not isinstance(name, str) or not isinstance(value, str) or not name:
+    """Abgelaufene Cookies und solche mit unzulässigen Zeichen verwerfen.
+
+    Der Name muss ein Token nach RFC 6265 sein, der Wert aus sichtbaren ASCII-Zeichen
+    ohne ";" bestehen. Das schließt Header-Injection (CR, LF, NUL) aus, ebenso Tab und
+    andere Steuerzeichen - und alles außerhalb von Latin-1: Ein "€" im Wert ließe
+    http.client sonst erst beim Senden mit UnicodeEncodeError scheitern, also bei jeder
+    Anfrage nach einer scheinbar gelungenen Anmeldung.
+    """
+    name, value = cookie.name, cookie.value
+    value = "" if value is None else value
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not _COOKIE_NAME_RE.fullmatch(name) or not _COOKIE_VALUE_RE.fullmatch(value):
         return False
     expiry = _cookie_expiry_unix(cookie)
-    if cookie.is_expired() or (expiry is not None and expiry <= time.time()):
-        return False
-    return not any(ch in ";\r\n\x00" for ch in name + value)
+    try:
+        expired = cookie.is_expired()
+    except Exception:
+        return False            # Ablaufzeit von unbrauchbarem Typ
+    return not (expired or (expiry is not None and expiry <= time.time()))
 
 
 def _sapisid_or_none(cookie_str):
@@ -2481,12 +2500,17 @@ def clear_google_session_storage(timeout=KEYRING_UI_TIMEOUT):
 #   "google_browser"          "auto" (Standard) oder eine Kennung aus GOOGLE_BROWSERS
 #   "google_browser_profile"  optional: Profilname oder Profilpfad (nur bei fester
 #                             Browserwahl; so lassen sich auch Firefox-Ableger nutzen)
+#   "google_browser_container" optional, nur Firefox/LibreWolf: Name eines Containers
+#                             ("Arbeit"). Standard "none": nur die Anmeldung außerhalb
+#                             aller Container - nie ein Gemisch mehrerer Konten.
 #   "google_browser_last"     von YPlayer gepflegt: Browser der letzten Anmeldung
 #
 # "auto" probiert die Browser der Reihe nach und nimmt den ersten, in dem
 # tatsächlich jemand bei YouTube angemeldet ist - nicht den ersten, der existiert.
-# Es verlassen nur Cookies der Domain youtube.com diese Funktionen; der Rest des
-# Cookie-Bestands wird sofort verworfen. Cookie-Werte werden nie protokolliert.
+# Es verlassen nur Cookies diese Funktionen, die ein Browser an
+# https://music.youtube.com/ senden würde (Domain, Pfad, Secure-Präfixe, nicht
+# partitioniert); der Rest des Cookie-Bestands wird sofort verworfen. Cookie-Werte
+# werden nie protokolliert.
 # -----------------------------------------------------------------------------
 GOOGLE_BROWSERS = {
     "firefox": "Firefox",
@@ -2502,6 +2526,9 @@ GOOGLE_BROWSERS = {
 GOOGLE_BROWSER_AUTO = "auto"
 GOOGLE_BROWSER_FIREFOX_BASED = frozenset({"firefox", "librewolf"})
 GOOGLE_BROWSER_PROFILE_MAX_LEN = 1024
+GOOGLE_BROWSER_NO_CONTAINER = "none"            # Firefox: nur Cookies außerhalb aller Container (Standard)
+GOOGLE_BROWSER_CONTAINER_MAX_LEN = 64
+YTM_COOKIE_HOST = "music.youtube.com"           # an diesen Host gehen die Cookies (siehe _cookie_matches_ytmusic)
 GOOGLE_SESSION_COOKIE = "__Secure-3PAPISID"   # daraus leitet ytmusicapi den Authorization-Header ab
 # Je Browser: yt-dlp kann auf den Schlüsselbund bzw. kwallet-query warten (kein eigenes Zeitlimit)
 BROWSER_COOKIE_TIMEOUT = 30.0
@@ -2526,15 +2553,21 @@ class _BrowserCookieError(Exception):
 class _CookieExtractLog:
     """Logger für yt-dlp: sammelt Hinweise zur Einordnung, gibt nichts aus."""
 
+    _DATABASE_RE = re.compile(r'Extracting cookies from: "([^"\n]{1,4096})"')
+
     def __init__(self):
         self.notes = []
+        self.database = None        # Pfad der Cookie-Datenbank, die yt-dlp gewählt hat
 
     def _note(self, message, *args, **kwargs):
         if len(self.notes) < 50:
             self.notes.append(str(message).lower())
 
     def debug(self, message, *args, **kwargs):
-        pass
+        if self.database is None and isinstance(message, str):
+            match = self._DATABASE_RE.search(message[:8192])
+            if match:
+                self.database = match.group(1)
 
     info = warning = error = _note
 
@@ -2556,6 +2589,31 @@ def sanitize_google_browser_profile(value):
     if len(value) > GOOGLE_BROWSER_PROFILE_MAX_LEN or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return ""
     return value
+
+
+def sanitize_google_browser_container(value):
+    """Firefox-Container aus den Einstellungen (Name wie in Firefox); alles Unbrauchbare wird zu "none".
+
+    "none" (Standard) liest nur Cookies, die zu keinem Container gehören - also die
+    Anmeldung im normalen Fenster. Ein Name wählt genau diesen Container.
+    """
+    if not isinstance(value, str):
+        return GOOGLE_BROWSER_NO_CONTAINER
+    value = value.strip()
+    if (not value or len(value) > GOOGLE_BROWSER_CONTAINER_MAX_LEN or not value.isprintable()
+            or value.lower() == GOOGLE_BROWSER_NO_CONTAINER):
+        return GOOGLE_BROWSER_NO_CONTAINER
+    return value
+
+
+def google_browser_container_setting():
+    """Liest "google_browser_container" aus settings.json (optional, ohne Eintrag in der Oberfläche)."""
+    try:
+        settings = load_json(SETTINGS_FILE, {})
+        value = settings.get("google_browser_container") if isinstance(settings, dict) else None
+    except Exception:
+        value = None
+    return sanitize_google_browser_container(value)
 
 
 def google_browser_label(browser):
@@ -2601,10 +2659,183 @@ def _librewolf_roots():
     )]
 
 
-def _extract_browser_jar(browser, profile, log):
+def _browser_profile_roots(browser):
+    """Ordner, unter denen die Profile eines Browsers üblicherweise liegen (laut yt-dlp)."""
+    roots = []
+    try:
+        if browser == "librewolf":
+            roots = list(_librewolf_roots())
+        elif browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            roots = list(_ytdlp_cookies._firefox_browser_dirs())
+        else:
+            roots = [_ytdlp_cookies._get_chromium_based_browser_settings(browser)["browser_dir"]]
+    except Exception:
+        roots = []
+    return [root for root in roots if isinstance(root, str) and root]
+
+
+def _is_unc_path(path):
+    return path.startswith(("\\\\", "//"))
+
+
+def _checked_profile_path(browser, profile):
+    """Prüft einen eingestellten Profil-PFAD und liefert ihn aufgelöst; sonst _BrowserCookieError("profile").
+
+    yt-dlp durchsucht bei Chromium-Browsern den ganzen Baum unter dem Pfad nach einer
+    Datei "Cookies". Mit "/" oder "~" liefe das über die gesamte Platte - und der Thread
+    dafür lässt sich nicht abbrechen. Zulässig ist deshalb nur ein vorhandener Ordner,
+    der die Cookie-Datenbank direkt enthält oder unter einem bekannten Profilordner des
+    Browsers liegt. Netzwerkpfade (UNC) sind ausgeschlossen: schon das Auflösen spräche
+    einen fremden Server an.
+    """
+    path = _expand_profile_path(profile)
+    if _is_unc_path(path) or _is_unc_path(profile):
+        raise _BrowserCookieError("profile")
+    try:
+        real = os.path.realpath(path)
+        if _is_unc_path(real) or not os.path.isdir(real):
+            raise _BrowserCookieError("profile")
+        databases: tuple[str, ...] = ("Cookies", os.path.join("Network", "Cookies"))
+        if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            databases = ("cookies.sqlite",)
+        if any(os.path.isfile(os.path.join(real, name)) for name in databases):
+            return real
+        for root in _browser_profile_roots(browser):
+            root = os.path.realpath(root)
+            if real == root or real.startswith(root.rstrip("/\\") + os.sep):
+                return real
+    except (OSError, ValueError):
+        pass
+    raise _BrowserCookieError("profile")
+
+
+# Privates Arbeitsverzeichnis für yt-dlp: Es kopiert die Cookie-Datenbank des Browsers
+# (bei Chromium alle Websites, bei Firefox im Klartext), bevor es sie liest - sonst nach
+# $TMPDIR. Dort bliebe die Kopie liegen, wenn der Lesevorgang am Schlüsselbund hängt
+# und die App beendet wird. Hier liegt sie unter dem 0700-Datenverzeichnis, wird nach
+# jedem Lesen, beim Zeitlimit und beim Beenden entfernt, und Reste eines abgestürzten
+# Laufs räumt der nächste Start weg.
+BROWSER_TMP_DIR = DATA_DIR / "browser-tmp"
+BROWSER_TMP_MAX_AGE = 600.0             # ältere Reste gehören keinem laufenden Lesevorgang mehr
+_cookie_tmp_local = threading.local()
+_cookie_tmp_lock = threading.Lock()
+_cookie_tmp_active: set[str] = set()
+_cookie_tmp_state = {"shim": False, "atexit": False}
+# Verlassene Lesevorgänge (Zeitlimit/Abbruch), die noch laufen: Browser-Kennung -> Thread
+_cookie_abandoned: dict[str, threading.Thread] = {}
+
+
+class _CookieTempfile:
+    """Stellvertreter für das Modul `tempfile` innerhalb von yt_dlp.cookies.
+
+    Reicht alles durch; nur TemporaryDirectory() legt sein Verzeichnis im privaten
+    Ordner des aufrufenden Threads an. Das ist je Thread getrennt - anders als
+    tempfile.tempdir oder TMPDIR, die für den ganzen Prozess gälten und nebenläufige
+    Downloads träfen.
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def TemporaryDirectory(self, *args, **kwargs):
+        private = getattr(_cookie_tmp_local, "dir", None)
+        if private and len(args) < 3 and kwargs.get("dir") is None:
+            kwargs["dir"] = private
+        return self._real.TemporaryDirectory(*args, **kwargs)
+
+
+def _install_cookie_tempfile():
+    """Hängt _CookieTempfile einmalig in yt_dlp.cookies ein; False, wenn yt-dlp anders gebaut ist."""
+    with _cookie_tmp_lock:
+        if not _cookie_tmp_state["shim"]:
+            current = getattr(_ytdlp_cookies, "tempfile", None)
+            if current is tempfile:
+                _ytdlp_cookies.tempfile = _CookieTempfile(tempfile)     # type: ignore[attr-defined]
+                _cookie_tmp_state["shim"] = True
+            elif isinstance(current, _CookieTempfile):
+                _cookie_tmp_state["shim"] = True
+        return _cookie_tmp_state["shim"]
+
+
+def _remove_tree(path):
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def sweep_browser_tmp(max_age=BROWSER_TMP_MAX_AGE):
+    """Entfernt liegen gebliebene Arbeitsverzeichnisse früherer Läufe; liefert deren Anzahl."""
+    removed = 0
+    try:
+        entries = list(BROWSER_TMP_DIR.iterdir())
+    except OSError:
+        return 0
+    now = time.time()
+    for entry in entries:
+        try:
+            with _cookie_tmp_lock:
+                if str(entry) in _cookie_tmp_active:
+                    continue
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            elif now - entry.lstat().st_mtime >= max_age:
+                _remove_tree(entry)
+            else:
+                continue
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _remove_active_browser_tmp():
+    with _cookie_tmp_lock:
+        active = list(_cookie_tmp_active)
+    for path in active:
+        _remove_tree(path)
+
+
+def _create_browser_tmp():
+    """Legt das private Arbeitsverzeichnis eines Lesevorgangs an (0700); None, wenn das nicht geht."""
+    if not _install_cookie_tempfile():
+        log.debug("Browser-Cookies: yt-dlp nutzt kein umlenkbares tempfile; Kopie entsteht im System-Temp")
+        return None
+    try:
+        BROWSER_TMP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if BROWSER_TMP_DIR.is_symlink():
+            raise OSError("browser-tmp ist ein Symlink")
+        _restrict_permissions(BROWSER_TMP_DIR, 0o700)
+        path = tempfile.mkdtemp(prefix="read-", dir=str(BROWSER_TMP_DIR))
+    except OSError as e:
+        log.debug("Browser-Cookies: kein privates Arbeitsverzeichnis: %s", log_exc(e))
+        return None
+    with _cookie_tmp_lock:
+        _cookie_tmp_active.add(path)
+        if not _cookie_tmp_state["atexit"]:
+            _cookie_tmp_state["atexit"] = True
+            atexit.register(_remove_active_browser_tmp)
+    return path
+
+
+def _discard_browser_tmp(path):
+    if not path:
+        return
+    _remove_tree(path)
+    if not os.path.lexists(path):
+        with _cookie_tmp_lock:
+            _cookie_tmp_active.discard(path)
+
+
+def _extract_browser_jar(browser, profile, log, container=GOOGLE_BROWSER_NO_CONTAINER):
     """Ruft yt-dlp für einen Browser auf; liefert dessen (ungefilterten) Cookie-Bestand."""
     if profile and _is_profile_path(profile):
-        profile = _expand_profile_path(profile)
+        profile = _checked_profile_path(browser, profile)
+    elif profile in (".", ".."):
+        raise _BrowserCookieError("profile")
     if browser == "librewolf":
         # Firefox-Ableger: gleiche Datenbank, anderer Ordner -> als Profilpfad übergeben
         if profile and _is_profile_path(profile):
@@ -2614,8 +2845,129 @@ def _extract_browser_jar(browser, profile, log):
         roots = [root for root in roots if os.path.isdir(root)]
         if not roots:
             raise FileNotFoundError("kein LibreWolf-Profil")
-        return extract_cookies_from_browser("firefox", roots[0], log)
+        return extract_cookies_from_browser("firefox", roots[0], log, container=container)
+    if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+        # Ohne `container` mischt yt-dlp die Cookies aller Firefox-Container (letzte Zeile
+        # gewinnt): privates Konto und Arbeitskonto ergäben eine zufällige Identität.
+        return extract_cookies_from_browser(browser, profile or None, log, container=container)
     return extract_cookies_from_browser(browser, profile or None, log)
+
+
+def _origin_attributes(value):
+    """Zerlegt Firefox' originAttributes ("^userContextId=2&partitionKey=…") in ein dict."""
+    if not isinstance(value, str):
+        return {}
+    return dict(urllib.parse.parse_qsl(value.lstrip("^"), keep_blank_values=True))
+
+
+def _unpartitioned_cookie_keys(browser, database, tmpdir, container):
+    """Liest, welche Cookies NICHT partitioniert sind: ("allow", Menge) | ("deny", Menge) | None.
+
+    Partitionierte Cookies (CHIPS, Firefox' partitionKey) gehören zu einer Einbettung
+    auf einer fremden Website und wären beim direkten Aufruf von music.youtube.com nie
+    dabei. yt-dlp liest sie mit und unterscheidet sie nicht. Dafür wird die Datenbank
+    ein zweites Mal geöffnet (als Kopie im privaten Arbeitsverzeichnis) und nur nach
+    den Schlüsselspalten gefragt:
+      Firefox   "allow": (Host, Name, Pfad) -> Werte aller unpartitionierten Zeilen
+      Chromium  "deny":  (Host, Name, Pfad) aller partitionierten Zeilen (die Werte
+                sind verschlüsselt und lassen sich nicht vergleichen)
+    None: Datenbank unbekannt oder nicht lesbar - dann bleibt es bei yt-dlps Auswahl.
+    """
+    if not database or not tmpdir or not os.path.isfile(database):
+        return None
+    copy = os.path.join(tmpdir, "partition-check.sqlite")
+    connection = None
+    try:
+        shutil.copyfile(database, copy)
+        connection = sqlite3.connect(copy)
+        cursor = connection.cursor()
+        if browser in GOOGLE_BROWSER_FIREFOX_BASED:
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(moz_cookies)")}
+            if "originAttributes" not in columns:
+                return None
+            allowed: dict[tuple[Any, Any, Any], set[Any]] = {}
+            for host, name, path, value, attributes in cursor.execute(
+                    "SELECT host, name, path, value, originAttributes FROM moz_cookies"):
+                attrs = _origin_attributes(attributes)
+                if attrs.get("partitionKey"):
+                    continue
+                if bool(attrs.get("userContextId")) != (container != GOOGLE_BROWSER_NO_CONTAINER):
+                    continue
+                allowed.setdefault((host, name, path), set()).add(value)
+            return "allow", allowed
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(cookies)")}
+        if "top_frame_site_key" not in columns:
+            return None
+        connection.text_factory = lambda raw: raw.decode("utf-8", "replace")
+        return "deny", set(cursor.execute(
+            "SELECT host_key, name, path FROM cookies WHERE top_frame_site_key IS NOT NULL AND top_frame_site_key != ''"))
+    except Exception as e:
+        log.debug("Browser-Cookies: Partitionierung nicht prüfbar (%s)", type(e).__name__)
+        return None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        try:
+            os.unlink(copy)
+        except OSError:
+            pass
+
+
+def _cookie_matches_ytmusic(cookie):
+    """Würde ein Browser dieses Cookie an https://music.youtube.com/ senden? (RFC 6265, Abschnitt 5.4)
+
+    Domain: Ein Cookie mit führendem Punkt gilt für die Domain und ihre Subdomains,
+    eines ohne nur für genau diesen Host ("studio.youtube.com" also nicht). Pfad: nur
+    "/" passt auf jede Anfrage. Secure: Die Verbindung ist HTTPS, also dürfen auch
+    Cookies ohne Secure mit - außer sie tragen ein __Secure-/__Host-Präfix, das ohne
+    Secure-Attribut nur von einer unverschlüsselten Seite untergeschoben sein kann.
+    """
+    domain = getattr(cookie, "domain", None)
+    if not isinstance(domain, str) or not domain:
+        return False
+    domain = domain.lower()
+    host = YTM_COOKIE_HOST
+    if domain.startswith("."):
+        bare = domain.lstrip(".")
+        if not _is_youtube_domain(bare) or not (host == bare or host.endswith("." + bare)):
+            return False
+    elif domain != host:
+        return False
+    if (getattr(cookie, "path", None) or "/") != "/":
+        return False
+    name = cookie.name.lower() if isinstance(cookie.name, str) else ""
+    if name.startswith(("__secure-", "__host-")) and not getattr(cookie, "secure", False):
+        return False
+    if name.startswith("__host-") and domain.startswith("."):
+        return False
+    return True
+
+
+def _select_youtube_cookies(jar, browser="", database=None, tmpdir=None, container=GOOGLE_BROWSER_NO_CONTAINER):
+    """Die Cookies eines Browser-Bestands, die an music.youtube.com gehen dürfen."""
+    partition = _unpartitioned_cookie_keys(browser, database, tmpdir, container)
+    selected = []
+    for cookie in jar:
+        if not _cookie_matches_ytmusic(cookie) or not _is_safe_cookie(cookie):
+            continue
+        if partition is not None:
+            mode, keys = partition
+            key = (cookie.domain, cookie.name, getattr(cookie, "path", None))
+            if mode == "deny" and key in keys:
+                continue
+            if mode == "allow":
+                values = keys.get(key, ())
+                if cookie.value not in values:
+                    # yt-dlp behält je (Host, Name, Pfad) die zuletzt gelesene Zeile - das kann die
+                    # partitionierte gewesen sein. Gibt es genau einen unpartitionierten Wert, gilt der.
+                    if len(values) != 1:
+                        continue
+                    cookie.value = next(iter(values))
+        selected.append(cookie)
+    return selected
 
 
 def _classify_cookie_exception(exc):
@@ -2625,7 +2977,9 @@ def _classify_cookie_exception(exc):
     text = str(exc).lower()
     modules = {cls.__module__.split(".")[0] for cls in type(exc).__mro__}
     if isinstance(exc, FileNotFoundError):
-        return "not_found"
+        return "container" if "containers.json" in text else "not_found"
+    if isinstance(exc, ValueError) and "could not find firefox container" in text:
+        return "container"
     # yt-dlp meldet beides als DownloadError mit Verweis auf seine Issues #7271 bzw. #10927
     if "could not copy chrome cookie database" in text:
         return "locked"
@@ -2642,24 +2996,53 @@ def _classify_cookie_exception(exc):
     return "error"
 
 
-def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None):
+def _abandoned_reader_blocks(browser):
+    """Läuft noch ein verlassener Lesevorgang, der denselben Browser bzw. denselben Schlüsselbund belegt?"""
+    with _cookie_tmp_lock:
+        for other, thread in list(_cookie_abandoned.items()):
+            if not thread.is_alive():
+                del _cookie_abandoned[other]
+            elif other == browser or (browser not in GOOGLE_BROWSER_FIREFOX_BASED
+                                      and other not in GOOGLE_BROWSER_FIREFOX_BASED):
+                return True
+    return False
+
+
+def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, cancel=None,
+                          container=GOOGLE_BROWSER_NO_CONTAINER):
     """YouTube-Cookies eines Browsers mit Zeitlimit lesen; sonst _BrowserCookieError.
 
     Der Aufruf läuft in einem eigenen Daemon-Thread, weil yt-dlp ohne eigenes
     Zeitlimit auf den Schlüsselbund bzw. kwallet-query warten kann. Gefiltert wird
     noch in diesem Thread: der übrige Cookie-Bestand des Browsers verlässt ihn nie.
+
+    Ein Thread lässt sich nicht abbrechen. Nach Zeitlimit oder Abbruch wird sein
+    Ergebnis verworfen und seine Kopie der Cookie-Datenbank sofort gelöscht; solange
+    er noch lebt, wird für denselben Browser (und für alle Chromium-Browser, die am
+    selben Schlüsselbund hingen) kein weiterer gestartet - sonst sammelten sich mit
+    jedem Versuch wartende Threads an.
     """
+    if _abandoned_reader_blocks(browser):
+        raise _BrowserCookieError("busy")
     lock = threading.Lock()
-    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": ()}
+    state: dict[str, Any] = {"done": False, "abandoned": False, "cookies": None, "error": None, "notes": (),
+                             "tmpdir": None}
 
     def runner():
         log = _CookieExtractLog()
         cookies, error = None, None
+        tmpdir = _create_browser_tmp()
+        with lock:
+            state["tmpdir"] = tmpdir
+        _cookie_tmp_local.dir = tmpdir
         try:
-            jar = _extract_browser_jar(browser, profile, log)
-            cookies = [c for c in jar if _is_youtube_domain(c.domain) and _is_safe_cookie(c)]
+            jar = _extract_browser_jar(browser, profile, log, container)
+            cookies = _select_youtube_cookies(jar, browser, log.database, tmpdir, container)
         except BaseException as e:
             error = e
+        finally:
+            _cookie_tmp_local.dir = None
+            _discard_browser_tmp(tmpdir)
         with lock:
             if not state["abandoned"]:
                 state.update(done=True, cookies=cookies, error=error, notes=tuple(log.notes))
@@ -2676,7 +3059,14 @@ def _read_browser_cookies(browser, profile="", timeout=BROWSER_COOKIE_TIMEOUT, c
         if not state["done"]:
             # Der Thread lässt sich nicht abbrechen: sein Ergebnis wird verworfen
             state["abandoned"] = True
+            tmpdir = state["tmpdir"]
             cancelled = cancel is not None and cancel.is_set()
+            with _cookie_tmp_lock:
+                _cookie_abandoned[browser] = thread
+            # Die Kopie der Cookie-Datenbank nicht liegen lassen, bis der Schlüsselbund antwortet
+            # (unter Windows scheitert das an der offenen Datei; dann räumen der Thread selbst,
+            # das Programmende oder der nächste Start auf).
+            _discard_browser_tmp(tmpdir)
             raise _BrowserCookieError("cancelled" if cancelled else "timeout")
         cookies, error, notes = state["cookies"], state["error"], state["notes"]
     if error is not None:
@@ -2706,6 +3096,12 @@ _BROWSER_FAILURE_TEXT = {
     "no_access": "{b}: kein Lesezugriff auf das Browserprofil.",
     "unreadable": "{b}: Die Cookie-Datenbank ist nicht lesbar. {b} schließen und erneut versuchen.",
     "unsupported": "{b} wird auf diesem System nicht unterstützt.",
+    "busy": "{b}: Ein früherer Leseversuch wartet noch (vermutlich auf den Schlüsselbund bzw. KWallet). "
+            "Die Abfrage dort beantworten oder YPlayer neu starten, dann erneut versuchen.",
+    "profile": "{b}: Der eingestellte Profilpfad (google_browser_profile) ist kein Browserprofil. Er muss "
+               "auf den Profilordner zeigen, der die Cookie-Datenbank enthält, oder ein Profilname sein.",
+    "container": "{b}: Der eingestellte Firefox-Container (google_browser_container) wurde im Profil "
+                 "nicht gefunden.",
     "cancelled": "Anmeldung abgebrochen.",
     "error": "{b}: Die Cookies konnten nicht gelesen werden{d}.",
 }
@@ -2732,8 +3128,9 @@ def _describe_auto_failure(failures):
     return "\n".join(lines)
 
 
-def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None, container=None):
     """Sucht eine YouTube-Anmeldung im Browser; liefert (Browser-Kennung, Cookies, Fehlertext)."""
+    container = google_browser_container_setting() if container is None else sanitize_google_browser_container(container)
     browser = sanitize_google_browser(browser)
     auto = browser == GOOGLE_BROWSER_AUTO
     profile = "" if auto else sanitize_google_browser_profile(profile)
@@ -2745,23 +3142,23 @@ def find_youtube_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", 
         if keyring_stuck and candidate not in GOOGLE_BROWSER_FIREFOX_BASED:
             continue    # die übrigen Chromium-Browser würden am selben Schlüsselbund hängen
         try:
-            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel), None
+            return candidate, _read_browser_cookies(candidate, profile, BROWSER_COOKIE_TIMEOUT, cancel, container), None
         except _BrowserCookieError as e:
             if e.code == "cancelled":
                 return None, None, describe_browser_failure(candidate, "cancelled")
-            keyring_stuck = keyring_stuck or e.code == "timeout"
+            keyring_stuck = keyring_stuck or e.code in ("timeout", "busy")
             failures.append((candidate, e.code, e.detail))
             # Nur Browser und Grund protokollieren, nie Inhalte
-            print(f"[YPlayer] Google-Anmeldung: {candidate}: {e.code}", file=sys.stderr)
+            _eprint(f"Google-Anmeldung: {candidate}: {e.code}")
     if auto:
         return None, None, _describe_auto_failure(failures)
     return None, None, describe_browser_failure(*failures[0])
 
 
-def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None):
+def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", cancel=None, container=None):
     """Meldet über Browser-Cookies an; liefert (YTMusic, Fehlertext, Browser-Kennung)."""
     try:
-        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel)
+        used, yt_cookies, err = find_youtube_cookies(browser, profile, preferred, cancel, container)
         if not yt_cookies:
             log.warning("Google-Anmeldung: keine nutzbare YouTube-Sitzung im Browser gefunden")
             return None, err, ""
@@ -2787,7 +3184,7 @@ def login_with_browser_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferre
         return yt, None, used
     except Exception as e:
         log.warning("Google-Anmeldung fehlgeschlagen: %s", log_exc(e), exc_info=log.isEnabledFor(logging.DEBUG))
-        return None, str(e), ""
+        return None, _short_error(e), ""
 
 
 def build_ytmusic_from_cookies(browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
@@ -3765,10 +4162,12 @@ class SearchWorker(_WorkerThread):
 class GoogleLoginWorker(_WorkerThread):
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred=""):
+    def __init__(self, browser=GOOGLE_BROWSER_AUTO, profile="", preferred="", container=None):
         super().__init__()
         self.browser = sanitize_google_browser(browser)
         self.profile = sanitize_google_browser_profile(profile)
+        # None: login_with_browser_cookies liest "google_browser_container" selbst aus settings.json
+        self.container = None if container is None else sanitize_google_browser_container(container)
         self.preferred = preferred
         self.browser_used = ""      # nach Erfolg: Kennung des Browsers, der die Sitzung geliefert hat
         self._cancel_event = threading.Event()
@@ -3779,8 +4178,9 @@ class GoogleLoginWorker(_WorkerThread):
 
     def run(self):
         try:
+            extra = {} if self.container is None else {"container": self.container}
             yt, err, used = login_with_browser_cookies(
-                self.browser, self.profile, self.preferred, self._cancel_event)
+                self.browser, self.profile, self.preferred, self._cancel_event, **extra)
         except Exception as e:
             self._log_failure(e)
             yt, err, used = None, _short_error(e), ""
@@ -6892,6 +7292,9 @@ class YPlayerWindow(QMainWindow):
 
     def _clear_google_session(self):
         """Entfernt die Google-Sitzung vollständig: Speicher, Dateien, Avatar und geladene Listen."""
+        # Zuerst die Sitzung im Speicher verwerfen: Scheitert danach das Aufräumen der
+        # Ablagen mit einer Ausnahme, darf die App nicht angemeldet weiterlaufen.
+        self.yt_instance = None
         for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
                      "albums_worker", "adetail_worker", "liked_worker"):
             self._invalidate_worker(attr)
@@ -6917,7 +7320,6 @@ class YPlayerWindow(QMainWindow):
                 _eprint(f"Fehler beim Löschen von {f.name}: {log_exc(e)}")
 
         log.info("Google-Konto abgemeldet, lokale Kontodaten entfernt")
-        self.yt_instance = None
         self.google_account_info = None
         self.playlists_data = []
         self.albums_data = []
@@ -8621,6 +9023,12 @@ def main():
     debug = debug_logging_requested()
     setup_logging(debug=debug, qt_messages=True)
     log_startup_info(debug)
+    # Reste eines abgestürzten Laufs entfernen (Kopien von Browser-Cookie-Datenbanken)
+    try:
+        if sweep_browser_tmp():
+            log.info("Liegen gebliebene Arbeitskopien von Browser-Cookies entfernt")
+    except Exception as e:
+        log.debug("Aufräumen von %s fehlgeschlagen: %s", BROWSER_TMP_DIR.name, log_exc(e))
 
     if sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")

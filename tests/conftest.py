@@ -111,3 +111,11 @@ def _no_leaked_logging(yp):
     yield
     yp.shutdown_logging()
     yp._EARLY_LOG.records.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_cookie_readers(yp):
+    """Verlassene Browser-Lesevorgänge eines Tests sperren keinen späteren Test ("busy")."""
+    yield
+    with yp._cookie_tmp_lock:
+        yp._cookie_abandoned.clear()
