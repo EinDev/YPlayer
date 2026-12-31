@@ -23,13 +23,14 @@ Ein minimalistischer, nativer Desktop-Musikplayer für Linux & Windows mit Googl
 
 ## Voraussetzungen
 
-Für die [fertigen Builds](#fertige-builds-releases) ist nichts weiter nötig. Für den Start aus dem Quellcode:
+Die [fertigen Builds](#fertige-builds-releases) bringen Python und alle Pakete mit (optional zusätzlich `deno`, siehe unten). Für den Start aus dem Quellcode:
 
-- **Python 3.10 oder neuer** (64 Bit) – unter Windows am einfachsten mit aktivierter Option „Add python.exe to PATH“. Unter Debian/Ubuntu zusätzlich das Paket `python3-venv`.
+- **Python 3.11 oder neuer** (64 Bit) – unter Windows am einfachsten mit aktivierter Option „Add python.exe to PATH“. Unter Debian/Ubuntu zusätzlich das Paket `python3-venv`.
 - **Internetverbindung** – beim ersten Start für die Python-Pakete aus `requirements.txt` (PyQt6, yt-dlp, ytmusicapi, pypresence).
 - **Firefox** – nur für die Google-Anmeldung.
 - **Discord-Desktop-App** – nur für Rich Presence.
 - **`ffmpeg`** – *optional*. YPlayer lädt die Audiospur unverändert herunter (keine Umwandlung), und die PyQt6-Pakete von PyPI bringen ihr eigenes FFmpeg-Backend für die Wiedergabe mit. Ist `ffmpeg` installiert, kann yt-dlp damit kleinere Fehler in den heruntergeladenen Dateien korrigieren; empfehlenswert, aber nicht erforderlich.
+- **`deno`** (JavaScript-Laufzeit) – *optional, empfohlen* – auch für die fertigen Builds. yt-dlp löst damit die JavaScript-Prüfungen von YouTube; die dazugehörige Komponente `yt-dlp-ejs` wird über `requirements.txt` mitinstalliert und ist in den Builds enthalten. Ohne `deno` weicht yt-dlp auf einen eingeschränkten Abrufweg aus, bei dem Formate fehlen oder einzelne Titel nicht laden können – siehe [Fehlerbehebung](#fehlerbehebung).
 
 ## Installation & Downloads
 
@@ -60,7 +61,7 @@ Die Builds sind nicht signiert; Windows SmartScreen kann deshalb beim ersten Sta
    ```
 
 2. **Doppelklick auf `YPlayer.bat`:**
-   - Sucht Python 3.10+ (über den `py`-Launcher oder `python`), erstellt beim ersten Start die virtuelle Umgebung `venv` im Programmordner und installiert die Abhängigkeiten.
+   - Sucht Python 3.11+ (über den `py`-Launcher oder `python`), erstellt beim ersten Start die virtuelle Umgebung `venv` im Programmordner und installiert die Abhängigkeiten. Eine vorhandene Umgebung mit älterem Python wird dabei neu aufgebaut.
    - Installiert nach einem Update automatisch nach, wenn sich `requirements.txt` geändert hat, und repariert eine abgebrochene Installation beim nächsten Start.
    - Startet YPlayer ohne störendes Konsolenfenster (`pythonw`).
 
@@ -191,6 +192,16 @@ Sicherheitslücken bitte vertraulich melden – siehe [SECURITY.md](SECURITY.md)
   venv\Scripts\python.exe -m pip install -U yt-dlp
   ```
   Die fertigen Builds (Installer, Portable, AppImage) enthalten eine feste yt-dlp-Version – dort hilft nur eine neuere YPlayer-Version oder der Start aus dem Quellcode.
+- **Titel laden trotz aktuellem yt-dlp nicht:** Vermutlich fehlt die JavaScript-Laufzeit `deno` (Version 2.3 oder neuer), mit der yt-dlp die JavaScript-Prüfungen von YouTube löst. YPlayer nutzt die Standardeinstellung von yt-dlp, und die berücksichtigt nur `deno` – ein installiertes Node.js wird nicht verwendet.
+  - *Start aus dem Quellcode:* `deno` am einfachsten direkt in die virtuelle Umgebung installieren (rund 90 MB):
+    ```bash
+    ~/.local/share/yplayer/venv/bin/python3 -m pip install -U "yt-dlp[default,deno]"   # Linux (install.sh)
+    ```
+    ```cmd
+    venv\Scripts\python.exe -m pip install -U "yt-dlp[default,deno]"
+    ```
+  - *Fertige Builds:* `deno` systemweit installieren (<https://docs.deno.com/runtime/getting_started/installation/>), sodass es über `PATH` gefunden wird, und YPlayer neu starten.
+- **`YPlayer benötigt Python 3.11 oder neuer`:** Das verwendete Python ist zu alt. Neueres Python installieren und unter Linux `./install.sh` erneut ausführen; unter Windows baut `YPlayer.bat` die Umgebung beim nächsten Start selbst neu auf.
 - **Windows: Nach dem Start erscheint kein Fenster:** `YPlayer.bat --debug` in einer Eingabeaufforderung starten und die Fehlermeldung lesen. Bei beschädigter Umgebung den Ordner `venv` löschen und `YPlayer.bat` erneut starten.
 - **Linux: `Could not load the Qt platform plugin "xcb"`:** Es fehlt eine Systembibliothek, unter Debian/Ubuntu meist `libxcb-cursor0` (`sudo apt install libxcb-cursor0`).
 - **Linux: Wayland oder X11 erzwingen:** YPlayer versucht zuerst Wayland, dann X11. Bei Darstellungsproblemen lässt sich das überschreiben: `QT_QPA_PLATFORM=xcb ./run_yplayer.sh` (bzw. `wayland`).

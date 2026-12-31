@@ -44,7 +44,7 @@ done
 
 if [ -z "$python" ]; then
     if ! python="$(command -v python3)"; then
-        printf 'Fehler: Python 3 wurde nicht gefunden. Bitte Python 3.10 oder neuer installieren.\n' >&2
+        printf 'Fehler: Python 3 wurde nicht gefunden. Bitte Python 3.11 oder neuer installieren.\n' >&2
         exit 1
     fi
 fi
@@ -61,8 +61,8 @@ sys.path[:] = [p for p in sys.path if p not in ("", ".")]
 import importlib.util
 
 
-if sys.version_info < (3, 10):
-    sys.exit(f"Python {sys.version_info.major}.{sys.version_info.minor} ist zu alt (benötigt: 3.10+).")
+if sys.version_info < (3, 11):
+    sys.exit(f"Python {sys.version_info.major}.{sys.version_info.minor} ist zu alt (benötigt: 3.11+).")
 missing = [m for m in ("PyQt6", "yt_dlp", "ytmusicapi") if importlib.util.find_spec(m) is None]
 if missing:
     sys.exit("Fehlende Python-Pakete: " + ", ".join(missing))

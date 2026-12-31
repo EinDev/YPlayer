@@ -14,7 +14,7 @@ source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 ```
 
-Benötigt wird Python 3.10 oder neuer.
+Benötigt wird Python 3.11 oder neuer.
 
 Achtung unter Linux: Existiert `~/.local/share/yplayer/venv` (z. B. durch `install.sh` oder `build_appimage.sh`), wechselt `YPlayer.py` beim Start automatisch in diese Umgebung – auch wenn eine andere aktiviert ist.
 

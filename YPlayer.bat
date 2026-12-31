@@ -42,10 +42,11 @@ if not exist "requirements.txt" goto :err_files
 
 rem --- 1. Vorhandene virtuelle Umgebung pruefen ------------------------------
 if not exist "%VENV_PY%" goto :create_venv
-"%VENV_PY%" -c "import sys" >nul 2>&1
+rem Auch ein Venv mit zu altem Python (vor 3.11) wird neu aufgebaut.
+"%VENV_PY%" -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 goto :check_deps
 echo.
-echo Die virtuelle Umgebung ist defekt und wird neu erstellt...
+echo Die virtuelle Umgebung ist defekt oder zu alt und wird neu erstellt...
 rmdir /s /q "venv"
 if exist "%VENV_PY%" goto :err_venv_locked
 
@@ -55,10 +56,10 @@ rem Zuerst den Python-Launcher "py" versuchen, dann "python". Jeder Kandidat
 rem muss wirklich Code ausfuehren koennen: der Microsoft-Store-Platzhalter
 rem "python.exe" tut das nicht und scheidet dadurch aus.
 set "PY="
-py -3 -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>&1
+py -3 -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 set "PY=py -3"
 if defined PY goto :have_python
-python -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 10) else 1)" >nul 2>&1
+python -c "import sys; sys.exit(0 if sys.version_info[:2] >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 set "PY=python"
 if defined PY goto :have_python
 
@@ -150,7 +151,7 @@ goto :fail
 :err_python_missing
 echo.
 echo [FEHLER] Python wurde auf diesem System nicht gefunden!
-echo Bitte lade Python 3.10 oder neuer (64 Bit) herunter:
+echo Bitte lade Python 3.11 oder neuer (64 Bit) herunter:
 echo   https://www.python.org/downloads/
 echo WICHTIG: Setze bei der Installation das Haekchen bei "Add python.exe to PATH"!
 goto :fail
@@ -158,7 +159,7 @@ goto :fail
 :err_python_old
 echo.
 echo [FEHLER] Die installierte Python-Version ist zu alt.
-echo YPlayer benoetigt Python 3.10 oder neuer (64 Bit):
+echo YPlayer benoetigt Python 3.11 oder neuer (64 Bit):
 echo   https://www.python.org/downloads/
 goto :fail
 

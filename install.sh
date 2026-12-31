@@ -177,9 +177,9 @@ uninstall() {
 
 install_venv() {
     local base_python
-    base_python="$(command -v python3)" || die "python3 wurde nicht gefunden. Bitte Python 3.10 oder neuer installieren."
-    "$base_python" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
-        || die "Python 3.10 oder neuer wird benötigt (gefunden: $("$base_python" --version 2>&1))."
+    base_python="$(command -v python3)" || die "python3 wurde nicht gefunden. Bitte Python 3.11 oder neuer installieren."
+    "$base_python" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
+        || die "Python 3.11 oder neuer wird benötigt (gefunden: $("$base_python" --version 2>&1))."
 
     local venv_error="Das Venv konnte nicht erstellt werden. Unter Debian/Ubuntu fehlt evtl. das Paket python3-venv."
     if venv_dir_missing_or_empty; then
