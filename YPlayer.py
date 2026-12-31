@@ -16,6 +16,10 @@ Features:
 import sys
 import os
 
+# Einzige Quelle der Versionsnummer: Release-Workflow, Installer und AppImage lesen
+# sie über `YPlayer.py --version`. Vor einem Release hier anheben, dann `vX.Y.Z` taggen.
+__version__ = "1.0.0"
+
 # Zu alte Interpreter früh und verständlich abweisen - vor dem Venv-Wechsel und vor
 # allen Drittanbieter-Importen. Bewusst ohne f-String: die Zeile muss auch auf sehr
 # alten Python-Versionen noch laufen.
@@ -89,6 +93,20 @@ def _reexec_in_venv():
         print(f"[YPlayer] Wechsel in das Venv fehlgeschlagen: {e}", file=sys.stderr)
 
 
+def _handle_version_flag(argv=None, entry_point=None):
+    """`--version`: Version ausgeben und beenden - vor Venv-Wechsel, Qt und allen Importen."""
+    argv = sys.argv if argv is None else argv
+    if "--version" not in argv[1:]:
+        return
+    if not (_is_app_entry_point() if entry_point is None else entry_point):
+        return
+    # Fensteranwendung unter Windows (pythonw, PyInstaller --windowed): kein stdout.
+    if sys.stdout is not None:
+        print(f"YPlayer {__version__}")
+    sys.exit(0)
+
+
+_handle_version_flag()
 _reexec_in_venv()
 
 import json

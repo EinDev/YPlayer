@@ -4,6 +4,14 @@ name: Build & Release
 #   - push to main, manual run: build + upload as workflow artifacts only
 #   - push of a tag "v1.2.3":   additionally publish them to the GitHub release
 #
+# Version: the single source of truth is __version__ in YPlayer.py. A tag build
+# fails in the first job unless the tag is exactly "v" + __version__.
+#
+# Dependencies: both build jobs install exclusively from the hash-pinned lock
+# files in requirements/ (pip --require-hashes), so a release contains exactly
+# the reviewed package versions. Refresh them with requirements/compile.sh
+# --upgrade (automated weekly by refresh-locks.yml).
+#
 # Release asset names are part of the public interface (README links to them):
 #   YPlayer-Setup-x64.exe, YPlayer-Windows-Portable-x64.zip, YPlayer-x86_64.AppImage
 
@@ -24,7 +32,10 @@ concurrency:
 
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
-  # Python used for the release binaries.
+  # Python used for the release binaries. The lock files in requirements/ are
+  # resolved for exactly this version: keep PYTHON_VERSION in
+  # requirements/compile.sh and LOCK_PYTHON_VERSION in build_appimage.sh in sync
+  # (tests/test_packaging.py checks that).
   BUILD_PYTHON_VERSION: "3.13"
 
 jobs:
@@ -35,22 +46,32 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # "YPlayer.py --version" answers before any third-party import, so the
+      # runner's stock python3 is enough (no dependencies installed here).
+      #
       # GITHUB_REF_TYPE / GITHUB_REF_NAME are provided by the runner as
       # environment variables, so the (user-controlled) tag name is never
       # interpolated into the script. The version is validated against a strict
       # pattern before any other job uses it.
-      - name: Derive version from tag
+      - name: Read version and compare it with the tag
         id: version
         shell: bash
         run: |
-          version="0.0.0"
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            if [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$ ]]; then
-              version="${BASH_REMATCH[1]}"
-            else
-              echo "::error::Tag '$GITHUB_REF_NAME' does not look like v1.2.3 (optionally v1.2.3-rc1)."
-              exit 1
-            fi
+          reported="$(python3 YPlayer.py --version)"
+          if [[ "$reported" =~ ^YPlayer\ ([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
+            echo "::error file=YPlayer.py::Unexpected output of 'YPlayer.py --version': $reported"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error file=YPlayer.py::Tag '$GITHUB_REF_NAME' does not match __version__ = \"$version\" in YPlayer.py (expected tag 'v$version'). Bump __version__ first, then tag that commit."
+            exit 1
           fi
           echo "Version: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -77,13 +98,17 @@ jobs:
         with:
           python-version: ${{ env.BUILD_PYTHON_VERSION }}
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
+          cache-dependency-path: requirements/build-windows-x64.txt
 
-      - name: Install dependencies
-        run: python -m pip install -r requirements-dev.txt pyinstaller
+      # Exact versions with SHA256 hashes (runtime, PyInstaller, pytest). pip
+      # refuses anything that is not listed in the lock file or does not match;
+      # --only-binary: wheels only, no package build scripts run on the runner.
+      - name: Install dependencies (hash-pinned lock file)
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r
+          requirements/build-windows-x64.txt
 
+      # The tests run against exactly the packages that get bundled below.
       - name: Run tests
         run: python -m pytest -v
 
@@ -118,8 +143,8 @@ jobs:
           }
           Write-Host "$exe ($size bytes)"
 
-      # Exact versions that went into this build (requirements.txt only has
-      # lower bounds), kept next to the binaries for traceability.
+      # Exact versions that went into this build, kept next to the binaries for
+      # traceability (matches the lock file unless the runner image added more).
       - name: Record installed package versions
         run: |
           python -m pip freeze | Out-File -FilePath pip-freeze-windows.txt -Encoding utf8
@@ -184,9 +209,7 @@ jobs:
         with:
           python-version: ${{ env.BUILD_PYTHON_VERSION }}
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
+          cache-dependency-path: requirements/build-linux-x86_64.txt
 
       # Besides what the tests need, this installs the X11/xcb libraries that
       # Qt's platform plugins link against, so PyInstaller can bundle them into
@@ -214,14 +237,19 @@ jobs:
           done
           sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
 
-      - name: Install dependencies
-        run: python -m pip install -r requirements-dev.txt
+      # Same lock file that build_appimage.sh installs into its build venv, so
+      # the tests run against exactly the packages that get bundled.
+      - name: Install dependencies (hash-pinned lock file)
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r
+          requirements/build-linux-x86_64.txt
 
       - name: Run tests
         run: python -m pytest -v
 
-      # build_appimage.sh creates its own, isolated build venv and downloads
-      # appimagetool + the AppImage runtime pinned by SHA256.
+      # build_appimage.sh creates its own, isolated build venv from the lock
+      # file and downloads appimagetool + the AppImage runtime pinned by SHA256.
+      # It aborts if YPLAYER_VERSION differs from __version__ in YPlayer.py.
       - name: Build AppImage
         env:
           YPLAYER_VERSION: ${{ needs.prepare.outputs.version }}
@@ -230,14 +258,22 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: ./build_appimage.sh
 
-      # Start the AppImage headless for a while. It is expected to keep running
-      # until "timeout" stops it (exit status 124); any earlier exit is a crash.
+      # First check that the frozen program reports the version it was built
+      # as. Then start the AppImage headless for a while: it is expected to keep
+      # running until "timeout" stops it (exit status 124); any earlier exit is
+      # a crash.
       - name: Smoke test AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           test -s YPlayer-x86_64.AppImage
           chmod +x YPlayer-x86_64.AppImage
+          reported="$(timeout --kill-after=10 60 ./YPlayer-x86_64.AppImage --version)"
+          if [ "$reported" != "YPlayer $EXPECTED_VERSION" ]; then
+            echo "::error::AppImage reports '$reported', expected 'YPlayer $EXPECTED_VERSION'"
+            exit 1
+          fi
           status=0
           timeout --kill-after=10 30 ./YPlayer-x86_64.AppImage > smoke.log 2>&1 || status=$?
           cat smoke.log

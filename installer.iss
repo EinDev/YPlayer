@@ -1,11 +1,13 @@
 ; YPlayer Windows Inno Setup Script
 ;
 ; Build:   ISCC.exe /DMyAppVersion=1.2.3 installer.iss
-; The version is normally injected by CI from the git tag (v1.2.3 -> 1.2.3).
+; The version is NOT maintained here: its single source is __version__ in
+; YPlayer.py. CI reads it with "python YPlayer.py --version", checks that a
+; release tag matches it (v1.2.3 <-> 1.2.3) and injects it via /DMyAppVersion.
 ; Keep this file pure ASCII (ISCC reads it as ANSI unless it has a UTF-8 BOM).
 
 #define MyAppName "YPlayer"
-; Fallback for local / non-tag builds; overridden by /DMyAppVersion=...
+; Placeholder for local builds without /DMyAppVersion=... - never a real version.
 #ifndef MyAppVersion
 #define MyAppVersion "0.0.0"
 #endif

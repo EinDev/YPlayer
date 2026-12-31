@@ -1,0 +1,146 @@
+name: Refresh lock files
+
+# Release builds install from the hash-pinned lock files in requirements/.
+# Pinned versions go stale - and a stale yt-dlp stops working with YouTube - so
+# this workflow recompiles the lock files every week and opens (or updates) a
+# pull request when something changed.
+#
+# Why not Dependabot: its pip-compile support resolves on Dependabot's own
+# Linux runner. The Windows lock file needs a cross-platform resolution
+# (uv pip compile --python-platform), otherwise the Windows-only packages
+# (pefile, pywin32-ctypes, colorama) would silently drop out of it.
+#
+# Repository setting required once: Settings > Actions > General >
+# "Allow GitHub Actions to create and approve pull requests".
+#
+# Manual equivalent: requirements/compile.sh --upgrade
+
+on:
+  schedule:
+    # Mondays 04:23 UTC (an odd minute avoids the top-of-the-hour queue).
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-locks
+  cancel-in-progress: false
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  # Resolver used by requirements/compile.sh. Raise deliberately: a new uv
+  # version may format the lock files differently.
+  UV_VERSION: "0.14.0"
+  BRANCH: automation/refresh-locks
+
+jobs:
+  refresh:
+    name: Recompile lock files
+    # Never on forks: they would only open pull requests against themselves.
+    if: github.repository_owner == 'LunaByteGirl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the automation branch
+      pull-requests: write # open / update the pull request
+      actions: write # start CI and a test build for the branch (see last step)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Credentials are not left in .git/config; the push step passes the
+          # token explicitly.
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        run: python -m pip install "uv==${UV_VERSION}"
+
+      - name: Recompile lock files with the newest versions
+        id: compile
+        run: |
+          requirements/compile.sh --upgrade
+          if git diff --quiet -- requirements/; then
+            echo "Lock files are already up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff --stat -- requirements/
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # One line per changed package for the pull request description.
+      - name: Summarize changes
+        if: steps.compile.outputs.changed == 'true'
+        run: |
+          {
+            echo "Automatische Aktualisierung der Lock-Dateien für Release-Builds"
+            echo "(\`requirements/compile.sh --upgrade\`)."
+            echo
+            for file in requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt; do
+              echo "**${file}**"
+              echo
+              echo '```diff'
+              git diff --unified=0 -- "$file" | grep -E '^[+-][A-Za-z0-9]' || true
+              echo '```'
+              echo
+            done
+            echo "Die CI installiert beide Dateien mit \`--require-hashes\` und lässt die Tests"
+            echo "damit laufen (Linux und Windows); zusätzlich wurde ein Test-Build gestartet."
+            echo "Bitte vor dem Mergen prüfen, dass beide Läufe für diesen Branch grün sind."
+          } > "$RUNNER_TEMP/pr-body.md"
+          cat "$RUNNER_TEMP/pr-body.md"
+
+      - name: Push branch
+        if: steps.compile.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add -- requirements/
+          git commit -m "Refresh release lock files"
+          # The token only lives in this command's environment (not in the
+          # remote URL or .git/config); the helper is evaluated by git later.
+          # shellcheck disable=SC2016
+          git -c credential.helper= \
+              -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
+              push --force "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+
+      - name: Open or update pull request
+        if: steps.compile.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create \
+              --head "$BRANCH" \
+              --base "$GITHUB_REF_NAME" \
+              --title "Lock-Dateien der Release-Builds aktualisieren" \
+              --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+
+      # Pushes and pull requests made with GITHUB_TOKEN do not trigger other
+      # workflows (GitHub prevents recursion); workflow_dispatch is the
+      # documented exception. So start CI (tests with both lock files) and a
+      # build without publishing (release.yml only publishes for tags) by hand.
+      - name: Start CI and a test build for the branch
+        if: steps.compile.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run release.yml --ref "$BRANCH"
