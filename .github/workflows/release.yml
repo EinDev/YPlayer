@@ -2,18 +2,33 @@ name: Build & Release
 
 # Builds the Windows installer / portable ZIP and the Linux AppImage.
 #   - push to main, manual run: build + upload as workflow artifacts only
-#   - push of a tag "v1.2.3":   additionally publish them to the GitHub release
+#   - push of a tag "v1.2.3":   additionally publish them as a GitHub release
 #
-# Version: the single source of truth is __version__ in YPlayer.py. A tag build
-# fails in the first job unless the tag is exactly "v" + __version__.
+# Publishing happens ONLY for a pushed tag - never for a manual run
+# (workflow_dispatch), not even one started on a tag. And only if
+#   - the tag is exactly "v" + __version__ (single source: YPlayer.py),
+#   - the tagged commit is part of main (reviewed history), and
+#   - no release exists for the tag yet: published releases are never
+#     overwritten. A broken release is fixed by a new version.
+# The first job checks all of that before anything is built.
 #
-# Dependencies: both build jobs install exclusively from the hash-pinned lock
-# files in requirements/ (pip --require-hashes), so a release contains exactly
-# the reviewed package versions. Refresh them with requirements/compile.sh
-# --upgrade (automated weekly by refresh-locks.yml).
+# Dependencies: the builds install exclusively from the hash-pinned lock files
+# in requirements/ (pip --require-hashes) into a fresh virtual environment, so
+# a release contains exactly the reviewed package versions. The tests run in a
+# separate job with the same lock files; nothing they do can end up in a
+# binary. No dependency cache is used in this workflow (a cache could be
+# poisoned from another branch). Refresh the lock files with
+# requirements/compile.sh --upgrade (automated weekly by refresh-locks.yml).
+#
+# Repository settings this workflow relies on: README, "Repository-Einstellungen".
 #
 # Release asset names are part of the public interface (README links to them):
 #   YPlayer-Setup-x64.exe, YPlayer-Windows-Portable-x64.zip, YPlayer-x86_64.AppImage
+# Next to them every release carries, for traceability:
+#   SHA256SUMS.txt             checksums of the three programs
+#   pip-freeze-<system>.txt    Python packages of the build environment
+#   bundle-files-<system>.txt  every file inside the program (path and size),
+#                              including the libraries taken from the build host
 
 on:
   push:
@@ -37,6 +52,8 @@ env:
   # requirements/compile.sh and LOCK_PYTHON_VERSION in build_appimage.sh in sync
   # (tests/test_packaging.py checks that).
   BUILD_PYTHON_VERSION: "3.13"
+  # Releases are only published from commits that are part of this branch.
+  RELEASE_BRANCH: main
 
 jobs:
   prepare:
@@ -50,6 +67,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Complete history of all branches: the tag check below needs
+          # origin/main and the commits leading up to it.
+          fetch-depth: 0
 
       # "YPlayer.py --version" answers before any third-party import, so the
       # runner's stock python3 is enough (no dependencies installed here).
@@ -76,6 +96,110 @@ jobs:
           echo "Version: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # A tag can be put on any commit, including one that never went through
+      # review. Only a commit that is contained in main may become a release.
+      # Fails closed: if origin/main is missing or the history is incomplete,
+      # the commit does not count as contained.
+      - name: Check that the tagged commit is part of main
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "Not a tag build - nothing to check."
+            exit 0
+          fi
+          branch_ref="refs/remotes/origin/$RELEASE_BRANCH"
+          if ! git rev-parse --verify --quiet "$branch_ref^{commit}" > /dev/null; then
+            echo "::error::origin/$RELEASE_BRANCH was not fetched - cannot check where tag '$GITHUB_REF_NAME' comes from."
+            exit 1
+          fi
+          commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          if ! git merge-base --is-ancestor "$commit" "$branch_ref"; then
+            echo "::error::Tag '$GITHUB_REF_NAME' points to $commit, which is not part of $RELEASE_BRANCH. Merge the change into $RELEASE_BRANCH first and tag a commit from there."
+            exit 1
+          fi
+          echo "Tag '$GITHUB_REF_NAME' ($commit) is part of $RELEASE_BRANCH."
+
+      # Early version of the check in the release job, so that a tag whose
+      # release already exists fails here and not after 30 minutes of building.
+      - name: Check that the release does not exist yet
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "Not a tag build - nothing to check."
+            exit 0
+          fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error::A release for '$GITHUB_REF_NAME' already exists. Published releases are never overwritten - raise __version__ and publish a new tag instead."
+            exit 1
+          fi
+          echo "No release for '$GITHUB_REF_NAME' yet."
+
+  # Same lock files as the builds, but a separate job (own machine, own
+  # checkout): whatever the test run leaves behind cannot get into a binary.
+  test:
+    name: Tests with the release lock file (${{ matrix.os }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            lock: requirements/build-linux-x86_64.txt
+          - os: windows-latest
+            lock: requirements/build-windows-x64.txt
+    defaults:
+      run:
+        # bash on both systems (Git Bash on Windows): stops at the first error.
+        shell: bash
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.BUILD_PYTHON_VERSION }}
+
+      # Shared libraries the PyQt6 wheels need on a headless machine (same
+      # list as in ci.yml). "<name>t64" is preferred where it exists.
+      - name: Install Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        env:
+          APT_PACKAGES: >-
+            libglib2.0-0 libgl1 libegl1 libxkbcommon0 libfontconfig1
+            libdbus-1-3 libpulse0 libnss3 libxcb-cursor0 libasound2
+            libva2 libva-drm2 libva-x11-2 libva-wayland2 libxrandr2
+        run: |
+          sudo apt-get update
+          pkgs=()
+          for pkg in $APT_PACKAGES; do
+            if apt-cache show "${pkg}t64" >/dev/null 2>&1; then
+              pkgs+=("${pkg}t64")
+            else
+              pkgs+=("${pkg}")
+            fi
+          done
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+
+      - name: Install dependencies (hash-pinned lock file)
+        env:
+          LOCK_FILE: ${{ matrix.lock }}
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r
+          "$LOCK_FILE"
+
+      - name: Run tests
+        run: python -m pytest -v
+
   build-windows:
     name: Windows installer & portable ZIP
     needs: prepare
@@ -83,7 +207,6 @@ jobs:
     timeout-minutes: 45
     env:
       APP_VERSION: ${{ needs.prepare.outputs.version }}
-      QT_QPA_PLATFORM: offscreen
     # Note: steps run in PowerShell, which only reports the exit code of the
     # LAST native command of a step. Therefore every step below runs exactly
     # one native command or checks $LASTEXITCODE explicitly.
@@ -97,27 +220,34 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.BUILD_PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: requirements/build-windows-x64.txt
+
+      # The build environment: a new, empty venv outside the checkout that
+      # receives nothing but the lock file. No tests or other project code run
+      # in it before PyInstaller does (the tests have their own job).
+      - name: Create build venv
+        run: python -m venv "$env:RUNNER_TEMP\build-venv"
 
       # Exact versions with SHA256 hashes (runtime, PyInstaller, pytest). pip
       # refuses anything that is not listed in the lock file or does not match;
       # --only-binary: wheels only, no package build scripts run on the runner.
+      # pip itself is the one bundled with Python (not upgraded: that would be
+      # an unpinned download).
       - name: Install dependencies (hash-pinned lock file)
         run: >-
-          python -m pip install --require-hashes --only-binary=:all: -r
+          & "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" -m
+          pip install --require-hashes --only-binary=:all: -r
           requirements/build-windows-x64.txt
-
-      # The tests run against exactly the packages that get bundled below.
-      - name: Run tests
-        run: python -m pytest -v
 
       # Build from YPlayer.py - "YPlayer" (no extension) and "YPlayer.pyw" are
       # only thin launchers. The icons are bundled next to the program because
       # main() looks for them in the directory of the script.
+      # --exclude-module: "--collect-all yt_dlp" would otherwise pull PyInstaller
+      # itself and setuptools into the program through the PyInstaller hook that
+      # yt-dlp ships (build tooling that nothing imports at run time). Same
+      # list as in build_appimage.sh.
       - name: Build EXE with PyInstaller
         run: >-
-          python -m PyInstaller
+          & "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" -m PyInstaller
           --noconfirm
           --clean
           --onedir
@@ -129,6 +259,11 @@ jobs:
           --collect-all yt_dlp
           --collect-all ytmusicapi
           --collect-all certifi
+          --exclude-module PyInstaller
+          --exclude-module altgraph
+          --exclude-module setuptools
+          --exclude-module _distutils_hack
+          --exclude-module pkg_resources
           YPlayer.py
 
       - name: Check that the EXE was built
@@ -143,12 +278,52 @@ jobs:
           }
           Write-Host "$exe ($size bytes)"
 
+      # Licences travel with the program: YPlayer's own (GPL), the overview of
+      # the bundled third-party components and the licence files of exactly the
+      # package versions in the build venv (which is why the tool runs with that
+      # interpreter). They are placed in dist\YPlayer, so both the portable ZIP
+      # and the installer (installer.iss takes the whole directory) contain
+      # them. The tool exits with an error if a bundled package has no licence
+      # file - no release without the required notices.
+      - name: Add licence files to the bundle
+        run: |
+          & "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" tools/third_party_notices.py --lock requirements/build-windows-x64.txt --collect dist\YPlayer\licenses
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath LICENSE, THIRD_PARTY_LICENSES.md -Destination dist\YPlayer
+          foreach ($name in 'LICENSE', 'THIRD_PARTY_LICENSES.md') {
+            if (-not (Test-Path -LiteralPath (Join-Path 'dist\YPlayer' $name) -PathType Leaf)) {
+              throw "dist\YPlayer\$name is missing"
+            }
+          }
+          $count = @(Get-ChildItem -LiteralPath dist\YPlayer\licenses -Recurse -File).Count
+          if ($count -lt 10) {
+            throw "Only $count third-party licence files were collected"
+          }
+          Write-Host "$count third-party licence files"
+
       # Exact versions that went into this build, kept next to the binaries for
-      # traceability (matches the lock file unless the runner image added more).
+      # traceability (the content of the build venv, i.e. the lock file).
       - name: Record installed package versions
         run: |
-          python -m pip freeze | Out-File -FilePath pip-freeze-windows.txt -Encoding utf8
+          & "$env:RUNNER_TEMP\build-venv\Scripts\python.exe" -m pip freeze | Out-File -FilePath pip-freeze-windows.txt -Encoding utf8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Every file of the program with its size: this is exactly what the ZIP
+      # and the installer are made from below (nothing is added to dist\YPlayer
+      # after this step). Shows which DLLs PyInstaller picked up. One line per
+      # file, "<path with forward slashes><TAB><bytes>", sorted by code point.
+      - name: Record bundle contents
+        run: |
+          $root = (Resolve-Path -LiteralPath 'dist\YPlayer').Path
+          [string[]]$lines = Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {
+            "{0}`t{1}" -f $_.FullName.Substring($root.Length + 1).Replace('\', '/'), $_.Length
+          }
+          if ($lines.Count -lt 50) {
+            throw "Only $($lines.Count) files in $root - the bundle is incomplete"
+          }
+          [Array]::Sort($lines, [StringComparer]::Ordinal)
+          $lines | Out-File -FilePath bundle-files-windows.txt -Encoding utf8
+          Write-Host "$($lines.Count) files listed in bundle-files-windows.txt"
 
       # Inno Setup 6 is preinstalled on the GitHub-hosted Windows images, so
       # nothing is downloaded here (no unpinned "choco install").
@@ -185,6 +360,7 @@ jobs:
             YPlayer-Setup-x64.exe
             YPlayer-Windows-Portable-x64.zip
             pip-freeze-windows.txt
+            bundle-files-windows.txt
 
   build-linux:
     name: Linux AppImage
@@ -208,12 +384,10 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.BUILD_PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: requirements/build-linux-x86_64.txt
 
-      # Besides what the tests need, this installs the X11/xcb libraries that
-      # Qt's platform plugins link against, so PyInstaller can bundle them into
-      # the AppImage. "<name>t64" is preferred where it exists (newer Ubuntu).
+      # The X11/xcb libraries that Qt's platform plugins link against, so
+      # PyInstaller can bundle them into the AppImage (and the smoke test below
+      # can start it). "<name>t64" is preferred where it exists (newer Ubuntu).
       - name: Install build tools and Qt runtime libraries
         env:
           APT_PACKAGES: >-
@@ -237,19 +411,11 @@ jobs:
           done
           sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
 
-      # Same lock file that build_appimage.sh installs into its build venv, so
-      # the tests run against exactly the packages that get bundled.
-      - name: Install dependencies (hash-pinned lock file)
-        run: >-
-          python -m pip install --require-hashes --only-binary=:all: -r
-          requirements/build-linux-x86_64.txt
-
-      - name: Run tests
-        run: python -m pytest -v
-
-      # build_appimage.sh creates its own, isolated build venv from the lock
-      # file and downloads appimagetool + the AppImage runtime pinned by SHA256.
-      # It aborts if YPLAYER_VERSION differs from __version__ in YPlayer.py.
+      # Nothing is installed into the runner's Python and no tests run here
+      # (they have their own job): build_appimage.sh creates its own, new build
+      # venv from the hash-pinned lock file and downloads appimagetool + the
+      # AppImage runtime pinned by SHA256. It aborts if YPLAYER_VERSION differs
+      # from __version__ in YPlayer.py.
       - name: Build AppImage
         env:
           YPLAYER_VERSION: ${{ needs.prepare.outputs.version }}
@@ -286,8 +452,21 @@ jobs:
             exit 1
           fi
 
+      # pip-freeze: the Python packages of the build venv. bundle-files: every
+      # file (and symlink) of the AppDir the AppImage was packed from, with its
+      # size - this shows which libraries of the build host PyInstaller bundled.
+      # One line per file, "<path><TAB><bytes>", sorted by code point.
       - name: Collect build metadata
-        run: cp build/pip-freeze-linux.txt pip-freeze-linux.txt
+        run: |
+          cp build/pip-freeze-linux.txt pip-freeze-linux.txt
+          find build/AppDir -mindepth 1 \( -type f -o -type l \) -printf '%P\t%s\n' \
+            | LC_ALL=C sort > bundle-files-linux.txt
+          count="$(wc -l < bundle-files-linux.txt)"
+          if [ "$count" -lt 50 ]; then
+            echo "::error::Only $count files in build/AppDir - the bundle is incomplete"
+            exit 1
+          fi
+          echo "$count files listed in bundle-files-linux.txt"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -297,22 +476,43 @@ jobs:
           path: |
             YPlayer-x86_64.AppImage
             pip-freeze-linux.txt
+            bundle-files-linux.txt
 
   release:
     name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux]
+    # Only a pushed tag publishes. A manual run (workflow_dispatch) never does,
+    # even when it is started on a tag: whoever - or whatever token - can
+    # dispatch workflows must not be able to (re)publish a release.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build-windows, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The only job with write access, and it only runs for tags.
+    # The only job with write access. It runs no code from the repository or
+    # from PyPI: only the GitHub CLI and coreutils of the runner image.
     permissions:
-      contents: write # create the release / upload assets
+      contents: write # create the release
       id-token: write # sign the build provenance attestation (OIDC)
       attestations: write # store the attestation
     defaults:
       run:
         shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      # Published releases are immutable for this workflow: it creates a
+      # release exactly once and never replaces assets (no "--clobber"). The
+      # first job checked this already; here it is repeated right before
+      # anything is attested or published. "gh release create" below fails by
+      # itself, too, if a release appeared in the meantime.
+      - name: Refuse to touch an existing release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error::A release for '$GITHUB_REF_NAME' already exists. Published releases are never overwritten - raise __version__ and publish a new tag instead."
+            exit 1
+          fi
+          echo "No release for '$GITHUB_REF_NAME' yet."
+
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -330,6 +530,8 @@ jobs:
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      # Every published file is a subject of the attestation, including the
+      # checksum list, the package lists and the lists of bundled files.
       # Verifiable with: gh attestation verify <file> --repo <owner>/<repo>
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -338,14 +540,18 @@ jobs:
             release/YPlayer-Setup-x64.exe
             release/YPlayer-Windows-Portable-x64.zip
             release/YPlayer-x86_64.AppImage
+            release/SHA256SUMS.txt
+            release/pip-freeze-windows.txt
+            release/pip-freeze-linux.txt
+            release/bundle-files-windows.txt
+            release/bundle-files-linux.txt
 
       # Uses the preinstalled GitHub CLI with the job's GITHUB_TOKEN instead of
       # a third-party release action. The tag name comes from the environment.
-      - name: Publish to GitHub release
+      # "gh release create" uploads the files to a draft and publishes it only
+      # when all of them are there; it refuses a tag that already has a release.
+      - name: Publish GitHub release
         working-directory: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           files=(
             YPlayer-Setup-x64.exe
@@ -354,12 +560,10 @@ jobs:
             SHA256SUMS.txt
             pip-freeze-windows.txt
             pip-freeze-linux.txt
+            bundle-files-windows.txt
+            bundle-files-linux.txt
           )
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
-              --title "YPlayer $GITHUB_REF_NAME" \
-              --generate-notes \
-              --verify-tag
-          fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+            --title "YPlayer $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

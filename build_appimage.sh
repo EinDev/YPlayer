@@ -125,6 +125,9 @@ rm -rf build/ dist/
 # ein dünner Starter. Die Icons werden neben das Programm gelegt, weil main()
 # sie im Verzeichnis des Skripts (bei PyInstaller: _internal/) sucht.
 # --icon wirkt nur unter Windows/macOS und wird unter Linux ignoriert.
+# --exclude-module: "--collect-all yt_dlp" zieht über den PyInstaller-Hook, den
+# yt-dlp mitbringt, sonst PyInstaller selbst samt setuptools in das Programm
+# (über 200 Module reines Build-Werkzeug, die zur Laufzeit niemand importiert).
 "$VENV_DIR/bin/python" -m PyInstaller \
   --noconfirm \
   --clean \
@@ -137,6 +140,11 @@ rm -rf build/ dist/
   --collect-all yt_dlp \
   --collect-all ytmusicapi \
   --collect-all certifi \
+  --exclude-module PyInstaller \
+  --exclude-module altgraph \
+  --exclude-module setuptools \
+  --exclude-module _distutils_hack \
+  --exclude-module pkg_resources \
   YPlayer.py
 
 [ -x dist/YPlayer/YPlayer ] || die "PyInstaller hat dist/YPlayer/YPlayer nicht erzeugt."
@@ -159,6 +167,14 @@ cp yplayer.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/yplayer.png"
 cp yplayer.svg "$APPDIR/yplayer.svg"
 cp yplayer.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/yplayer.svg"
 
+# Lizenzen: YPlayers eigene (GPL), die Übersicht der gebündelten Fremdkomponenten
+# und die Lizenzdateien genau der Paketversionen aus dem Build-Venv. Fehlt eine
+# Lizenzdatei, bricht das Skript ab - kein AppImage ohne die nötigen Hinweise.
+LICENSE_DIR="$APPDIR/usr/share/licenses/yplayer"
+mkdir -p "$LICENSE_DIR"
+cp LICENSE THIRD_PARTY_LICENSES.md "$LICENSE_DIR/"
+"$VENV_DIR/bin/python" tools/third_party_notices.py --lock "$LOCK_FILE" --collect "$LICENSE_DIR/third-party"
+
 cat << 'EOF' > "$APPDIR/YPlayer.desktop"
 [Desktop Entry]
 Type=Application
@@ -175,14 +191,16 @@ EOF
 
 cp "$APPDIR/YPlayer.desktop" "$APPDIR/usr/share/applications/YPlayer.desktop"
 
-# Wichtig: Variablen nie mit leerem Listenelement zusammensetzen. Ein leerer
-# Eintrag in LD_LIBRARY_PATH bedeutet "aktuelles Verzeichnis" - damit könnten
-# Bibliotheken aus dem Arbeitsverzeichnis des Nutzers geladen werden.
+# Wichtig: Listen-Variablen nie mit leerem Element zusammensetzen - ein leerer
+# Eintrag in PATH bedeutet "aktuelles Verzeichnis".
+# LD_LIBRARY_PATH wird hier bewusst NICHT gesetzt: Der PyInstaller-Bootloader
+# stellt _internal selbst voran (und merkt sich den ursprünglichen Wert für
+# Kindprozesse). Ein zusätzlicher Eintrag von hier würde an jedes von YPlayer
+# gestartete Programm weitervererbt.
 cat << 'EOF' > "$APPDIR/AppRun"
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="${HERE}/usr/bin${PATH:+:${PATH}}"
-export LD_LIBRARY_PATH="${HERE}/usr/bin/_internal${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 exec "${HERE}/usr/bin/YPlayer" "$@"
 EOF

@@ -54,7 +54,7 @@ Die Links zeigen immer auf die neueste Version der [GitHub Releases](https://git
 
 Die Builds sind nicht signiert; Windows SmartScreen kann deshalb beim ersten Start warnen („Weitere Informationen“ → „Trotzdem ausführen“).
 
-**Download prüfen (ab der nächsten Version):** Jedem Release liegt eine Datei `SHA256SUMS.txt` bei, und die Builds tragen einen Herkunftsnachweis von GitHub Actions.
+**Download prüfen (ab der nächsten Version):** Jedem Release liegt eine Datei `SHA256SUMS.txt` bei, und alle Dateien eines Releases (auch `SHA256SUMS.txt` selbst) tragen einen Herkunftsnachweis von GitHub Actions.
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                       # Prüfsumme (Linux)
@@ -286,6 +286,7 @@ Nach einem Programmfehler in der Oberfläche läuft YPlayer nach Möglichkeit we
     venv\Scripts\python.exe -m pip install -U "yt-dlp[default,deno]"
     ```
   - *Fertige Builds:* `deno` systemweit installieren (<https://docs.deno.com/runtime/getting_started/installation/>), sodass es über `PATH` gefunden wird, und YPlayer neu starten.
+  - *Hinweis (Windows):* yt-dlp sucht `deno`, `ffmpeg` und `ffprobe` zuerst im Programmordner und im **aktuellen Arbeitsverzeichnis**, erst danach in `PATH`. YPlayer deshalb nicht aus einem Ordner heraus starten, in dem fremde Dateien liegen können (z. B. „Downloads“) – eine dort abgelegte `deno.exe` oder `ffmpeg.exe` würde ausgeführt. Die Verknüpfungen des Installers und `YPlayer.bat` starten im Programmordner.
 - **„Livestreams können nicht abgespielt werden“ oder ein Titel wird abgelehnt:** YPlayer lädt Titel vollständig herunter und lehnt deshalb Livestreams, geplante Premieren sowie Titel über 4 Stunden oder 500 MB ab. Auch Titel ohne gültige YouTube-ID (z. B. eigene Uploads in YouTube Music) werden übersprungen.
 - **Wiedergabe springt weiter oder stoppt mit „FEHLER“:** Nach einem Fehler springt YPlayer automatisch zum nächsten Titel; nach drei Fehlern in Folge (z. B. ohne Internet) hält die Wiedergabe an.
 - **`YPlayer benötigt Python 3.11 oder neuer`:** Das verwendete Python ist zu alt. Neueres Python installieren und unter Linux `./install.sh` erneut ausführen; unter Windows baut `YPlayer.bat` die Umgebung beim nächsten Start selbst neu auf.
@@ -319,20 +320,43 @@ python tools/typecheck.py            # Typprüfung (mypy, für Linux und Windows
 python YPlayer.py --version          # Versionsnummer ausgeben (startet die App nicht)
 ```
 
-Tests, Linting und Typprüfung laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen. Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
+Tests, Linting und Typprüfung laufen auch automatisch in der CI (GitHub Actions, Linux und Windows, Python 3.11 und 3.14). Die CI nimmt die ruff-Version aus `requirements-dev.txt` – lokal und in der CI prüft also dieselbe Version. Änderungen an Shell-Skripten bitte zusätzlich mit `bash -n` und `shellcheck` prüfen, Änderungen an den Workflows in `.github/workflows/` mit [actionlint](https://github.com/rhysd/actionlint) und [zizmor](https://docs.zizmor.sh/). Weitere Hinweise stehen in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Release erstellen
 
 Die Versionsnummer steht an genau einer Stelle: `__version__` in `YPlayer.py`. Installer, AppImage und der Release-Workflow lesen sie von dort (`python YPlayer.py --version`).
 
-1. `__version__` in `YPlayer.py` anheben und die Änderung nach `main` bringen.
+1. `__version__` in `YPlayer.py` anheben und die Änderung nach `main` bringen (erst `main` hochladen, dann taggen).
 2. Diesen Commit taggen und den Tag hochladen – der Tag muss exakt `v` + `__version__` lauten:
 
    ```bash
    git tag v1.2.3 && git push origin v1.2.3
    ```
 
-Die CI baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen. Passt der Tag nicht zu `__version__`, bricht der Workflow im ersten Schritt ab, bevor etwas gebaut oder veröffentlicht wird.
+Die CI (`release.yml`) baut daraus Installer, Portable-ZIP und AppImage und veröffentlicht sie mit Prüfsummen und Herkunftsnachweis. Bevor etwas gebaut wird, prüft der erste Job drei Dinge und bricht sonst ab:
+
+- Der Tag passt zu `__version__`.
+- Der getaggte Commit ist Teil von `main` – ein Tag auf einem anderen Branch wird nicht veröffentlicht.
+- Zu dem Tag gibt es noch kein Release. **Veröffentlichte Releases werden nie überschrieben**; ein fehlerhaftes Release wird durch eine neue Version (`v1.2.4`) ersetzt, nicht durch erneutes Hochladen.
+
+Veröffentlicht wird ausschließlich durch das Hochladen eines Tags. Ein von Hand gestarteter Lauf („Run workflow“) baut nur und legt die Dateien als Workflow-Artefakte ab – auch dann, wenn er auf einem Tag gestartet wird.
+
+Die Builds entstehen jeweils in einer frischen Python-Umgebung, die nur die Pakete aus der Lock-Datei enthält (siehe nächster Abschnitt), und ohne Abhängigkeits-Cache. Die Tests laufen mit denselben Lock-Dateien in einem eigenen Job; schlagen sie fehl, wird nicht veröffentlicht.
+
+### Repository-Einstellungen
+
+Einige Schutzmaßnahmen lassen sich nicht im Repository selbst festlegen; sie müssen einmalig auf GitHub eingeschaltet werden (nur für Inhaber·innen des Repositorys):
+
+| Einstellung | Wo | Wozu |
+| --- | --- | --- |
+| **Unveränderliche Releases** (*Immutable releases*) | *Settings → General → Releases* | Dateien eines veröffentlichten Releases lassen sich nicht mehr austauschen oder löschen, der Tag lässt sich nicht verschieben. Der Workflow überschreibt zwar nichts – diese Einstellung verhindert es auch von Hand und für jedes Token. |
+| **Regelsatz für Tags `v*`** | *Settings → Rules → Rulesets → New tag ruleset*, Ziel `v*` | *Restrict creations*, *Restrict updates* und *Restrict deletions* einschalten; als Ausnahme (*Bypass list*) nur die Rolle *Repository admin*. Damit kann nur die Betreuerin bzw. der Betreuer Release-Tags anlegen – insbesondere kein Workflow-Token. |
+| **Regelsatz für `main`** | *Settings → Rules → Rulesets → New branch ruleset*, Ziel: Standard-Branch | *Require a pull request before merging* mit einer Freigabe **und** *Require review from Code Owners* (dazu eine Datei `.github/CODEOWNERS` mit dem eigenen Konto anlegen), *Require status checks to pass* (CI), *Block force pushes*, *Restrict deletions*. Für eigene Pull Requests die Rolle *Repository admin* in die *Bypass list* aufnehmen. |
+| **Workflow-Rechte** | *Settings → Actions → General → Workflow permissions* | *Read repository contents and packages permissions* als Vorgabe (die Workflows fordern Schreibrechte nur dort an, wo sie nötig sind). |
+| **„Allow GitHub Actions to create and approve pull requests“** | ebenda | Nötig, damit `refresh-locks.yml` seinen Pull Request öffnen kann. **Achtung:** Die Option erlaubt Workflows auch, Pull Requests *freizugeben*. Deshalb genügt für `main` nicht „eine Freigabe“ – es muss die Freigabe durch die Code-Owner verlangt werden (Zeile darüber). |
+| **Private Sicherheitsmeldungen** | *Settings → Advanced Security → Private vulnerability reporting* | Der in [SECURITY.md](SECURITY.md) beschriebene Meldeweg. |
+
+Ohne den Regelsatz für `main` hängt die Prüfung „Commit ist Teil von `main`“ allein daran, wer nach `main` schreiben darf; ohne den Tag-Regelsatz könnte jedes Konto mit Schreibrecht ein Release auslösen.
 
 ### Abhängigkeiten der Release-Builds (Lock-Dateien)
 
@@ -353,7 +377,28 @@ requirements/compile.sh --upgrade    # alles auf den neuesten Stand, z. B. für 
 requirements/compile.sh              # nur an geänderte Eingaben anpassen (z. B. neue Untergrenze)
 ```
 
-Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-locks.yml` das wöchentlich und öffnet bei Änderungen einen Pull Request (dafür muss in den Repository-Einstellungen unter *Actions → General* die Option „Allow GitHub Actions to create and approve pull requests“ aktiv sein). Die CI installiert beide Lock-Dateien auf Linux und Windows und lässt die Tests damit laufen. Vor einem Release lohnt sich ein Blick, ob der letzte dieser Pull Requests gemergt ist – das im Build enthaltene yt-dlp ist so alt wie die Lock-Datei.
+**Karenzzeit:** `compile.sh` berücksichtigt nur Veröffentlichungen, die seit mindestens 7 Tagen auf PyPI liegen (`uv --exclude-newer`). Eine gekaperte Paketversion wird meist innerhalb weniger Tage entdeckt und zurückgezogen; so gelangt sie nicht sofort – samt Prüfsumme – in die Lock-Dateien. Das gilt bewusst auch für yt-dlp. Für einen eiligen, selbst geprüften Sprung (YouTube hat etwas geändert und die Korrektur ist erst einen Tag alt) lässt sich die Frist von Hand verkürzen:
+
+```bash
+YPLAYER_LOCK_COOLDOWN="0 days" requirements/compile.sh --upgrade-package yt-dlp
+```
+
+Dependabot (`.github/dependabot.yml`) wartet für `requirements.txt`, `requirements-dev.txt` und die Actions ebenfalls 7 Tage; die Lock-Dateien in `requirements/` fasst es nicht an.
+
+**Untergrenzen in `requirements.txt`:** Jede hat einen im Kommentar genannten Grund – entweder nutzt YPlayer eine Funktion erst ab dieser Version, oder ältere Versionen haben eine bekannte Schwachstelle in Code, den YPlayer erreicht. Deshalb stehen dort auch drei indirekte Abhängigkeiten (`brotli`, `urllib3`, `requests`) und `PyQt6-Qt6`: `pip install --upgrade -r requirements.txt` hebt indirekte Pakete in einer vorhandenen Umgebung sonst nicht an.
+
+**Bekannte Schwachstellen prüfen** (mit [pip-audit](https://pypi.org/project/pip-audit/), liest die Lock-Dateien, installiert nichts):
+
+```bash
+pip-audit --require-hashes --disable-pip -r requirements/build-linux-x86_64.txt
+pip-audit --require-hashes --disable-pip -r requirements/build-windows-x64.txt
+```
+
+Nicht erfasst sind dabei die Bibliotheken *innerhalb* der Wheels – Qt und FFmpeg in `PyQt6-Qt6`, OpenSSL in `cryptography`. Für sie gibt es keine Einträge in den Python-Schwachstellendatenbanken; hier hilft nur, `PyQt6-Qt6` aktuell zu halten (das erledigt die wöchentliche Aktualisierung der Lock-Dateien).
+
+**Lizenzen:** Kommt ein Paket neu in die Lock-Dateien, gehört es in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (Tabelle neu erzeugen: `python tools/third_party_notices.py --lock requirements/build-linux-x86_64.txt --table` in einer Umgebung, in die die Lock-Datei installiert ist) – oder, wenn es ein reines Build-Werkzeug ist, in die Liste `BUILD_ONLY` des Skripts. `tests/test_dependencies.py` schlägt sonst fehl.
+
+Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-locks.yml` die Aktualisierung wöchentlich und öffnet bei Änderungen einen Pull Request (Voraussetzung: siehe [Repository-Einstellungen](#repository-einstellungen)). Er besteht aus zwei getrennten Jobs: Der erste führt die Auflösung aus und hat keine Schreibrechte; der zweite hat Schreibrechte, führt aber keinen fremden Code aus und übernimmt ausschließlich die zwei Lock-Dateien – und nur, wenn sie nichts als exakte Versionen mit SHA256-Prüfsummen enthalten. Die CI installiert beide Lock-Dateien auf Linux und Windows und lässt die Tests damit laufen. Der Pull Request wird trotzdem von einem Menschen geprüft und gemergt: Die Automatik schlägt Versionen nur vor. Vor einem Release lohnt sich ein Blick, ob der letzte dieser Pull Requests gemergt ist – das im Build enthaltene yt-dlp ist so alt wie die Lock-Datei (also mindestens eine Woche).
 
 ## Projektstruktur
 
@@ -374,6 +419,7 @@ Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-loc
 | `requirements/` | Lock-Dateien der Release-Builds (exakte Versionen mit Prüfsummen) und `compile.sh`, das sie erzeugt. |
 | `pyproject.toml` | Konfiguration für ruff, pytest und mypy. |
 | `tools/typecheck.py`, `mypy-baseline.txt` | Typprüfung mit mypy und die Liste der bekannten Altbefunde. |
+| `THIRD_PARTY_LICENSES.md`, `tools/third_party_notices.py` | Lizenzen der gebündelten Fremdkomponenten und das Skript, das die Paketliste und die Lizenzdateien aus den installierten Paketen erzeugt. |
 | `tests/`, `conftest.py` | pytest-Tests und ihre gemeinsame Einrichtung. |
 | `docs/` | Bilder für diese README. |
 | `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md` | Lizenztext, Meldeweg für Sicherheitslücken, Hinweise zum Mitwirken. |
@@ -391,4 +437,4 @@ YPlayer steht unter der **GNU General Public License, Version 3 oder später** (
 
 Copyright © 2026 LunaByteGirl
 
-Hintergrund: YPlayer verwendet PyQt6, das selbst unter der GPL v3 steht; die fertigen Builds enthalten außerdem Qt und FFmpeg-Bibliotheken. Wer YPlayer weitergibt oder verändert weitergibt, muss den Quellcode unter derselben Lizenz zugänglich machen.
+Hintergrund: YPlayer verwendet PyQt6, das selbst unter der GPL v3 steht; die fertigen Builds enthalten außerdem Qt (LGPL v3), FFmpeg-Bibliotheken (LGPL v2.1 oder später) und weitere Python-Pakete. Welche das sind und unter welchen Lizenzen sie stehen, führt [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) auf. Wer YPlayer weitergibt oder verändert weitergibt, muss den Quellcode unter derselben Lizenz zugänglich machen.

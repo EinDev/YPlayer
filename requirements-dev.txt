@@ -1,6 +1,8 @@
 -r requirements.txt
-pytest>=8.0
-ruff>=0.6
+# 9.0.3 behebt GHSA-6w46-j5rx-g56g (vorhersagbares Temp-Verzeichnis unter /tmp).
+pytest>=9.0.3
+# Exakt gepinnt: die CI installiert genau diese eine ruff-Zeile (Lint-Job).
+ruff==0.17.8
 # Typprüfung (python tools/typecheck.py). Exakt gepinnt: neue mypy-Versionen
 # finden Neues oder formulieren Meldungen um - dann passt mypy-baseline.txt
 # nicht mehr. Dependabot schlägt Anhebungen vor; die CI zeigt, ob die Baseline

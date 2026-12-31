@@ -148,7 +148,9 @@ brotli==1.2.1 \
     --hash=sha256:fb5df75d1b1c42d997adbb39eac61f2cdb48efa26304a0cb9c0b757c9bc20732 \
     --hash=sha256:fb6a4d400aa531c73a718b337116fad77ba8dc6df34fa615c808bfc55ffb19ca \
     --hash=sha256:ff02e697d947f518e9e99f2b25698045a5ddffa95049c4d95b5a8cf3618d9008
-    # via yt-dlp
+    # via
+    #   -r ../requirements.txt
+    #   yt-dlp
 certifi==2026.11.20 \
     --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f \
     --hash=sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e
@@ -446,7 +448,9 @@ pyqt6-qt6==6.12.1 \
     --hash=sha256:33208952342131e0477a461e31c654b679fa71b2b32af96422587ed0ea3e47ca \
     --hash=sha256:79ffa2afd4d196bd24ea91c798927b047f15a2cda24fdcab5b1b96df2c84d1ef \
     --hash=sha256:d33dbe32aa5bd9d49dba3ca65b1b96875bf9888447ec3b291253725cad5b7cb2
-    # via pyqt6
+    # via
+    #   -r ../requirements.txt
+    #   pyqt6
 pyqt6-sip==13.13.2 \
     --hash=sha256:0dc243ede269ae7786002e98a647a823ae82c64fda0948491696ab1f69ea3d9e \
     --hash=sha256:19466c558247311419a809acba171fe946c55972991c476952039312cc643814 \
@@ -491,6 +495,7 @@ requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0 \
     --hash=sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed
     # via
+    #   -r ../requirements.txt
     #   yt-dlp
     #   ytmusicapi
 setuptools==84.2.1 \
@@ -501,6 +506,7 @@ urllib3==2.8.1 \
     --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435 \
     --hash=sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95
     # via
+    #   -r ../requirements.txt
     #   requests
     #   yt-dlp
 websockets==17.4 \
