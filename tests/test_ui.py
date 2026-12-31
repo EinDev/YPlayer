@@ -197,14 +197,16 @@ def test_sanitize_tracks_drops_invalid_entries(yp):
         {"title": "ohne id"},
         {"id": "", "title": "leere id"},
         {"id": 42, "title": "id ist keine Zeichenkette"},
-        {"id": "nur_id"},
+        {"id": "zu_kurz", "title": "keine Video-ID"},
+        {"id": "../../../etc", "title": "keine Video-ID"},
+        {"id": "nur_id_0001"},
         make_track(1, title="Duplikat"),
-        {"id": "zahlen", "title": 5, "uploader": None, "duration": 200, "thumbnail": ["x"]},
+        {"id": "zahlen_0001", "title": 5, "uploader": None, "duration": 200, "thumbnail": ["x"]},
     ]
     result = yp.YPlayerWindow._sanitize_tracks(data)
-    assert [t["id"] for t in result] == ["vid00000001", "nur_id", "zahlen"]
+    assert [t["id"] for t in result] == ["vid00000001", "nur_id_0001", "zahlen_0001"]
     assert result[1]["title"] == "Unbekannter Titel"
-    assert result[2] == {"id": "zahlen", "title": "5", "uploader": "Unbekannter Interpret", "duration": "200", "thumbnail": ""}
+    assert result[2] == {"id": "zahlen_0001", "title": "5", "uploader": "Unbekannter Interpret", "duration": "3:20", "thumbnail": ""}
     assert yp.YPlayerWindow._sanitize_tracks({"id": "x"}) == []
     assert yp.YPlayerWindow._sanitize_tracks(None) == []
     # Ohne Duplikat-Filter (Suchergebnisse) bleibt die Reihenfolge vollständig
@@ -714,15 +716,17 @@ def test_track_conversion_handles_none_fields(window, no_thumb_pool):
     raw = [
         None,
         {"videoId": None, "title": "nicht abspielbar"},
-        {"videoId": "v1", "title": None, "artists": None, "duration": None, "thumbnails": None},
-        {"videoId": "v2", "title": "Zwei", "artists": [{"name": "A"}, {"name": "B"}], "duration": "2:00",
-         "thumbnails": [{"url": "https://t/1.jpg"}, {"url": "https://t/2.jpg"}]},
+        {"videoId": "kurz", "title": "keine Video-ID"},
+        {"videoId": "video_____1", "title": None, "artists": None, "duration": None, "thumbnails": None},
+        {"videoId": "video_____2", "title": "Zwei", "artists": [{"name": "A"}, {"name": "B"}], "duration": "2:00",
+         "thumbnails": [{"url": "https://i.ytimg.com/1.jpg"}, {"url": "https://i.ytimg.com/2.jpg"}]},
     ]
     window.on_playlist_detail_loaded({"title": "Meine Liste", "tracks": raw})
     assert window.current_playlist_tracks == [
-        {"id": "v1", "title": "Unbekannter Titel", "uploader": "Unbekannt", "duration": "--:--",
-         "thumbnail": "https://i.ytimg.com/vi/v1/hqdefault.jpg"},
-        {"id": "v2", "title": "Zwei", "uploader": "A, B", "duration": "2:00", "thumbnail": "https://t/2.jpg"},
+        {"id": "video_____1", "title": "Unbekannter Titel", "uploader": "Unbekannt", "duration": "--:--",
+         "thumbnail": "https://i.ytimg.com/vi/video_____1/hqdefault.jpg"},
+        {"id": "video_____2", "title": "Zwei", "uploader": "A, B", "duration": "2:00",
+         "thumbnail": "https://i.ytimg.com/2.jpg"},
     ]
     assert window.lbl_pdetail_title.text() == "MEINE LISTE (2 TITEL)"
 
@@ -731,7 +735,7 @@ def test_track_conversion_handles_none_fields(window, no_thumb_pool):
     assert window.lbl_adetail_title.text() == "PLATTE - Band (2 TITEL)"
 
     window.on_liked_songs_loaded(raw)
-    assert [t["id"] for t in window.current_liked_tracks] == ["v1", "v2"]
+    assert [t["id"] for t in window.current_liked_tracks] == ["video_____1", "video_____2"]
     assert window.list_liked.count() == 2
 
 
@@ -762,7 +766,7 @@ def test_stale_playlist_detail_is_ignored(yp, qapp, window, monkeypatch, no_thum
     workers = {}
 
     def factory(yt, pid):
-        data = {"title": pid, "tracks": [{"videoId": f"video_{pid}", "title": pid}]}
+        data = {"title": pid, "tracks": [{"videoId": f"video___{pid}", "title": pid}]}
         workers[pid] = FakeDictWorker(data, gate=gate if pid == "ALT" else None)
         return workers[pid]
 
@@ -774,7 +778,7 @@ def test_stale_playlist_detail_is_ignored(yp, qapp, window, monkeypatch, no_thum
     gate.set()
     finish_workers(qapp, *workers.values())
     assert window.lbl_pdetail_title.text() == "NEU (1 TITEL)"
-    assert window.current_playlist_tracks[0]["id"] == "video_NEU"
+    assert window.current_playlist_tracks[0]["id"] == "video___NEU"
 
 
 def test_view_error_is_shown_but_keeps_session(yp, qapp, window, monkeypatch):

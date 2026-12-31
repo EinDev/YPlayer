@@ -728,12 +728,25 @@ def _quarantine_corrupt_file(filepath, reason):
         log.warning("%s ist beschädigt (%s); Sicherung fehlgeschlagen: %s", filepath.name, reason, log_exc(e))
 
 
+# Größte JSON-Datei, die noch geladen wird. Alle Zustandsdateien sind im Normalfall
+# wenige Kilobyte groß; selbst FAVORITES_MAX Favoriten mit voll ausgeschöpften
+# Feldlängen bleiben darunter (siehe normalize_track). Eine größere Datei ist
+# beschädigt oder untergeschoben und würde nur den Start ausbremsen.
+JSON_MAX_BYTES = 8 * 1024 * 1024
+
+
 def load_json(filepath, default_value):
-    """Lädt JSON; bei fehlender, beschädigter oder typfremder Datei wird default_value geliefert."""
+    """Lädt JSON; bei fehlender, beschädigter, übergroßer oder typfremder Datei wird default_value geliefert."""
     filepath = Path(filepath)
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        with open(filepath, "rb") as f:
+            # Höchstens ein Byte mehr als erlaubt lesen: die Größe wird so an genau der
+            # Datei geprüft, die auch gelesen wird (kein Wettlauf mit einem stat() davor).
+            raw = f.read(JSON_MAX_BYTES + 1)
+        if len(raw) > JSON_MAX_BYTES:
+            _quarantine_corrupt_file(filepath, f"größer als {JSON_MAX_BYTES // (1024 * 1024)} MB")
+            return default_value
+        data = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return default_value
     except ValueError as e:
@@ -2410,6 +2423,102 @@ def _short_error(error, limit=ERROR_MAX_LEN):
     return text
 
 
+# Grenzen für Track-Metadaten. Titel, Interpreten & Co. stammen von YouTube bzw. aus
+# JSON-Dateien im Datenverzeichnis und landen in Labels, in der Warteschlange, bei
+# Discord und wieder in den JSON-Dateien - also nie unbegrenzt und nie mit Steuerzeichen.
+TRACK_TEXT_MAX = 300                    # Titel und Interpret
+TRACK_SHORT_TEXT_MAX = 32               # Laufzeit-Text, Jahr, Titelanzahl
+TRACK_URL_MAX = 1024                    # Thumbnail-Adresse
+TRACK_MAX_SECONDS = 100 * 3600 - 1      # 99:59:59 - längere Angaben sind Unsinn
+ACCOUNT_TEXT_MAX = 100                  # Kontoname / Handle des Google-Kontos
+FAVORITES_MAX = 2000                    # Favoriten (Datei und Liste)
+HISTORY_MAX = 100                       # Hörverlauf
+
+# Steuerzeichen (C0, DEL, C1), Zeilen-/Absatztrenner und einzelne Surrogate (die sich
+# nicht als UTF-8 speichern lassen) werden zu einem Leerzeichen.
+_TEXT_CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
+# Bidi-Einbettungen, -Überschreibungen und -Isolate (U+202A-202E, U+2066-2069) können die
+# Anzeige umkehren ("exe.gpj" statt "jpg.exe") und werden entfernt. Die harmlosen
+# Richtungsmarken (LRM/RLM/ALM) und Joiner bleiben: echte Titel brauchen sie.
+_TEXT_BIDI_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
+_DURATION_TEXT_RE = re.compile(r"[0-9]{1,3}(?::[0-9]{2}){1,2}")
+
+
+def clean_text(value, limit=TRACK_TEXT_MAX, default=""):
+    """Einzeiliger Anzeigetext aus Fremddaten: ohne Steuerzeichen, begrenzt, sonst `default`.
+
+    Zahlen werden zu Text, alles andere (None, Listen, Dicts, bool) ergibt `default`.
+    Gültiges Unicode (Umlaute, CJK, Emoji) bleibt unverändert.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str):
+        return default
+    limit = max(1, int(limit))
+    # Erst grob kürzen: die Arbeit hängt dann nicht mehr von der Eingabelänge ab
+    text = _TEXT_CONTROL_RE.sub(" ", value[:limit * 4 + 64])
+    text = _TEXT_BIDI_RE.sub("", text).strip()
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return text or default
+
+
+def normalize_track(entry):
+    """Bringt einen Titel in das eine Format, das UI, Warteschlange und Dateien benutzen.
+
+    Jede Quelle von Titeln läuft hier durch: Suchergebnisse (yt-dlp), die Bibliothek
+    (ytmusicapi) und favorites.json / history.json. Das Ergebnis enthält nur die
+    bekannten Schlüssel mit geprüften Typen und begrenzten Längen; ohne gültige
+    Video-ID gibt es keinen Titel (None).
+    """
+    if not isinstance(entry, dict):
+        return None
+    track_id = entry.get("id")
+    if not is_valid_track_id(track_id):
+        return None
+    seconds = _as_seconds(entry.get("duration_sec"))
+    duration = entry.get("duration")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        duration = format_duration(_as_seconds(duration))
+    else:
+        duration = clean_text(duration, TRACK_SHORT_TEXT_MAX)
+        if not _DURATION_TEXT_RE.fullmatch(duration):
+            duration = format_duration(seconds)
+    thumbnail = entry.get("thumbnail")
+    if not isinstance(thumbnail, str) or len(thumbnail) > TRACK_URL_MAX:
+        thumbnail = ""
+    track = {
+        "id": track_id,
+        "title": clean_text(entry.get("title"), TRACK_TEXT_MAX, "Unbekannter Titel"),
+        "uploader": clean_text(entry.get("uploader"), TRACK_TEXT_MAX, "Unbekannter Interpret"),
+        "duration": duration,
+        "thumbnail": _normalize_image_url(thumbnail),
+    }
+    if "duration_sec" in entry:
+        track["duration_sec"] = seconds
+    return track
+
+
+def normalize_tracks(data, dedupe=True, limit=None):
+    """Liste bereinigter Titel (siehe normalize_track); höchstens `limit` Einträge."""
+    result: list[dict] = []
+    if not isinstance(data, (list, tuple)):
+        return result
+    seen = set()
+    for entry in data:
+        if limit is not None and len(result) >= limit:
+            break
+        track = normalize_track(entry)
+        if track is None:
+            continue
+        if dedupe:
+            if track["id"] in seen:
+                continue
+            seen.add(track["id"])
+        result.append(track)
+    return result
+
+
 def _text(value, default=""):
     """Gibt value als nicht-leeren String zurück, sonst default."""
     if isinstance(value, str) and value.strip():
@@ -2420,11 +2529,14 @@ def _text(value, default=""):
 
 
 def _as_seconds(value):
+    """Ganze Sekunden zwischen 0 und TRACK_MAX_SECONDS; alles Unbrauchbare (None, NaN, Inf, bool) ergibt 0."""
+    if isinstance(value, bool):
+        return 0
     try:
         seconds = int(value)
     except (TypeError, ValueError, OverflowError):
         return 0
-    return seconds if seconds > 0 else 0
+    return min(seconds, TRACK_MAX_SECONDS) if seconds > 0 else 0
 
 
 def _clean_dict_list(value):
@@ -2437,7 +2549,7 @@ def _clean_dict_list(value):
 def _clean_artists(value):
     artists = []
     for artist in _clean_dict_list(value):
-        name = _text(artist.get("name"))
+        name = clean_text(artist.get("name"))
         if not name:
             continue
         artist["name"] = name
@@ -2470,10 +2582,10 @@ def _clean_ytm_track(track):
         return None
     clean = dict(track)
     clean["videoId"] = video_id
-    clean["title"] = _text(track.get("title"), "Unbekannter Titel")
+    clean["title"] = clean_text(track.get("title"), default="Unbekannter Titel")
     clean["artists"] = _clean_artists(track.get("artists"))
     clean["thumbnails"] = _clean_thumbnails(track.get("thumbnails"))
-    duration = _text(track.get("duration"))
+    duration = clean_text(track.get("duration"), TRACK_SHORT_TEXT_MAX)
     if not duration:
         seconds = _as_seconds(track.get("duration_seconds"))
         duration = format_duration(seconds) if seconds else ""
@@ -2504,14 +2616,14 @@ def _clean_ytm_collection(items, id_key, default_title):
             continue
         seen.add(item_id)
         clean = dict(item)
-        clean["title"] = _text(item.get("title"), default_title)
+        clean["title"] = clean_text(item.get("title"), default=default_title)
         clean["thumbnails"] = _clean_thumbnails(item.get("thumbnails"))
         if "artists" in item:
             clean["artists"] = _clean_artists(item.get("artists"))
         if "year" in item:
-            clean["year"] = _text(item.get("year"))
+            clean["year"] = clean_text(item.get("year"), TRACK_SHORT_TEXT_MAX)
         if "count" in item:
-            clean["count"] = _text(item.get("count"))
+            clean["count"] = clean_text(item.get("count"), TRACK_SHORT_TEXT_MAX)
         result.append(clean)
     return result
 
@@ -2521,7 +2633,7 @@ def _clean_ytm_detail(data, default_title):
     if not isinstance(data, dict):
         raise ValueError("Unerwartete Antwort von YouTube Music")
     clean = dict(data)
-    clean["title"] = _text(data.get("title"), default_title)
+    clean["title"] = clean_text(data.get("title"), default=default_title)
     clean["artists"] = _clean_artists(data.get("artists"))
     clean["tracks"] = _clean_ytm_tracks(data.get("tracks"))
     return clean
@@ -2837,14 +2949,14 @@ class SearchWorker(_WorkerThread):
         thumb = _normalize_image_url(entry.get("thumbnail"))
         if not thumb:
             thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-        return {
+        return normalize_track({
             "id": video_id,
-            "title": _text(entry.get("title"), "Unbekannter Titel"),
-            "uploader": _text(entry.get("uploader")) or _text(entry.get("channel")) or "Unbekannter Interpret",
+            "title": entry.get("title"),
+            "uploader": clean_text(entry.get("uploader")) or entry.get("channel"),
             "duration": format_duration(dur),
             "duration_sec": dur,
             "thumbnail": thumb
-        }
+        })
 
     def _search(self):
         if not self.query:
@@ -2921,6 +3033,11 @@ class GoogleLoginWorker(_WorkerThread):
             self.finished.emit(False, _text(err, "Anmeldung fehlgeschlagen"))
 
 
+def _clean_account_value(key, value):
+    """Textfeld der Google-Kontodaten: Name und Handle kurz, alles andere (Adressen) begrenzt."""
+    return clean_text(value, ACCOUNT_TEXT_MAX if key in ("accountName", "channelHandle") else TRACK_URL_MAX)
+
+
 class GoogleAccountWorker(_WorkerThread):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
@@ -2952,7 +3069,9 @@ class GoogleAccountWorker(_WorkerThread):
         for key, value in raw.items():
             if not isinstance(key, str) or key == "avatar_path":
                 continue
-            if value is None or isinstance(value, (str, int, float, bool)):
+            if isinstance(value, str):
+                info[key] = _clean_account_value(key, value)
+            elif value is None or isinstance(value, (int, float, bool)):
                 info[key] = value
         try:
             avatar_path = self._load_avatar(info)
@@ -4467,8 +4586,8 @@ class YPlayerWindow(QMainWindow):
         # State
         self.queue = []
         self.current_index = -1
-        self.favorites = self._sanitize_tracks(load_json(FAVORITES_FILE, []))
-        self.history = self._sanitize_tracks(load_json(HISTORY_FILE, []))[:100]
+        self.favorites = normalize_tracks(load_json(FAVORITES_FILE, []), limit=FAVORITES_MAX)
+        self.history = normalize_tracks(load_json(HISTORY_FILE, []), limit=HISTORY_MAX)
         self.repeat_mode = "off"
         self.is_shuffle = False
         self.is_seeking = False
@@ -4544,43 +4663,25 @@ class YPlayerWindow(QMainWindow):
 
     @staticmethod
     def _sanitize_tracks(data, dedupe=True):
-        """Bereinigt Track-Listen aus Dateien/Netzwerk: nur Dicts mit gültiger ID bleiben."""
-        if not isinstance(data, list):
-            return []
-        result = []
-        seen = set()
-        for entry in data:
-            if not isinstance(entry, dict):
-                continue
-            t_id = entry.get("id")
-            if not isinstance(t_id, str) or not t_id.strip():
-                continue
-            if dedupe:
-                if t_id in seen:
-                    continue
-                seen.add(t_id)
-            track = dict(entry)
-            for key, default in (("title", "Unbekannter Titel"), ("uploader", "Unbekannter Interpret"), ("duration", "--:--")):
-                value = track.get(key)
-                if isinstance(value, str) and value:
-                    continue
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    track[key] = str(value)
-                else:
-                    track[key] = default
-            if not isinstance(track.get("thumbnail"), str):
-                track["thumbnail"] = ""
-            result.append(track)
-        return result
+        """Bereinigt Track-Listen aus Dateien/Netzwerk (siehe normalize_track)."""
+        return normalize_tracks(data, dedupe=dedupe)
 
     @staticmethod
     def _sanitize_google_account(data):
         """google_account.json kann beschädigt/manipuliert sein: nur ein Dict mit sicherem Avatar-Pfad."""
         if not isinstance(data, dict):
             return None
-        info = dict(data)
-        if "avatar_path" in info and _safe_google_avatar_path(info.get("avatar_path")) is None:
-            del info["avatar_path"]
+        info = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or len(key) > ACCOUNT_TEXT_MAX:
+                continue
+            if key == "avatar_path":
+                if _safe_google_avatar_path(value) is not None:
+                    info[key] = value
+            elif isinstance(value, str):
+                info[key] = _clean_account_value(key, value)
+            elif value is None or isinstance(value, (int, float, bool)):
+                info[key] = value
         return info
 
     @staticmethod
@@ -6545,13 +6646,15 @@ class YPlayerWindow(QMainWindow):
             video_id = t.get("videoId")
             if not isinstance(video_id, str) or not video_id:
                 continue
-            tracks.append({
+            track = normalize_track({
                 "id": video_id,
-                "title": self._ytm_text(t.get("title"), "Unbekannter Titel"),
+                "title": t.get("title"),
                 "uploader": self._ytm_artist_names(t) or fallback_artist,
-                "duration": self._ytm_text(t.get("duration"), "--:--"),
+                "duration": t.get("duration"),
                 "thumbnail": self._ytm_thumb_url(t) or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
             })
+            if track is not None:
+                tracks.append(track)
         return tracks
 
     def _clear_list(self, list_widget):
@@ -7535,6 +7638,9 @@ class YPlayerWindow(QMainWindow):
         existing = [f for f in self.favorites if f.get("id") == track_id]
         if existing:
             self.favorites = [f for f in self.favorites if f.get("id") != track_id]
+        elif len(self.favorites) >= FAVORITES_MAX:
+            self.lbl_stream_status.setText(f"FEHLER: Favoritenliste ist voll (max. {FAVORITES_MAX})")
+            return
         else:
             self.favorites.insert(0, track)
         self._note_save_result(save_json(FAVORITES_FILE, self.favorites), "Favoriten")
@@ -7577,7 +7683,7 @@ class YPlayerWindow(QMainWindow):
             return
         self.history = [h for h in self.history if isinstance(h, dict) and h.get("id") != track_id]
         self.history.insert(0, track)
-        self.history = self.history[:100]
+        self.history = self.history[:HISTORY_MAX]
         self._note_save_result(save_json(HISTORY_FILE, self.history), "Verlauf")
         if self.content_stack.currentIndex() == PAGE_HOME:
             self.refresh_home_recent()
