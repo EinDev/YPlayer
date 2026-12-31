@@ -284,6 +284,7 @@ Nach einem Programmfehler in der Oberfläche läuft YPlayer nach Möglichkeit we
     venv\Scripts\python.exe -m pip install -U "yt-dlp[default,deno]"
     ```
   - *Fertige Builds:* `deno` systemweit installieren (<https://docs.deno.com/runtime/getting_started/installation/>), sodass es über `PATH` gefunden wird, und YPlayer neu starten.
+  - *Hinweis (Windows):* yt-dlp sucht `deno`, `ffmpeg` und `ffprobe` zuerst im Programmordner und im **aktuellen Arbeitsverzeichnis**, erst danach in `PATH`. YPlayer deshalb nicht aus einem Ordner heraus starten, in dem fremde Dateien liegen können (z. B. „Downloads“) – eine dort abgelegte `deno.exe` oder `ffmpeg.exe` würde ausgeführt. Die Verknüpfungen des Installers und `YPlayer.bat` starten im Programmordner.
 - **„Livestreams können nicht abgespielt werden“ oder ein Titel wird abgelehnt:** YPlayer lädt Titel vollständig herunter und lehnt deshalb Livestreams, geplante Premieren sowie Titel über 4 Stunden oder 500 MB ab. Auch Titel ohne gültige YouTube-ID (z. B. eigene Uploads in YouTube Music) werden übersprungen.
 - **Wiedergabe springt weiter oder stoppt mit „FEHLER“:** Nach einem Fehler springt YPlayer automatisch zum nächsten Titel; nach drei Fehlern in Folge (z. B. ohne Internet) hält die Wiedergabe an.
 - **`YPlayer benötigt Python 3.11 oder neuer`:** Das verwendete Python ist zu alt. Neueres Python installieren und unter Linux `./install.sh` erneut ausführen; unter Windows baut `YPlayer.bat` die Umgebung beim nächsten Start selbst neu auf.
@@ -382,6 +383,19 @@ YPLAYER_LOCK_COOLDOWN="0 days" requirements/compile.sh --upgrade-package yt-dlp
 
 Dependabot (`.github/dependabot.yml`) wartet für `requirements.txt`, `requirements-dev.txt` und die Actions ebenfalls 7 Tage; die Lock-Dateien in `requirements/` fasst es nicht an.
 
+**Untergrenzen in `requirements.txt`:** Jede hat einen im Kommentar genannten Grund – entweder nutzt YPlayer eine Funktion erst ab dieser Version, oder ältere Versionen haben eine bekannte Schwachstelle in Code, den YPlayer erreicht. Deshalb stehen dort auch drei indirekte Abhängigkeiten (`brotli`, `urllib3`, `requests`) und `PyQt6-Qt6`: `pip install --upgrade -r requirements.txt` hebt indirekte Pakete in einer vorhandenen Umgebung sonst nicht an.
+
+**Bekannte Schwachstellen prüfen** (mit [pip-audit](https://pypi.org/project/pip-audit/), liest die Lock-Dateien, installiert nichts):
+
+```bash
+pip-audit --require-hashes --disable-pip -r requirements/build-linux-x86_64.txt
+pip-audit --require-hashes --disable-pip -r requirements/build-windows-x64.txt
+```
+
+Nicht erfasst sind dabei die Bibliotheken *innerhalb* der Wheels – Qt und FFmpeg in `PyQt6-Qt6`, OpenSSL in `cryptography`. Für sie gibt es keine Einträge in den Python-Schwachstellendatenbanken; hier hilft nur, `PyQt6-Qt6` aktuell zu halten (das erledigt die wöchentliche Aktualisierung der Lock-Dateien).
+
+**Lizenzen:** Kommt ein Paket neu in die Lock-Dateien, gehört es in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (Tabelle neu erzeugen: `python tools/third_party_notices.py --lock requirements/build-linux-x86_64.txt --table` in einer Umgebung, in die die Lock-Datei installiert ist) – oder, wenn es ein reines Build-Werkzeug ist, in die Liste `BUILD_ONLY` des Skripts. `tests/test_dependencies.py` schlägt sonst fehl.
+
 Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-locks.yml` die Aktualisierung wöchentlich und öffnet bei Änderungen einen Pull Request (Voraussetzung: siehe [Repository-Einstellungen](#repository-einstellungen)). Er besteht aus zwei getrennten Jobs: Der erste führt die Auflösung aus und hat keine Schreibrechte; der zweite hat Schreibrechte, führt aber keinen fremden Code aus und übernimmt ausschließlich die zwei Lock-Dateien – und nur, wenn sie nichts als exakte Versionen mit SHA256-Prüfsummen enthalten. Die CI installiert beide Lock-Dateien auf Linux und Windows und lässt die Tests damit laufen. Der Pull Request wird trotzdem von einem Menschen geprüft und gemergt: Die Automatik schlägt Versionen nur vor. Vor einem Release lohnt sich ein Blick, ob der letzte dieser Pull Requests gemergt ist – das im Build enthaltene yt-dlp ist so alt wie die Lock-Datei (also mindestens eine Woche).
 
 ## Projektstruktur
@@ -403,6 +417,7 @@ Damit die gepinnten Versionen nicht veralten, erledigt der Workflow `refresh-loc
 | `requirements/` | Lock-Dateien der Release-Builds (exakte Versionen mit Prüfsummen) und `compile.sh`, das sie erzeugt. |
 | `pyproject.toml` | Konfiguration für ruff, pytest und mypy. |
 | `tools/typecheck.py`, `mypy-baseline.txt` | Typprüfung mit mypy und die Liste der bekannten Altbefunde. |
+| `THIRD_PARTY_LICENSES.md`, `tools/third_party_notices.py` | Lizenzen der gebündelten Fremdkomponenten und das Skript, das die Paketliste und die Lizenzdateien aus den installierten Paketen erzeugt. |
 | `tests/`, `conftest.py` | pytest-Tests und ihre gemeinsame Einrichtung. |
 | `docs/` | Bilder für diese README. |
 | `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md` | Lizenztext, Meldeweg für Sicherheitslücken, Hinweise zum Mitwirken. |
@@ -420,4 +435,4 @@ YPlayer steht unter der **GNU General Public License, Version 3 oder später** (
 
 Copyright © 2026 LunaByteGirl
 
-Hintergrund: YPlayer verwendet PyQt6, das selbst unter der GPL v3 steht; die fertigen Builds enthalten außerdem Qt und FFmpeg-Bibliotheken. Wer YPlayer weitergibt oder verändert weitergibt, muss den Quellcode unter derselben Lizenz zugänglich machen.
+Hintergrund: YPlayer verwendet PyQt6, das selbst unter der GPL v3 steht; die fertigen Builds enthalten außerdem Qt (LGPL v3), FFmpeg-Bibliotheken (LGPL v2.1 oder später) und weitere Python-Pakete. Welche das sind und unter welchen Lizenzen sie stehen, führt [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) auf. Wer YPlayer weitergibt oder verändert weitergibt, muss den Quellcode unter derselben Lizenz zugänglich machen.
