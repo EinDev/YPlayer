@@ -3,6 +3,15 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
+
+# Test- und Lint-Artefakte
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 
 # Caches and runtime storage
 .cache/
@@ -33,6 +42,8 @@ build/
 dist/
 *.spec
 *.AppImage
+AppDir/
+squashfs-root/
 *.exe
 *.zip
 YPlayer-Windows-Builds/
