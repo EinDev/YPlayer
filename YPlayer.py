@@ -2222,7 +2222,11 @@ DISCORD_OP_PING = 3
 DISCORD_OP_PONG = 4
 
 DISCORD_IPC_TIMEOUT = 3.0               # Sekunden pro Anfrage/Antwort
-DISCORD_IPC_POLL_INTERVAL = 0.25        # Abbruch-Prüfintervall beim Lesen
+DISCORD_IPC_POLL_INTERVAL = 0.05        # Abbruch-Prüfintervall beim Lesen/Schreiben
+# Frist für das Löschen der Aktivität beim Beenden. Antwortet Discord nicht sofort,
+# wird darauf verzichtet: Mit dem Schließen der Verbindung entfernt Discord die
+# Aktivität ohnehin, und das Beenden der App darf nicht an Discord hängen.
+DISCORD_IPC_EXIT_TIMEOUT = 0.25
 DISCORD_IPC_MAX_PAYLOAD = 1024 * 1024   # Obergrenze für eine Frame-Payload (Bytes)
 
 DISCORD_TEXT_MIN = 2
@@ -2560,14 +2564,19 @@ class _WinPipe:
             raise DiscordIPCError("Discord-Pipe wurde geschlossen.")
         return self._handle
 
-    def _finish(self, ov, err):
-        """Wartet (mit Frist) auf eine überlappte Operation; liefert (Bytes, Fehlercode)."""
+    def _finish(self, ov, err, timeout=None, cancellable=True):
+        """Wartet (mit Frist) auf eine überlappte Operation; liefert (Bytes, Fehlercode).
+
+        Abbruch und Fristablauf beenden die Operation über CancelIoEx (ov.cancel());
+        das Abbruch-Ereignis wird alle DISCORD_IPC_POLL_INTERVAL Sekunden geprüft.
+        Mit cancellable=False zählt nur die Frist (Abschiedsnachricht beim Beenden).
+        """
         try:
             if err == _WIN_ERROR_IO_PENDING:
-                deadline = time.monotonic() + self.timeout
+                deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
                 while True:
                     remaining = deadline - time.monotonic()
-                    cancelled = self._cancel_event is not None and self._cancel_event.is_set()
+                    cancelled = cancellable and self._cancel_event is not None and self._cancel_event.is_set()
                     if cancelled or remaining <= 0:
                         ov.cancel()
                         break
@@ -2595,9 +2604,9 @@ class _WinPipe:
         data = ov.getbuffer() or b""
         return bytes(data[:transferred])
 
-    def write(self, data):
+    def write(self, data, timeout=None, cancellable=True):
         ov, err = self._api.WriteFile(self._require_handle(), bytes(data), overlapped=True)
-        transferred, err = self._finish(ov, err)
+        transferred, err = self._finish(ov, err, timeout=timeout, cancellable=cancellable)
         if err == _WIN_ERROR_OPERATION_ABORTED:
             raise DiscordIPCError("Zeitüberschreitung beim Schreiben auf die Discord-Pipe.")
         return transferred
@@ -2757,23 +2766,36 @@ class DiscordIPCConnection:
             buf += chunk
         return bytes(buf)
 
-    def sendall(self, data):
-        if self.is_win:
-            # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
-            # begrenzt diese Frist die Summe aller Teil-Schreibvorgänge.
-            deadline = time.monotonic() + self.timeout
-            view = memoryview(data)
-            while len(view):
+    def sendall(self, data, timeout=None, cancellable=True):
+        """Schreibt alle Bytes; bricht bei Fristablauf oder gesetztem Abbruch-Ereignis ab.
+
+        Liest die Gegenstelle nicht (voller Puffer), blockiert der Aufruf höchstens
+        DISCORD_IPC_POLL_INTERVAL Sekunden am Stück, bevor Abbruch und Frist erneut
+        geprüft werden. cancellable=False ignoriert das Abbruch-Ereignis – nur für
+        die kurze Abschiedsnachricht beim Beenden, die ihre eigene knappe Frist hat.
+        """
+        timeout = self.timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        view = memoryview(data)
+        while len(view):
+            if cancellable:
                 self._check_cancelled()
-                if time.monotonic() > deadline:
-                    raise DiscordIPCError("Zeitüberschreitung beim Schreiben auf die Discord-Pipe.")
-                written = self.handle.write(view)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscordIPCError("Zeitüberschreitung beim Schreiben an Discord.")
+            if self.is_win:
+                # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
+                # begrenzt die Schleife die Summe aller Teil-Schreibvorgänge.
+                written = self.handle.write(view, timeout=remaining, cancellable=cancellable)
                 if not written:
                     raise DiscordIPCError("Schreiben auf die Discord-Pipe fehlgeschlagen.")
-                view = view[written:]
-        else:
-            self.sock.settimeout(self.timeout)
-            self.sock.sendall(data)
+            else:
+                self.sock.settimeout(max(min(remaining, DISCORD_IPC_POLL_INTERVAL), 0.001))
+                try:
+                    written = self.sock.send(view)
+                except socket.timeout:
+                    continue
+            view = view[written:]
 
     def recv(self, size):
         """Liest bis zu `size` Bytes (mit Timeout)."""
@@ -2811,9 +2833,9 @@ class DiscordIPCConnection:
             self.sock.settimeout(self.timeout)
 
     # --- Frames -------------------------------------------------------------
-    def send_frame(self, opcode, payload):
+    def send_frame(self, opcode, payload, timeout=None, cancellable=True):
         data = json.dumps(payload).encode("utf-8")
-        self.sendall(struct.pack("<II", opcode, len(data)) + data)
+        self.sendall(struct.pack("<II", opcode, len(data)) + data, timeout=timeout, cancellable=cancellable)
 
     def recv_frame(self, timeout=None):
         """Liest genau einen Frame und liefert (Opcode, dict)."""
@@ -3285,9 +3307,12 @@ class DiscordRPCWorker(QThread):
                 self._wake_event.wait(timeout=4.0)
                 self._wake_event.clear()
         finally:
-            # Sauberes Ende: Aktivität löschen (ohne auf Antwort zu warten) und Socket schließen
+            # Sauberes Ende: Aktivität löschen und Socket schließen. Die Nachricht ist
+            # ein Versuch mit knapper Frist und ohne Warten auf die Antwort; nimmt ein
+            # hängendes Discord sie nicht sofort an, entfällt sie (das Schließen der
+            # Verbindung entfernt die Aktivität ebenfalls).
             if self.is_connected:
-                self._set_activity(None, wait_reply=False)
+                self._set_activity(None, wait_reply=False, timeout=DISCORD_IPC_EXIT_TIMEOUT, cancellable=False)
             self._disconnect()
 
     def _find_and_connect(self):
@@ -3329,7 +3354,7 @@ class DiscordRPCWorker(QThread):
         except Exception:
             return False
 
-    def _set_activity(self, activity, wait_reply=True):
+    def _set_activity(self, activity, wait_reply=True, timeout=None, cancellable=True):
         if not self.sock or not self.is_connected:
             return False
         try:
@@ -3342,7 +3367,7 @@ class DiscordRPCWorker(QThread):
                 },
                 "nonce": nonce
             }
-            self.sock.send_frame(DISCORD_OP_FRAME, req)
+            self.sock.send_frame(DISCORD_OP_FRAME, req, timeout=timeout, cancellable=cancellable)
             if wait_reply:
                 resp = self.sock.read_response(nonce=nonce)
                 if resp.get("evt") == "ERROR":

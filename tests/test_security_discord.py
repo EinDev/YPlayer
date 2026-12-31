@@ -493,6 +493,42 @@ def test_win_pipe_cancel_event_interrupts_blocked_write(yp):
     assert api.overlapped[0].cancelled
 
 
+def test_win_pipe_cancel_is_noticed_quickly(yp):
+    # Das Abbruch-Ereignis wird in kurzen Abständen geprüft: kein Warten bis zur Frist.
+    api = FakeWinApi(read_hangs=True)
+    cancel = threading.Event()
+    pipe = open_pipe(yp, api, timeout=30.0, cancel_event=cancel)
+    threading.Timer(0.1, cancel.set).start()
+    start = time.monotonic()
+    with pytest.raises(yp.DiscordIPCError):
+        pipe.read(8)
+    assert time.monotonic() - start < 0.6
+    assert api.overlapped[0].cancelled
+    assert max(api.waits) <= yp.DISCORD_IPC_POLL_INTERVAL * 1000
+
+
+def test_win_pipe_uncancellable_write_uses_only_its_short_deadline(yp):
+    # Abschiedsnachricht beim Beenden: Abbruch ist bereits gesetzt, es zählt die Frist.
+    cancel = threading.Event()
+    cancel.set()
+
+    api = FakeWinApi()
+    conn = pipe_conn(yp, open_pipe(yp, api, cancel_event=cancel), cancel_event=cancel)
+    with pytest.raises(yp.DiscordIPCError):
+        conn.send_frame(1, {"x": 1})
+    assert bytes(api.written) == b""
+    conn.send_frame(1, {"bye": True}, timeout=0.2, cancellable=False)
+    assert bytes(api.written) == frame(1, {"bye": True})
+
+    api = FakeWinApi(write_hangs=True)
+    conn = pipe_conn(yp, open_pipe(yp, api, timeout=30.0, cancel_event=cancel), timeout=30.0, cancel_event=cancel)
+    start = time.monotonic()
+    with pytest.raises(yp.DiscordIPCError):
+        conn.send_frame(1, {"bye": True}, timeout=0.15, cancellable=False)
+    assert 0.1 < time.monotonic() - start < 1.0
+    assert api.overlapped[0].cancelled and api.overlapped[0].result_calls == [True]
+
+
 def test_win_pipe_use_after_close_raises(yp):
     api = FakeWinApi()
     pipe = open_pipe(yp, api)
