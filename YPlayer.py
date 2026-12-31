@@ -95,16 +95,17 @@ import struct
 import uuid
 import threading
 import subprocess
+import urllib.error
 import urllib.request
 import urllib.parse
 from pathlib import Path
 
 # PyQt6 & QtSvg Imports
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, QUrl, QSize, QRunnable, QThreadPool, QByteArray, QTimer
+    Qt, QThread, pyqtSignal, QUrl, QSize, QRunnable, QThreadPool, QByteArray, QTimer, QBuffer, QIODevice
 )
 from PyQt6.QtGui import (
-    QPixmap, QImage, QFont, QKeySequence, QShortcut, QIcon, QPainter, QPainterPath
+    QPixmap, QImage, QImageReader, QFont, QKeySequence, QShortcut, QIcon, QPainter, QPainterPath
 )
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
@@ -641,6 +642,10 @@ def build_ytmusic_from_saved():
 
 # YouTube-Video-IDs bestehen aus genau 11 Zeichen dieses Zeichensatzes.
 TRACK_ID_RE = re.compile(r'[A-Za-z0-9_-]{11}')
+# Grenzen für einen einzelnen Audio-Download: Livestreams / 24h-Radios würden sonst
+# aufzeichnen, bis die Festplatte voll ist (auch unbemerkt über das Vorladen).
+AUDIO_MAX_DURATION_SECONDS = 4 * 60 * 60
+AUDIO_MAX_FILE_BYTES = 500 * 1024 * 1024
 # Mindestgröße, ab der eine Cache-Datei als vollständig gilt
 MIN_CACHED_AUDIO_BYTES = 100 * 1024
 # Endungen unfertiger/temporärer yt-dlp-Dateien (z.B. <id>.webm.part, <id>.webm.ytdl)
@@ -660,6 +665,42 @@ _ORPHANED_THREADS = set()
 
 class DownloadCancelled(Exception):
     """Wird ausgelöst, wenn ein Download kooperativ abgebrochen wurde."""
+
+
+class DownloadRejected(Exception):
+    """Der Titel wird bewusst nicht geladen (Livestream, zu lang, zu groß)."""
+
+
+def audio_reject_reason(info):
+    """Grund (deutsch), warum ein Titel nicht geladen wird; None, wenn er in Ordnung ist."""
+    if not isinstance(info, dict):
+        return None
+    live_status = info.get("live_status")
+    if info.get("is_live") or live_status == "is_live":
+        return "Livestreams können nicht abgespielt werden"
+    if live_status == "is_upcoming":
+        return "Dieser Stream hat noch nicht begonnen"
+    duration = info.get("duration")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool) \
+            and duration > AUDIO_MAX_DURATION_SECONDS:
+        return f"Titel ist zu lang (mehr als {AUDIO_MAX_DURATION_SECONDS // 3600} Stunden)"
+    return None
+
+
+def _remove_partial_audio(track_id):
+    """Entfernt alle (unfertigen) Cache-Dateien eines Titels, z.B. "<id>.webm.part"."""
+    if not is_valid_track_id(track_id):
+        return
+    try:
+        leftovers = list(CACHE_AUDIO.glob(f"{track_id}.*"))
+    except OSError:
+        return
+    for path in leftovers:
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
 
 
 def is_valid_track_id(track_id):
@@ -740,12 +781,33 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
         if cached:
             return cached
 
-        def progress_hook(_status):
+        too_large = f"Titel ist zu groß (mehr als {AUDIO_MAX_FILE_BYTES // (1024 * 1024)} MB)"
+        rejected = []
+
+        def progress_hook(status):
             if cancelled():
                 raise DownloadCancelled()
+            # "max_filesize" greift nur, wenn der Server die Größe vorab nennt (nicht bei
+            # HLS/Fragmenten) -> zusätzlich die tatsächlich geladenen Bytes begrenzen.
+            if isinstance(status, dict):
+                for key in ("downloaded_bytes", "total_bytes"):
+                    value = status.get(key)
+                    if isinstance(value, (int, float)) and value > AUDIO_MAX_FILE_BYTES:
+                        raise DownloadRejected(too_large)
+
+        def match_filter(info, *, incomplete=False):
+            # Rückgabe eines Textes = yt-dlp überspringt den Titel (ohne Ausnahme)
+            reason = audio_reject_reason(info)
+            if reason:
+                rejected.append(reason)
+            return reason
 
         ydl_opts = {
+            # "/best" bleibt als Rückfall für die seltenen Einträge ohne reine Audiospur;
+            # die Größe ist in jedem Fall durch AUDIO_MAX_FILE_BYTES gedeckelt.
             "format": "bestaudio/best",
+            "match_filter": match_filter,
+            "max_filesize": AUDIO_MAX_FILE_BYTES,
             "outtmpl": str(CACHE_AUDIO / f"{track_id}.%(ext)s"),
             "quiet": True,
             "no_warnings": True,
@@ -755,29 +817,43 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
             "fragment_retries": 3,
             "progress_hooks": [progress_hook],
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([f"https://www.youtube.com/watch?v={track_id}"])
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([f"https://www.youtube.com/watch?v={track_id}"])
+        except DownloadRejected:
+            # Zu groß: die angefangene Datei darf nicht liegen bleiben
+            _remove_partial_audio(track_id)
+            raise
+        # Ein vom Filter abgelehnter Titel löst in yt-dlp keine Ausnahme aus:
+        # download() kehrt normal zurück und es existiert schlicht keine Datei.
+        if rejected:
+            _remove_partial_audio(track_id)
+            raise DownloadRejected(rejected[0])
         # yt-dlp benennt erst nach vollständigem Download von ".part" um,
         # daher gilt hier auch eine sehr kleine Datei als vollständig.
-        return get_cached_audio_path(track_id, min_size=1)
+        path = get_cached_audio_path(track_id, min_size=1)
+        if path:
+            try:
+                if os.path.getsize(path) > AUDIO_MAX_FILE_BYTES:
+                    _remove_partial_audio(track_id)
+                    raise DownloadRejected(too_large)
+            except OSError:
+                pass
+        return path
     finally:
         with _INFLIGHT_LOCK:
             _INFLIGHT_DOWNLOADS.pop(track_id, None)
         done_event.set()
 
 
-def prune_audio_cache(max_bytes=None, protected_ids=()):
-    """Löscht die am längsten nicht gespielten Cache-Dateien, bis das Limit eingehalten ist."""
-    if max_bytes is None:
-        max_bytes = AUDIO_CACHE_MAX_BYTES
+def _prune_cache_dir(directory, max_bytes, is_protected=None):
+    """Löscht die ältesten Dateien (mtime) eines Cache-Ordners, bis max_bytes eingehalten ist."""
     if not max_bytes or max_bytes <= 0:
         return []
-
-    protected = {p for p in protected_ids if p}
     entries = []
     total = 0
     try:
-        candidates = list(CACHE_AUDIO.iterdir())
+        candidates = list(directory.iterdir())
     except OSError:
         return []
     for path in candidates:
@@ -794,9 +870,7 @@ def prune_audio_cache(max_bytes=None, protected_ids=()):
     for _mtime, size, path in sorted(entries, key=lambda e: e[0]):
         if total <= max_bytes:
             break
-        owner_id = path.name.split(".", 1)[0]
-        # Niemals den laufenden Titel oder gerade ladende Dateien löschen
-        if owner_id in protected or is_download_in_flight(owner_id):
+        if is_protected is not None and is_protected(path):
             continue
         try:
             path.unlink()
@@ -805,6 +879,30 @@ def prune_audio_cache(max_bytes=None, protected_ids=()):
         total -= size
         removed.append(str(path))
     return removed
+
+
+def prune_audio_cache(max_bytes=None, protected_ids=()):
+    """Löscht die am längsten nicht gespielten Cache-Dateien, bis das Limit eingehalten ist."""
+    if max_bytes is None:
+        max_bytes = AUDIO_CACHE_MAX_BYTES
+    protected = {p for p in protected_ids if p}
+
+    def is_protected(path):
+        owner_id = path.name.split(".", 1)[0]
+        # Niemals den laufenden Titel oder gerade ladende Dateien löschen
+        return owner_id in protected or is_download_in_flight(owner_id)
+
+    return _prune_cache_dir(CACHE_AUDIO, max_bytes, is_protected)
+
+
+def prune_thumb_cache(max_bytes=None):
+    """Begrenzt den Thumbnail-Cache; Profilbilder (Google/Discord) bleiben erhalten."""
+    if max_bytes is None:
+        max_bytes = THUMB_CACHE_MAX_BYTES
+    return _prune_cache_dir(
+        CACHE_THUMBS, max_bytes,
+        lambda path: path.name.startswith(("google_avatar_", "discord_avatar_")),
+    )
 
 
 class AudioDownloadWorker(QThread):
@@ -873,6 +971,14 @@ class CachePruneWorker(QRunnable):
             pass
 
 
+class ThumbCachePruneWorker(QRunnable):
+    def run(self):
+        try:
+            prune_thumb_cache()
+        except Exception:
+            pass
+
+
 # -----------------------------------------------------------------------------
 # Weitere Asynchrone Worker
 # -----------------------------------------------------------------------------
@@ -881,10 +987,21 @@ SEARCH_MAX_RESULTS = 50                 # Obergrenze für ytsearchN
 SEARCH_SOCKET_TIMEOUT = 15              # Sekunden pro Netzwerkzugriff von yt-dlp
 LIBRARY_TRACK_LIMIT = 5000              # Playlists / Lieblingslieder (vorher still bei 200 abgeschnitten)
 IMAGE_MAX_BYTES = 5 * 1024 * 1024       # Thumbnails & Avatare: maximal 5 MB
+IMAGE_MAX_DIMENSION = 4096              # Größte akzeptierte Kantenlänge (maxres-Thumbnail: 1280x720)
+IMAGE_ALLOC_LIMIT_MB = 128              # Obergrenze je dekodiertem Bild (4096x4096 RGBA = 64 MB)
+IMAGE_FORMATS = frozenset({"jpeg", "jpg", "png", "webp", "gif"})   # ausdrücklich kein SVG
+IMAGE_FETCH_DEADLINE = 15.0             # Sekunden für den gesamten Abruf eines Bildes
+IMAGE_READ_CHUNK = 64 * 1024
+IMAGE_MAX_REDIRECTS = 3
+# Bilder werden nur von diesen Hosts (exakt oder als Subdomain) und nur über https geladen
+IMAGE_HOST_SUFFIXES = ("ytimg.com", "ggpht.com", "googleusercontent.com", "youtube.com", "gstatic.com")
+THUMB_CACHE_MAX_BYTES = 200 * 1024 * 1024   # Obergrenze des Thumbnail-Caches auf der Platte
+THUMB_PRUNE_INTERVAL = 600              # Sekunden zwischen zwei Bereinigungen des Thumbnail-Caches
 ERROR_MAX_LEN = 200
 
 _YOUTUBE_HOSTS = {"youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be"}
-_VIDEO_ID_RE = re.compile(r"[0-9A-Za-z_-]{11}")
+# Ein einziger Prüfausdruck für Video-IDs (Alias, damit die Prüfungen nicht auseinanderlaufen)
+_VIDEO_ID_RE = TRACK_ID_RE
 
 # Die YTMusic-Instanz (und ihre requests.Session) wird von mehreren Worker-Threads
 # gleichzeitig benutzt. requests.Session ist nicht garantiert thread-sicher, daher
@@ -959,10 +1076,14 @@ def _clean_ytm_track(track):
         return None
     video_id = track.get("videoId")
     # Nicht verfügbare Titel, Podcast-Episoden und lokale Uploads haben keine videoId
-    if not isinstance(video_id, str) or not video_id.strip():
+    if not isinstance(video_id, str):
+        return None
+    video_id = video_id.strip()
+    # Die ID landet in URLs und Cache-Dateinamen -> nur echte Video-IDs durchlassen
+    if not is_valid_track_id(video_id):
         return None
     clean = dict(track)
-    clean["videoId"] = video_id.strip()
+    clean["videoId"] = video_id
     clean["title"] = _text(track.get("title"), "Unbekannter Titel")
     clean["artists"] = _clean_artists(track.get("artists"))
     clean["thumbnails"] = _clean_thumbnails(track.get("thumbnails"))
@@ -1020,41 +1141,126 @@ def _clean_ytm_detail(data, default_title):
     return clean
 
 
+def _is_allowed_image_host(host):
+    if not isinstance(host, str) or not host:
+        return False
+    host = host.lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in IMAGE_HOST_SUFFIXES)
+
+
 def _normalize_image_url(url):
-    """Nur http(s)-URLs sind erlaubt (kein file://, ftp://, data: ...)."""
+    """Nur https-URLs bekannter Bild-Hosts sind erlaubt.
+
+    Kein http://, file://, ftp://, data: und keine beliebigen Hosts: sonst könnten
+    Suchergebnisse die App Anfragen an localhost / das LAN schicken lassen (SSRF).
+    """
     if not isinstance(url, str):
         return ""
     url = url.strip()
     if url.startswith("//"):
         url = "https:" + url
+    # Steuerzeichen, Leerraum und Backslashes werden von URL-Parsern uneinheitlich behandelt
+    if not url or re.search(r"[\x00-\x20\x7f\\]", url):
+        return ""
     try:
         parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        port = parts.port
     except ValueError:
         return ""
-    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+    if parts.scheme.lower() != "https" or "@" in parts.netloc:
+        return ""
+    if port not in (None, 443) or not _is_allowed_image_host(host):
         return ""
     return url
 
 
-def _is_valid_image(data):
-    """True, wenn data ein von Qt dekodierbares Bild ist."""
-    if not data:
-        return False
+class _ImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prüft jedes Weiterleitungsziel, BEVOR es abgerufen wird."""
+    max_redirections = IMAGE_MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _normalize_image_url(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "Weiterleitung auf nicht erlaubte Adresse", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_image_opener():
+    """Opener, der ausschließlich https beherrscht (kein http/ftp/file/data-Handler)."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),          # System-Proxy wie bisher respektieren
+        urllib.request.UnknownHandler(),        # alle anderen Schemata -> URLError
+        urllib.request.HTTPDefaultErrorHandler(),
+        _ImageRedirectHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_IMAGE_OPENER = _build_image_opener()
+
+try:
+    # Statisch & prozessweit: Qt bricht das Dekodieren ab, wenn ein Bild mehr Speicher bräuchte
+    QImageReader.setAllocationLimit(IMAGE_ALLOC_LIMIT_MB)
+except Exception:
+    pass
+
+
+def _decode_image(data, max_edge=None):
+    """Dekodiert Bilddaten aus dem Netz/Cache abgesichert zu einem QImage (oder None).
+
+    Format und Abmessungen werden aus dem Header geprüft, bevor Pixel dekodiert werden:
+    nur JPEG/PNG/WebP/GIF (kein SVG, das lokale Dateien einbinden kann) und höchstens
+    IMAGE_MAX_DIMENSION Pixel Kantenlänge. Mit max_edge wird direkt verkleinert dekodiert.
+    """
+    if not data or len(data) > IMAGE_MAX_BYTES:
+        return None
     try:
-        return not QImage.fromData(bytes(data)).isNull()
+        raw = QByteArray(bytes(data))
+        buffer = QBuffer(raw)
+        if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+            return None
+        reader = QImageReader(buffer)
+        reader.setDecideFormatFromContent(True)
+        if bytes(reader.format()).decode("ascii", "replace").lower() not in IMAGE_FORMATS:
+            return None
+        size = reader.size()
+        if not size.isValid() or size.width() < 1 or size.height() < 1:
+            return None
+        if size.width() > IMAGE_MAX_DIMENSION or size.height() > IMAGE_MAX_DIMENSION:
+            return None
+        if max_edge and (size.width() > max_edge or size.height() > max_edge):
+            target = size.scaled(int(max_edge), int(max_edge), Qt.AspectRatioMode.KeepAspectRatio)
+            reader.setScaledSize(QSize(max(1, target.width()), max(1, target.height())))
+        img = reader.read()
+        return None if img.isNull() else img
     except Exception:
-        return False
+        return None
 
 
-def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES):
-    """Lädt ein Bild über http(s); None bei Fehler, Übergröße oder ungültigen Daten."""
+def _is_valid_image(data):
+    """True, wenn data ein erlaubtes, dekodierbares Bild in vernünftiger Größe ist."""
+    return _decode_image(data, max_edge=64) is not None
+
+
+def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES, deadline=IMAGE_FETCH_DEADLINE):
+    """Lädt ein Bild über https; None bei Fehler, Übergröße, Zeitüberschreitung oder ungültigen Daten."""
     url = _normalize_image_url(url)
     if not url:
         return None
+    # Gesamtfrist: das Socket-Timeout gilt nur je Lesevorgang und würde einen
+    # tröpfelnden Server (1 Byte alle paar Sekunden) praktisch nie abbrechen.
+    stop_at = time.monotonic() + deadline
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            # Auch nach Weiterleitungen nur http(s) akzeptieren
+        resp = _IMAGE_OPENER.open(req, timeout=timeout)
+        if resp is None:
+            return None
+        with resp:
+            # Weiterleitungen prüft bereits _ImageRedirectHandler; dies ist nur ein Netz darunter
             if not _normalize_image_url(resp.geturl() or url):
                 return None
             expected = None
@@ -1066,7 +1272,19 @@ def _fetch_image_bytes(url, timeout=4, max_bytes=IMAGE_MAX_BYTES):
                     expected = None
             if expected is not None and expected > max_bytes:
                 return None
-            data = resp.read(max_bytes + 1)
+            # read1 liefert, was gerade da ist, statt bis zur vollen Blockgröße zu warten
+            read_some = getattr(resp, "read1", None) or resp.read
+            chunks = []
+            total = 0
+            while total <= max_bytes:
+                if time.monotonic() > stop_at:
+                    return None
+                chunk = read_some(min(IMAGE_READ_CHUNK, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
     except Exception:
         return None
     if not data or len(data) > max_bytes:
@@ -1099,10 +1317,11 @@ def _read_cached_image(path):
     try:
         if not path.is_file():
             return None
-        data = path.read_bytes()
+        # Größe prüfen, bevor die Datei in den Speicher gelesen wird
+        data = path.read_bytes() if path.stat().st_size <= IMAGE_MAX_BYTES else b""
     except Exception:
         return None
-    if len(data) <= IMAGE_MAX_BYTES and _is_valid_image(data):
+    if data and len(data) <= IMAGE_MAX_BYTES and _is_valid_image(data):
         return data
     try:
         path.unlink(missing_ok=True)
@@ -1113,11 +1332,31 @@ def _read_cached_image(path):
 
 def _cache_file_stem(raw_id):
     """Sicherer Dateiname (ohne Pfadtrenner, begrenzte Länge) für eine ID."""
-    clean = re.sub(r'[^a-zA-Z0-9_-]', '_', str(raw_id))
-    if len(clean) > 120:
-        # Sehr lange IDs kürzen, aber eindeutig halten
-        clean = clean[:80] + "_" + uuid.uuid5(uuid.NAMESPACE_URL, str(raw_id)).hex
+    raw = str(raw_id)
+    clean = re.sub(r'[^a-zA-Z0-9_-]', '_', raw)
+    if clean != raw or len(clean) > 120:
+        # Wurde die ID verändert oder gekürzt, hält ein Hash sie eindeutig:
+        # sonst teilten sich z.B. "a/b" und "a_b" dieselbe Cache-Datei.
+        clean = clean[:80] + "_" + uuid.uuid5(uuid.NAMESPACE_URL, raw).hex
     return clean
+
+
+def _safe_google_avatar_path(value):
+    """Pfad eines Google-Profilbilds, sofern er wirklich im Thumbnail-Cache liegt (sonst None).
+
+    Der Wert stammt aus google_account.json und kann manipuliert sein.
+    """
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    try:
+        path = Path(value)
+        if not path.name.startswith("google_avatar_"):
+            return None
+        if path.resolve().parent != CACHE_THUMBS.resolve():
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path
 
 
 def _extract_youtube_video_id(query):
@@ -1445,7 +1684,15 @@ class ThumbnailLoader(QRunnable):
         cache_file = CACHE_THUMBS / f"{_cache_file_stem(self.track_id)}.jpg"
 
         data = _read_cached_image(cache_file)
-        if data is None:
+        if data is not None:
+            # Benutzte Bilder gelten wieder als "frisch", damit prune_thumb_cache
+            # zuerst die lange nicht mehr angezeigten löscht (höchstens 1x täglich).
+            try:
+                if time.time() - cache_file.stat().st_mtime > 86400:
+                    os.utime(cache_file, None)
+            except OSError:
+                pass
+        else:
             data = _fetch_image_bytes(self.url, timeout=4)
             if data:
                 _write_bytes_atomic(cache_file, data)
@@ -2410,9 +2657,7 @@ class YPlayerWindow(QMainWindow):
 
         # Einstellungen (Dateien können beschädigt/manipuliert sein -> validieren)
         self.settings = self._sanitize_settings(load_json(SETTINGS_FILE, None))
-        self.google_account_info = load_json(GOOGLE_ACCOUNT_FILE, None)
-        if not isinstance(self.google_account_info, dict):
-            self.google_account_info = None
+        self.google_account_info = self._sanitize_google_account(load_json(GOOGLE_ACCOUNT_FILE, None))
 
         # Google / YTMusic Instanz (Auto-Login standardmäßig AUS)
         if self.settings.get("google_auto_login", False):
@@ -2434,6 +2679,11 @@ class YPlayerWindow(QMainWindow):
         # Threading
         self.thread_pool = QThreadPool()
         self.thread_pool.setMaxThreadCount(4)
+        # Eigener Pool für Thumbnails: hängende Bild-Abrufe dürfen weder das Vorladen
+        # des nächsten Titels noch die Cache-Bereinigung blockieren.
+        self.thumb_pool = QThreadPool()
+        self.thumb_pool.setMaxThreadCount(4)
+        self._thumb_prune_at = None     # Zeitpunkt der letzten Thumbnail-Cache-Bereinigung
         self.thumb_loaded_signal.connect(self.on_thumb_loaded)
         self.thumb_image_signal.connect(self._apply_thumbnail)
 
@@ -2496,6 +2746,16 @@ class YPlayerWindow(QMainWindow):
                 track["thumbnail"] = ""
             result.append(track)
         return result
+
+    @staticmethod
+    def _sanitize_google_account(data):
+        """google_account.json kann beschädigt/manipuliert sein: nur ein Dict mit sicherem Avatar-Pfad."""
+        if not isinstance(data, dict):
+            return None
+        info = dict(data)
+        if "avatar_path" in info and _safe_google_avatar_path(info.get("avatar_path")) is None:
+            del info["avatar_path"]
+        return info
 
     @staticmethod
     def _sanitize_settings(data):
@@ -3823,12 +4083,14 @@ class YPlayerWindow(QMainWindow):
     # -------------------------------------------------------------------------
     def get_google_avatar_pixmap(self, size=32):
         if isinstance(self.google_account_info, dict):
-            av_path = self.google_account_info.get("avatar_path")
-            if isinstance(av_path, str) and av_path and os.path.exists(av_path):
+            # Nur Dateien aus dem eigenen Cache und nur über den abgesicherten Dekoder
+            av_file = _safe_google_avatar_path(self.google_account_info.get("avatar_path"))
+            if av_file is not None:
                 try:
-                    pix = QPixmap(av_path)
-                    if not pix.isNull():
-                        return make_circular_pixmap(pix, size)
+                    data = _read_cached_image(av_file)
+                    img = _decode_image(data, max_edge=max(256, int(size) * 2)) if data else None
+                    if img is not None:
+                        return make_circular_pixmap(QPixmap.fromImage(img), size)
                 except Exception:
                     pass
         return None
@@ -3929,15 +4191,20 @@ class YPlayerWindow(QMainWindow):
                      "albums_worker", "adetail_worker", "liked_worker"):
             self._invalidate_worker(attr)
 
-        files = [SESSION_FILE, GOOGLE_ACCOUNT_FILE]
-        if isinstance(self.google_account_info, dict):
-            av_path = self.google_account_info.get("avatar_path")
-            if isinstance(av_path, str) and av_path:
-                av_file = Path(av_path)
-                # Pfad stammt aus einer JSON-Datei: nur eigene Avatar-Dateien im Cache löschen
-                if av_file.parent == CACHE_THUMBS and av_file.name.startswith("google_avatar_"):
-                    files.append(av_file)
-        for f in files:
+        files = {SESSION_FILE, GOOGLE_ACCOUNT_FILE}
+        # Auch Kopien der Sitzungscookies entfernen: "<name>.corrupt" (Quarantäne aus
+        # load_json) und liegen gebliebene "<name>.*.tmp" (abgebrochenes save_json).
+        for private_file in (SESSION_FILE, GOOGLE_ACCOUNT_FILE):
+            try:
+                files.update(p for p in private_file.parent.glob(private_file.name + "*") if p.is_file() or p.is_symlink())
+            except OSError:
+                pass
+        # Profilbilder: nur eigene Avatar-Dateien im Cache löschen (nie Pfade aus der JSON-Datei)
+        try:
+            files.update(p for p in CACHE_THUMBS.glob("google_avatar_*") if p.is_file() or p.is_symlink())
+        except OSError:
+            pass
+        for f in sorted(files):
             try:
                 f.unlink(missing_ok=True)
             except OSError as e:
@@ -4775,26 +5042,22 @@ class YPlayerWindow(QMainWindow):
         image_signal = self.thumb_image_signal
 
         def on_done(tid, bytes_data):
-            # Läuft im Pool-Thread: Dekodieren & Verkleinern blockiert so nicht die UI
-            img = QImage()
-            if not img.loadFromData(bytes_data):
+            # Läuft im Pool-Thread: Dekodieren & Verkleinern blockiert so nicht die UI.
+            # _decode_image prüft Format/Abmessungen und dekodiert direkt in Zielgröße.
+            img = _decode_image(bytes_data, max_edge=max_edge)
+            if img is None:
                 return
-            if img.width() > max_edge or img.height() > max_edge:
-                img = img.scaled(max_edge, max_edge, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             try:
                 image_signal.emit(tid, img)
             except RuntimeError:
                 pass  # Fenster wurde inzwischen geschlossen
 
         task = ThumbnailLoader(url, t_id, on_done)
-        # Niedrigere Priorität als das Vorladen des nächsten Titels im selben Pool
-        self.thread_pool.start(task, -1)
+        self.thumb_pool.start(task)
 
     def on_thumb_loaded(self, t_id, bytes_data):
-        img = QImage()
-        if img.loadFromData(bytes_data):
-            if img.width() > self.THUMB_MAX_EDGE or img.height() > self.THUMB_MAX_EDGE:
-                img = img.scaled(self.THUMB_MAX_EDGE, self.THUMB_MAX_EDGE, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        img = _decode_image(bytes_data, max_edge=self.THUMB_MAX_EDGE)
+        if img is not None:
             self._apply_thumbnail(t_id, img)
 
     def _apply_thumbnail(self, t_id, img):
@@ -5045,6 +5308,7 @@ class YPlayerWindow(QMainWindow):
             max_mb = float(self.settings.get("audio_cache_max_mb", AUDIO_CACHE_MAX_BYTES / (1024 * 1024)))
         except (TypeError, ValueError, AttributeError):
             max_mb = AUDIO_CACHE_MAX_BYTES / (1024 * 1024)
+        self.start_thumb_cache_prune()
         if max_mb <= 0 or self._is_closing():
             return
 
@@ -5053,6 +5317,17 @@ class YPlayerWindow(QMainWindow):
             if 0 <= idx < len(self.queue):
                 protected.add(self.queue[idx].get("id"))
         self.thread_pool.start(CachePruneWorker(int(max_mb * 1024 * 1024), protected))
+
+    def start_thumb_cache_prune(self):
+        """Begrenzt den Thumbnail-Cache im Hintergrund (höchstens alle THUMB_PRUNE_INTERVAL Sekunden)."""
+        if self._is_closing():
+            return
+        now = time.monotonic()
+        last = getattr(self, "_thumb_prune_at", None)
+        if last is not None and now - last < THUMB_PRUNE_INTERVAL:
+            return
+        self._thumb_prune_at = now
+        self.thread_pool.start(ThumbCachePruneWorker())
 
     def toggle_play_pause(self):
         state = self.player.playbackState()
@@ -5421,7 +5696,9 @@ class YPlayerWindow(QMainWindow):
         for thread in threads:
             if hasattr(thread, "cancel"):
                 thread.cancel()
-        self.thread_pool.clear()
+        pools = [pool for pool in (self.thread_pool, getattr(self, "thumb_pool", None)) if pool is not None]
+        for pool in pools:
+            pool.clear()
 
         if hasattr(self, "discord_worker"):
             self.discord_worker.stop()
@@ -5436,9 +5713,10 @@ class YPlayerWindow(QMainWindow):
                 # Hängt z.B. noch im Netzwerk: Referenz behalten statt hart zu beenden,
                 # sonst "QThread: Destroyed while thread is still running".
                 _ORPHANED_THREADS.add(thread)
-        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        if not self.thread_pool.waitForDone(remaining_ms):
-            _ORPHANED_THREADS.add(self.thread_pool)
+        for pool in pools:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if not pool.waitForDone(remaining_ms):
+                _ORPHANED_THREADS.add(pool)
 
         event.accept()
 

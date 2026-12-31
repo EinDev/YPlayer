@@ -125,7 +125,7 @@ def clean_data_files(yp):
 def no_thumb_pool(window, monkeypatch):
     """Fängt Thumbnail-Aufträge ab, statt sie im Thread-Pool auszuführen."""
     started = []
-    monkeypatch.setattr(window.thread_pool, "start", lambda task, *a: started.append(task), raising=False)
+    monkeypatch.setattr(window.thumb_pool, "start", lambda task, *a: started.append(task), raising=False)
     return started
 
 

@@ -35,13 +35,17 @@ def png(qapp):
 
 
 class FakeResponse:
-    def __init__(self, data, url="https://example.com/img.png", headers=None):
+    def __init__(self, data, url="https://i.ytimg.com/img.png", headers=None):
         self._data = data
+        self._pos = 0
         self._url = url
         self.headers = headers if headers is not None else {}
 
     def read(self, amt=None):
-        return self._data if amt is None else self._data[:amt]
+        end = len(self._data) if amt is None else self._pos + amt
+        chunk = self._data[self._pos:end]
+        self._pos += len(chunk)
+        return chunk
 
     def geturl(self):
         return self._url
@@ -68,8 +72,10 @@ class FakeUrlopen:
 
 @pytest.fixture
 def urlopen(yp, monkeypatch):
+    # Bilder laufen über den eigenen, auf https beschränkten Opener (nicht mehr urlopen)
     fake = FakeUrlopen()
     monkeypatch.setattr(yp.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(yp._IMAGE_OPENER, "open", fake)
     return fake
 
 
@@ -142,8 +148,13 @@ def test_short_error(yp):
 
 @pytest.mark.parametrize("url,ok", [
     ("https://i.ytimg.com/vi/x/hq.jpg", True),
-    ("http://example.com/a.png", True),
-    ("HTTPS://example.com/a.png", True),
+    ("HTTPS://I.YTIMG.COM/a.png", True),
+    ("https://yt3.ggpht.com/a", True),
+    ("https://lh3.googleusercontent.com/a=s88", True),
+    # Nur https und nur bekannte Bild-Hosts (vorher: beliebige http(s)-Adressen)
+    ("http://i.ytimg.com/a.png", False),
+    ("http://example.com/a.png", False),
+    ("https://example.com/a.png", False),
     ("file:///etc/passwd", False),
     ("ftp://example.com/a.png", False),
     ("data:image/png;base64,AAAA", False),
@@ -378,7 +389,7 @@ def test_account_rejects_non_http_avatar_url(yp, thumbs, urlopen, png, photo_url
 def test_account_avatar_not_an_image_is_not_cached(yp, thumbs, urlopen):
     urlopen.response = FakeResponse(b"<html>Login</html>")
     yt = MagicMock()
-    yt.get_account_info.return_value = {"accountName": "Max", "accountPhotoUrl": "https://x/y"}
+    yt.get_account_info.return_value = {"accountName": "Max", "accountPhotoUrl": "https://yt3.ggpht.com/y"}
     events = run_worker(yp.GoogleAccountWorker(yt))
     assert events[0][0] == "finished" and "avatar_path" not in events[0][1]
     assert list(thumbs.iterdir()) == []
@@ -387,35 +398,35 @@ def test_account_avatar_not_an_image_is_not_cached(yp, thumbs, urlopen):
 def test_account_avatar_download_error_still_finishes(yp, thumbs, urlopen):
     urlopen.exc = OSError("offline")
     yt = MagicMock()
-    yt.get_account_info.return_value = {"accountName": "Max", "accountPhotoUrl": "https://x/y"}
+    yt.get_account_info.return_value = {"accountName": "Max", "accountPhotoUrl": "https://yt3.ggpht.com/y"}
     events = run_worker(yp.GoogleAccountWorker(yt))
-    assert events == [("finished", {"accountName": "Max", "accountPhotoUrl": "https://x/y"})]
+    assert events == [("finished", {"accountName": "Max", "accountPhotoUrl": "https://yt3.ggpht.com/y"})]
 
 
 def test_account_corrupt_cached_avatar_is_redownloaded(yp, thumbs, urlopen, png):
-    (thumbs / "google_avatar__max.png").write_bytes(b"abgeschnitten")
+    (thumbs / f"google_avatar_{yp._cache_file_stem('@max')}.png").write_bytes(b"abgeschnitten")
     urlopen.response = FakeResponse(png)
     yt = MagicMock()
-    yt.get_account_info.return_value = {"channelHandle": "@max", "accountPhotoUrl": "https://x/y"}
+    yt.get_account_info.return_value = {"channelHandle": "@max", "accountPhotoUrl": "https://yt3.ggpht.com/y"}
     events = run_worker(yp.GoogleAccountWorker(yt))
-    assert (thumbs / "google_avatar__max.png").read_bytes() == png
-    assert events[0][1]["avatar_path"] == str(thumbs / "google_avatar__max.png")
+    assert (thumbs / f"google_avatar_{yp._cache_file_stem('@max')}.png").read_bytes() == png
+    assert events[0][1]["avatar_path"] == str(thumbs / f"google_avatar_{yp._cache_file_stem('@max')}.png")
 
 
 def test_account_valid_cached_avatar_is_reused(yp, thumbs, urlopen, png):
-    (thumbs / "google_avatar__max.png").write_bytes(png)
+    (thumbs / f"google_avatar_{yp._cache_file_stem('@max')}.png").write_bytes(png)
     yt = MagicMock()
-    yt.get_account_info.return_value = {"channelHandle": "@max", "accountPhotoUrl": "https://x/y"}
+    yt.get_account_info.return_value = {"channelHandle": "@max", "accountPhotoUrl": "https://yt3.ggpht.com/y"}
     events = run_worker(yp.GoogleAccountWorker(yt))
     assert urlopen.calls == []
-    assert events[0][1]["avatar_path"] == str(thumbs / "google_avatar__max.png")
+    assert events[0][1]["avatar_path"] == str(thumbs / f"google_avatar_{yp._cache_file_stem('@max')}.png")
 
 
 def test_account_info_is_json_serialisable(yp, thumbs, urlopen):
     urlopen.exc = OSError("offline")
     yt = MagicMock()
     yt.get_account_info.return_value = {
-        "accountName": 123, "channelHandle": ["@x"], "accountPhotoUrl": "https://x/y",
+        "accountName": 123, "channelHandle": ["@x"], "accountPhotoUrl": "https://yt3.ggpht.com/y",
         "obj": object(), "avatar_path": "/etc/passwd",
     }
     events = run_worker(yp.GoogleAccountWorker(yt))
@@ -439,7 +450,7 @@ MESSY_TRACKS = [
     {"videoId": VID2, "title": "Gut", "artists": [{"name": "A", "id": "1"}, {"name": None}, None, "x"],
      "thumbnails": [], "duration_seconds": 125},
     {"videoId": "ccccccccccc", "title": "Mit Bild", "artists": [],
-     "thumbnails": [{"url": "file:///etc/passwd"}, None, {"url": "https://lh3/x", "width": 60}],
+     "thumbnails": [{"url": "file:///etc/passwd"}, None, {"url": "https://lh3.googleusercontent.com/x", "width": 60}],
      "duration": "3:21", "album": {"name": "Album"}},
 ]
 
@@ -451,7 +462,7 @@ def _assert_clean_tracks(tracks):
     assert not tracks[0].get("duration")
     assert tracks[1]["artists"] == [{"name": "A", "id": "1"}]
     assert tracks[1]["duration"] == "2:05"
-    assert tracks[2]["thumbnails"] == [{"url": "https://lh3/x", "width": 60}]
+    assert tracks[2]["thumbnails"] == [{"url": "https://lh3.googleusercontent.com/x", "width": 60}]
     assert tracks[2]["duration"] == "3:21" and tracks[2]["album"] == {"name": "Album"}
     # Genau die Ausdrücke, die das Hauptfenster auf die Daten anwendet
     for t in tracks:
@@ -540,7 +551,7 @@ def test_playlists_are_cleaned_and_not_truncated(yp):
         {"playlistId": None, "title": "None-id"},
         {"playlistId": "PL1", "title": None, "thumbnails": None, "count": None},
         {"playlistId": "PL1", "title": "Duplikat"},
-        {"playlistId": "LM", "title": "Lieblingslieder", "thumbnails": [{"url": "https://x/y"}], "count": 12},
+        {"playlistId": "LM", "title": "Lieblingslieder", "thumbnails": [{"url": "https://yt3.ggpht.com/y"}], "count": 12},
     ]
     events = run_worker(yp.PlaylistsWorker(yt))
     assert len(events) == 1 and events[0][0] == "finished"
@@ -559,13 +570,13 @@ def test_albums_are_cleaned_and_not_truncated(yp):
         {"title": "ohne browseId"},
         {"browseId": "MPREb_1", "title": None, "artists": None, "year": None, "thumbnails": []},
         {"browseId": "MPREb_2", "title": "B", "artists": [{"name": "X"}], "year": "1999",
-         "thumbnails": [{"url": "//lh3.example/a"}]},
+         "thumbnails": [{"url": "//lh3.googleusercontent.com/a"}]},
     ]
     events = run_worker(yp.AlbumsWorker(yt))
     albums = events[0][1]
     assert events[0][0] == "finished" and [a["browseId"] for a in albums] == ["MPREb_1", "MPREb_2"]
     assert albums[0]["title"] == "Unbekanntes Album" and albums[0]["artists"] == [] and albums[0]["year"] == ""
-    assert albums[1]["thumbnails"] == [{"url": "https://lh3.example/a"}]
+    assert albums[1]["thumbnails"] == [{"url": "https://lh3.googleusercontent.com/a"}]
     # Ausdruck aus on_albums_loaded darf nie None liefern
     for a in albums:
         uploader = ", ".join([art.get("name", "") for art in a.get("artists", [])]) or a.get("year", "")
@@ -710,28 +721,28 @@ def test_thumbnail_local_file_is_not_read_into_cache(yp, thumbs, tmp_path, png):
 
 def test_thumbnail_redirect_to_other_scheme_is_rejected(yp, thumbs, urlopen, png):
     urlopen.response = FakeResponse(png, url="ftp://intern/x.png")
-    assert run_loader(yp, "https://x/y.jpg", VID) == []
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == []
     assert list(thumbs.iterdir()) == []
 
 
 def test_thumbnail_non_image_is_not_cached(yp, thumbs, urlopen):
     urlopen.response = FakeResponse(b"<html>429 Too Many Requests</html>")
-    assert run_loader(yp, "https://x/y.jpg", VID) == []
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == []
     assert list(thumbs.iterdir()) == []
 
 
 def test_thumbnail_size_cap(yp, thumbs, urlopen, png, monkeypatch):
     monkeypatch.setattr(yp, "IMAGE_MAX_BYTES", len(png) - 1)
     urlopen.response = FakeResponse(png)
-    assert yp._fetch_image_bytes("https://x/y.jpg", max_bytes=len(png) - 1) is None
+    assert yp._fetch_image_bytes("https://i.ytimg.com/y.jpg", max_bytes=len(png) - 1) is None
     urlopen.response = FakeResponse(png, headers={"Content-Length": str(10**9)})
-    assert yp._fetch_image_bytes("https://x/y.jpg", max_bytes=len(png) + 10) is None
+    assert yp._fetch_image_bytes("https://i.ytimg.com/y.jpg", max_bytes=len(png) + 10) is None
     assert list(thumbs.iterdir()) == []
 
 
 def test_thumbnail_truncated_download_is_not_cached(yp, thumbs, urlopen, png):
     urlopen.response = FakeResponse(png, headers={"Content-Length": str(len(png) + 100)})
-    assert run_loader(yp, "https://x/y.jpg", VID) == []
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == []
     assert list(thumbs.iterdir()) == []
 
 
@@ -739,14 +750,14 @@ def test_thumbnail_truncated_download_is_not_cached(yp, thumbs, urlopen, png):
 def test_thumbnail_corrupt_cache_is_redownloaded(yp, thumbs, urlopen, png, cached):
     (thumbs / f"{VID}.jpg").write_bytes(cached)
     urlopen.response = FakeResponse(png)
-    assert run_loader(yp, "https://x/y.jpg", VID) == [(VID, png)]
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == [(VID, png)]
     assert (thumbs / f"{VID}.jpg").read_bytes() == png
 
 
 def test_thumbnail_corrupt_cache_and_failed_download(yp, thumbs, urlopen):
     (thumbs / f"{VID}.jpg").write_bytes(b"")
     urlopen.exc = OSError("offline")
-    assert run_loader(yp, "https://x/y.jpg", VID) == []
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == []
 
 
 def test_thumbnail_write_failure_leaves_no_partial_file(yp, thumbs, urlopen, png, monkeypatch):
@@ -757,14 +768,14 @@ def test_thumbnail_write_failure_leaves_no_partial_file(yp, thumbs, urlopen, png
 
     monkeypatch.setattr(yp.os, "replace", boom)
     # Daten werden trotzdem geliefert, aber nichts Halbfertiges bleibt liegen
-    assert run_loader(yp, "https://x/y.jpg", VID) == [(VID, png)]
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", VID) == [(VID, png)]
     assert list(thumbs.iterdir()) == []
 
 
 def test_thumbnail_id_cannot_escape_cache_dir(yp, thumbs, urlopen, png, tmp_path):
     urlopen.response = FakeResponse(png)
     evil = "../../ausbruch"
-    assert run_loader(yp, "https://x/y.jpg", evil) == [(evil, png)]
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", evil) == [(evil, png)]
     files = [p for p in tmp_path.rglob("*") if p.is_file()]
     assert len(files) == 1 and files[0].parent == thumbs
 
@@ -772,7 +783,7 @@ def test_thumbnail_id_cannot_escape_cache_dir(yp, thumbs, urlopen, png, tmp_path
 @pytest.mark.parametrize("track_id", [None, "", 123, ["x"]])
 def test_thumbnail_invalid_id_is_ignored(yp, thumbs, urlopen, png, track_id):
     urlopen.response = FakeResponse(png)
-    assert run_loader(yp, "https://x/y.jpg", track_id) == []
+    assert run_loader(yp, "https://i.ytimg.com/y.jpg", track_id) == []
     assert urlopen.calls == []
 
 
@@ -782,4 +793,4 @@ def test_thumbnail_callback_exception_does_not_escape(yp, thumbs, urlopen, png):
     def boom(tid, data):
         raise RuntimeError("wrapped C/C++ object has been deleted")
 
-    yp.ThumbnailLoader("https://x/y.jpg", VID, boom).run()
+    yp.ThumbnailLoader("https://i.ytimg.com/y.jpg", VID, boom).run()
