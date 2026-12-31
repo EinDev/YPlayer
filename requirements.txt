@@ -7,3 +7,6 @@
 PyQt6>=6.5.0
 yt-dlp>=2024.0.0
 ytmusicapi>=1.5.0
+# Optional (YPlayer läuft auch ohne): legt die Google-Sitzung unter Linux im
+# Schlüsselbund des Desktops ab. Unter Windows nicht nötig (dort DPAPI).
+keyring>=24.0.0; sys_platform == "linux"
