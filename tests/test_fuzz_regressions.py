@@ -56,25 +56,21 @@ UNKEYED_CARRIERS = [
 ]
 
 
-@bug("SAPISID-Werte (16+'/'+17 Zeichen) werden ohne 'name=' davor von keiner Regel erfasst")
 @pytest.mark.parametrize("carrier", UNKEYED_CARRIERS)
 def test_redact_sapisid_without_key_value_syntax(yp, carrier):
     assert SAPISID not in yp.redact_log_text(carrier.format(s=SAPISID))
 
 
-@bug("maskierte Anführungszeichen (JSON in JSON) verhindern die Schlüssel-Erkennung")
 def test_redact_secret_in_json_inside_json(yp):
     text = json.dumps({"body": json.dumps({"SAPISID": SAPISID, "x": 1}), "status": 400})
     assert SAPISID not in yp.redact_log_text(text)
 
 
-@bug("prozentkodierte Paare (SAPISID%3D...%2F...) bleiben stehen")
 def test_redact_percent_encoded_pair(yp):
     out = yp.redact_log_text("body: " + urllib.parse.quote(f"SAPISID={SAPISID}", safe=""))
     assert SAPISID not in urllib.parse.unquote(out)
 
 
-@bug("nach einem Zeilenumbruch im Wert bleibt der Rest des Geheimnisses stehen")
 @pytest.mark.parametrize("text, tail", [
     (f"SAPISID={SAPISID[:17]}\n{SAPISID[17:]}", SAPISID[17:]),
     ("access_token=oV8MYLqYcqfam\nBWtCPsuh3Uh952cpc", "BWtCPsuh3Uh952cpc"),
@@ -84,45 +80,38 @@ def test_redact_secret_wrapped_over_two_lines(yp, text, tail):
     assert tail not in yp.redact_log_text(text)
 
 
-@bug("_LOG_BASE64_RE läuft vor _LOG_OPAQUE_RE und endet am ersten '_'/'-': ein Rest ohne Ziffer bleibt stehen")
 def test_redact_base64url_token_tail_without_digit(yp):
     token = "AOq0QJ8wRgIh6Qb3vMKRtGWpysxivRxm2BIDgWuMSZI5s8H_w-jHhrTAiEAnHUZMd_FkbZTgspGqukUXaXhLXPvTtO_kVuWGBZMAal"
     out = yp.redact_log_text(f"sig \u2192 {token}")
     assert "jHhrTAiEAnHUZMd_FkbZTgspGqukUXaXhLXPvTtO" not in out
 
 
-@bug("'--password WERT' und ['--password', 'WERT'] (yt-dlp-Kommandozeile) werden nicht erkannt")
 @pytest.mark.parametrize("text", ["argv: --password hunter2Secret! --debug", "['--username', 'me', '--password', 'hunter2Secret!']"])
 def test_redact_password_command_line(yp, text):
     assert "hunter2Secret!" not in yp.redact_log_text(text)
 
 
-@bug("_LOG_ANSI_RE kennt nur CSI-Folgen mit Ziffern: andere Escape-Folgen trennen Schlüssel/Wert und bleiben im Protokoll")
 @pytest.mark.parametrize("esc", ["\x1b(B", "\x1b[?25h", "\x1b]0;t\x07", "\x9b1m", "\x1b[38:5:1m"])
 def test_redact_survives_non_sgr_escape_sequences(yp, esc):
     out = yp.redact_log_text(f"SAPIS{esc}ID={SAPISID}")
     assert SAPISID not in out and "\x1b" not in out and "\x9b" not in out
 
 
-@bug("RedactingFilter maskiert nur \\r und \\n: ESC, NUL, NEL, U+2028 usw. erreichen Protokolldatei und Terminal")
 def test_filter_output_has_no_control_characters(yp):
     record = logging.LogRecord("t", logging.WARNING, __file__, 1, "Fehler: %s", ("a\x1b]0;titel\x07b\x00c\x85d\u2028e\x0bf",), None)
     yp.RedactingFilter().filter(record)
     assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]", record.getMessage())
 
 
-@bug("zweite Adresse direkt hinter der ersten ('_' dazwischen): das Lookbehind lässt sie erst im zweiten Durchlauf zu")
 def test_redact_adjacent_email_addresses(yp):
     assert "x@y.de" not in yp.redact_log_text("von x@y.de_x@y.de")
 
 
-@bug("ESC direkt vor einem geschwärzten Wert: der zweite Durchlauf liest '\\x1b[g' als Farbcode und frisst den Anfang der Marke")
 def test_redaction_is_idempotent_after_escape_character(yp):
     once = yp.redact_log_text("\x1b" + "aB3" * 9)
     assert yp.redact_log_text(once) == once
 
 
-@bug("_LOG_COOKIE_RUN_RE: jede Stelle hinter '=' startet einen neuen Versuch, der bis zum Zeilenende läuft (quadratisch)")
 def test_redact_cookie_run_regex_is_linear(yp):
     def best(n):
         text = "a=" * (n // 2)
@@ -169,7 +158,6 @@ def test_cache_file_stem_accepts_lone_surrogate(yp):
     assert re.fullmatch(r"[A-Za-z0-9_-]+", yp._cache_file_stem("abc" + SURROGATE))
 
 
-@bug("save_json(ensure_ascii=False) scheitert an einzelnen Surrogaten: Favoriten/Verlauf werden dann nie mehr gespeichert")
 def test_favorites_with_lone_surrogate_survive_load_save_load(yp, tmp_path):
     path = tmp_path / "favorites.json"
     path.write_text('[{"id": "dQw4w9WgXcQ", "title": "Lied \\ud83d"}]', encoding="utf-8")

@@ -604,17 +604,18 @@ _LOG_VIDEO_QUERY_RE = re.compile(r"\?v=[A-Za-z0-9_-]{11}[.,;:!)]{0,2}")
 _LOG_SEARCH_PREFIX_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])((?:(?:yt|ytm|sc|gv|yv|nico|bili)search(?:date)?(?:[0-9]{1,4}|all)?"
     r"|[a-z]{2,12}search(?:date)?(?:[0-9]{1,4}|all)):)(?!//)")
-_LOG_AUTH_SCHEME_RE = re.compile(r"(?i)\b(SAPISID(?:1P|3P)?HASH|Bearer|Basic)[ \t]{1,8}[^\s'\",;\[]{1,2048}")
-_LOG_IDENT_RE = re.compile(r"[A-Za-z0-9_-]+")
+_LOG_AUTH_SCHEME_RE = re.compile(r"(?i)\b(SAPISID(?:1P|3P)?HASH|Bearer|Basic)[ \t]{1,8}([^\s'\",;\[]{1,2048})")
+_LOG_IDENT_RE = re.compile(r"[\w-]+")               # auch "ｔoken" und "Сookie" (siehe _log_key_tier)
 # Cookie-Kopfzeile ohne Schlüsselwort davor: "a=1; b=2; c=3" (beginnt nur am Anfang eines Abschnitts)
 _LOG_COOKIE_RUN_RE = re.compile(
     r"(?<![^\s;])[^\s;=]{1,64}=[^\s;]{0,1024};[ \t]{0,4}[^\s;=]{1,64}=[^\s;]{0,1024}(?:;[ \t]{0,4}[^\s;]{0,1024}){0,256}")
-_LOG_UUID_RE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])")
+# Ohne Randbedingung: eine UUID direkt hinter weiteren Hex-Ziffern ("id3f…") ist immer noch eine UUID
+_LOG_UUID_RE = re.compile(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _LOG_OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9_+/.-]+")
 _LOG_OPAQUE_SPLIT_RE = re.compile(r"([./])")
 _LOG_WORD_RE = re.compile(r"PyQt|Qt|Py(?=[A-Z])|DBus|[A-Z]?[a-z]{2,}|[A-Z]{3,}")
 _LOG_HEX_ADDRESS_RE = re.compile(r"0[xX][0-9a-fA-F]{1,16}")
-_LOG_PADDING_RE = re.compile(r"(\[geschwärzt\])={1,2}")
+_LOG_PADDING_RE = re.compile(r"(\[geschwärzt\])={1,64}")
 _LOG_USERINFO_RE = re.compile(r"(?<![\w.%+~-])[\w.%+~-]{1,64}:[^\s@/:'\"\[\]]{1,128}@(?=[\w\[])")
 _LOG_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
 _LOG_IPV4_RE = re.compile(r"(?<![\w.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?![\w]|\.[0-9])")
@@ -640,6 +641,11 @@ _LOG_ANSI_RE = re.compile(
 # ein Geheimnis in Stücke teilen, die keine Regel mehr erkennt, oder die Anzeige umkehren.
 _LOG_FORMAT_CHARS_RE = re.compile("[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
 _LOG_NONPRINTABLE_RE = re.compile(r"[^ -~]")
+_LOG_PLAIN_WORD_RE = re.compile(r"[A-Z]?[a-z]{1,40}|[A-Z]{1,40}")
+_LOG_EXOTIC_RE = re.compile(r"[^ -~\n\r\t]")
+_LOG_PLAIN_PAIR_RE = re.compile(r"[a-z]{1,8}|[0-9]{1,5}")
+# Ein "Wert" nur aus Leerraum, auch in der Schreibweise, die _log_escape daraus macht (\\r, \\n, \\t)
+_LOG_ESCAPED_SPACE_RE = re.compile(r"(?:\\[rnt]|\s){1,64}")
 _LOG_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 # Schlüsselnamen werden vor dem Vergleich kleingeschrieben und von "_" und "-" befreit:
@@ -649,10 +655,20 @@ _LOG_HEADER_KEYS = frozenset({
     "xgoogpageid"})
 _LOG_STRONG_PARTS = (
     "token", "secret", "passwor", "passwd", "passphrase", "nonce", "signature", "apikey", "visitordata", "visitorid",
-    "credential", "apisid", "logininfo", "privatekey", "sessionkey", "authkey")
+    "credential", "apisid", "logininfo", "privatekey", "sessionkey", "authkey", "authorization",
+    "sapisidhash", "sessionid", "bearer", "datasyncid", "oauthcode", "cookievalue")
+_LOG_STRONG_KEYS = frozenset({"pwd", "pass", "pw", "jwt", "pot", "dsid"})
 _LOG_COOKIE_KEYS = frozenset({
     "ysc", "sig", "lsig", "visitorinfo1live", "visitorprivacymetadata", "pref", "socs", "consent", "nid", "aec"})
-_LOG_WEAK_KEYS = frozenset({"code", "key", "auth", "authcode", "otp", "pin", "challenge", "verifier", "codeverifier"})
+_LOG_WEAK_KEYS = frozenset({
+    "code", "key", "auth", "authcode", "otp", "pin", "challenge", "verifier", "codeverifier", "session", "continuation",
+    "clicktrackingparams", "serializedshareentity", "s", "n", "xgoogauthuser"})
+# Buchstaben anderer Schriften, die wie lateinische aussehen ("Сookie" mit kyrillischem С, "tοken" mit
+# griechischem ο): Schlüsselnamen werden vor dem Vergleich darauf abgebildet. Vollbreite Formen, das
+# Kelvin-Zeichen und das lange s erledigt die Unicode-Normalisierung (NFKD).
+_LOG_CONFUSABLES = str.maketrans(
+    "асԁеһіјкмоԛрѕтухАВЕНІЈКМОРЅСТУХαικνορτυΑΒΕΖΗΙΚΜΝΟΡΤΥΧ",
+    "acdehijkmoqpstyxABEHIJKMOPSCTYXaikvoptuABEZHIKMNOPTYX")
 _LOG_PII_KEYS = frozenset({
     "username", "globalname", "displayname", "nickname", "nick", "email", "mail", "phone", "accountname",
     "channelhandle", "handle", "firstname", "lastname", "fullname", "givenname", "familyname", "user",
@@ -662,7 +678,14 @@ _LOG_PII_QUOTED_KEYS = frozenset({
     "title", "name", "artist", "artists", "album", "author", "uploader", "channel", "description", "query", "q",
     "searchquery", "playlist", "text", "label", "subtitle", "byline", "owner"})
 _LOG_VALUE_CONNECTORS = ("is ", "was ", "ist ", "war ", "lautet ", "value ", "wert ")
+# Füllwörter zwischen Schlüssel und Wert bei freier Zuordnung: name='SID', value='…' / b'…' / !!str …
+_LOG_LOOSE_FILLERS = tuple(connector.strip() for connector in _LOG_VALUE_CONNECTORS) + ("str", "b")
+_LOG_LOOSE_WINDOW = 32                  # so weit hinter dem Schlüssel darf der Wert bei freier Zuordnung beginnen
+_LOG_CONTINUATION_LINES = 64            # so viele Folgezeilen eines umbrochenen Werts werden mitgeschwärzt
 _LOG_BARE_VALUE_END = frozenset(" \t\r\n;,&'\"})]>")
+_LOG_LOOSE_VALUE_END = _LOG_BARE_VALUE_END | {"<"}
+# Hinter "schlüssel:" oder "schlüssel=" beginnt mit diesen Zeichen kein Wert, sondern Syntax ("=> ", ": [", ": >-")
+_LOG_JUNK_VALUE_START = frozenset(" \t\r\n<>([{|=:")
 _LOG_COOKIE_VALUE_END = frozenset(" \t\r\n;'\"")       # Cookie-Werte enthalten "&", "," und Klammern
 _LOG_PLAIN_VALUES = frozenset({"none", "null", "true", "false", "nil", "undefined", "unknown", "unbekannt"})
 # Ausnahmen, deren Text Bezeichner in Anführungszeichen nennt ('NoneType', 'keyring'), keine Inhalte
@@ -679,6 +702,9 @@ def _log_key_tier(name):
     """Ordnet einen Schlüsselnamen ein: header, strong, cookie, weak, pii, pii_quoted oder None."""
     if len(name) > 64:
         return None
+    if not name.isascii():
+        name = unicodedata.normalize("NFKD", name).translate(_LOG_CONFUSABLES)
+        name = "".join(ch for ch in name if not unicodedata.combining(ch))
     lowered = name.lower()
     key = lowered.replace("_", "").replace("-", "")
     if len(key) < 1 or key.isdigit():
@@ -687,10 +713,12 @@ def _log_key_tier(name):
         return "header"
     if lowered.startswith(("__secure-", "__host-")):
         return "cookie"
+    if key in _LOG_STRONG_KEYS:
+        return "strong"
     for part in _LOG_STRONG_PARTS:
         if part in key:
             return "strong"
-    if key in _LOG_COOKIE_KEYS or key.endswith(("sid", "sidcc", "sidts")):
+    if key in _LOG_COOKIE_KEYS or key.endswith(("sid", "sidcc", "sidts")) or "visitorinfo" in key:
         return "cookie"
     if key in _LOG_WEAK_KEYS:
         return "weak"
@@ -759,6 +787,8 @@ def _log_value_end(text, start, to_line_end=False, stops=None):
     limit = min(n, start + LOG_TOKEN_MAX_LEN)
     stops = _LOG_BARE_VALUE_END if stops is None else stops
     while i < limit and text[i] not in stops:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in "rnt":
+            break                       # "\\r", "\\n", "\\t": Leerraum in der Schreibweise von repr() und _log_escape
         if text[i] == "[":
             # Eine bereits eingesetzte Marke ("[Benutzer]") gehört als Ganzes zum Wert
             marker = next((m for m in _LOG_MARKERS if text.startswith(m, i)), "")
@@ -766,6 +796,20 @@ def _log_value_end(text, start, to_line_end=False, stops=None):
             continue
         i += 1
     return i, False
+
+
+def _log_skip_blanks(text, pos):
+    """Überspringt bis zu 8 Leerzeichen/Tabulatoren - auch "\\t" in der Schreibweise von _log_escape."""
+    n = len(text)
+    i = pos
+    for _ in range(8):
+        if i < n and text[i] in " \t":
+            i += 1
+        elif text.startswith("\\t", i):
+            i += 2
+        else:
+            break
+    return i
 
 
 def _log_separator(text, pos):
@@ -779,15 +823,9 @@ def _log_separator(text, pos):
     elif i < n and text[i] in "\"'":
         i += 1
         quoted = True
-    j = i
-    while j < n and j - i < 8 and text[j] in " \t":
-        j += 1
+    j = _log_skip_blanks(text, i)
     if j < n and text[j] in ":=":
-        j += 1
-        k = j
-        while k < n and k - j < 8 and text[k] in " \t":
-            k += 1
-        return k, "eq"
+        return _log_skip_blanks(text, j + 1), "eq"
     if j > i and not quoted:
         for connector in _LOG_VALUE_CONNECTORS:
             if text.startswith(connector, j):
@@ -798,14 +836,91 @@ def _log_separator(text, pos):
 
 
 def _log_looks_random(value):
-    """Für "token <wert>" ohne Trennzeichen: sieht das nächste Wort wie ein Wert aus (nicht wie Prosa)?"""
-    core = value.strip("\"'")
+    """Für "token <wert>" ohne festes Trennzeichen: sieht das nächste Wort wie ein Wert aus (nicht wie Prosa)?"""
+    core = value.strip("\"'\\")
     if len(core) < 4:
         return False
-    if any(ch.isdigit() for ch in core) or len(core) >= 16:
+    if any(ch.isdigit() for ch in core):
         return True
-    letters = [ch for ch in core if ch.isalpha()]
-    return len(letters) >= 8 and _log_word_coverage(core, len(letters)) < 0.5
+    # Hinter einem Schlüsselnamen genügt wenig: "gefunden" und "expired" bleiben, "cagushjZAnz" nicht
+    return len(core) >= 8 and sum(ch.isalpha() for ch in core) >= 4 and _log_naturalness(core) < _LOG_LM_KEYED_BELOW
+
+
+def _log_loose_value_start(text, pos):
+    """Freie Zuordnung: Beginn des nächsten Worts hinter einem Schlüsselnamen oder None.
+
+    Für Formen ohne ":" oder "=" direkt am Schlüssel: ('SAPISID', '…'), name='SAPISID', value='…',
+    <SAPISID>…, "SAPISID\t…", "SAPISID => …", "--password …", "token:\n    …", vollbreite Trenner.
+    Übersprungen werden höchstens _LOG_LOOSE_WINDOW Zeichen, die weder Buchstabe noch Ziffer sind
+    (darunter ein Zeilenumbruch), dazu Füllwörter wie "value". Der Aufrufer schwärzt nur, wenn das
+    gefundene Wort wie ein Zufallswert aussieht - "Token (HTTP 403)" bleibt also stehen.
+    """
+    n = len(text)
+    limit = min(n, pos + _LOG_LOOSE_WINDOW)
+    i = pos
+    newlines = 0
+    while i < limit:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in "tnr\"'":
+            i += 2                      # "\t", "\n" und \" in der Darstellung einer Zeichenkette
+            continue
+        if not (ch.isalnum() or ch == "_"):
+            if ch == "[" and text.startswith(_LOG_MARKERS, i):
+                return None             # bereits ersetzt
+            if ch == "\n":
+                newlines += 1
+                if newlines > 1:
+                    return None
+            i += 1
+            continue
+        for filler in _LOG_LOOSE_FILLERS:
+            after = i + len(filler)
+            if text.startswith(filler, i) and after < n and not (text[after].isalnum() or text[after] == "_"):
+                i = after
+                break
+        else:
+            # Ein Anführungszeichen direkt davor gehört zum Wert (dann endet er am schließenden)
+            if i >= pos + 2 and text[i - 2:i] in ('\\"', "\\'"):
+                return i - 2
+            if i > pos and text[i - 1] in "\"'":
+                return i - 1
+            return i
+    return None
+
+
+def _log_continuation_end(text, end):
+    """Ende eines Werts, der über mehrere Zeilen umbrochen ist (gefaltete Kopfzeile, MIME, "\\" am Zeilenende).
+
+    Eine Folgezeile zählt dazu, wenn sie aus einem einzigen Wort besteht, das wie ein Zufallswert
+    aussieht - eingerückt (RFC-5322-Faltung) genügt, dass es kein lesbares Wort ist.
+    """
+    n = len(text)
+    for _ in range(_LOG_CONTINUATION_LINES):
+        if text.startswith("\r\n", end):
+            line = end + 2
+        elif end < n and text[end] == "\n":
+            line = end + 1
+        else:
+            break
+        start = line
+        while start < n and start - line < 16 and text[start] in " \t":
+            start += 1
+        stop = start
+        limit = min(n, start + LOG_TOKEN_MAX_LEN)
+        while stop < limit and not text[stop].isspace():
+            stop += 1
+        rest = stop
+        while rest < n and rest - stop < 16 and text[rest] in " \t\r":
+            rest += 1
+        if stop == start or (rest < n and text[rest] != "\n"):
+            break                       # leere Zeile oder mehrere Wörter: normale nächste Zeile
+        word = text[start:stop]
+        if word.startswith(_LOG_MARKERS):
+            break
+        if not (_log_looks_random(word) or (start > line and len(word) >= 8 and _log_naturalness(word) < len(word) // 2)):
+            break
+        end = stop
+    return end
 
 
 def _redact_key_values(text):
@@ -827,14 +942,26 @@ def _redact_key_values(text):
         tier = _log_cached_key_tier(match.group())
         if tier is None:
             continue
+        # Namen, die nur ein Geheimnis bezeichnen können, finden ihren Wert auch ohne ":" oder "="
+        loose = tier in ("strong", "cookie")
+        kind = None
+        start = n
         separator = _log_separator(text, pos)
-        if separator is None:
-            continue
-        start, kind = separator
+        if separator is not None:
+            start, kind = separator
+            if text.startswith((LOG_REDACTED, LOG_MASKED), start):
+                continue
+            if loose and (kind == "ws" or start >= n or text[start] in _LOG_JUNK_VALUE_START or text.startswith("!!", start)):
+                kind = None
+        if kind is None:
+            found = _log_loose_value_start(text, pos) if loose else None
+            if found is None:
+                continue
+            start, kind = found, "loose"
         if start >= n or text.startswith((LOG_REDACTED, LOG_MASKED), start):
             continue
         key_quoted = match.start() > 0 and text[match.start() - 1] in "\"'"
-        if kind == "ws" and (tier not in ("strong", "pii") or (tier == "pii" and len(match.group()) < 8)):
+        if kind == "ws" and (tier != "pii" or len(match.group()) < 8):
             continue
         if tier == "pii_quoted" and not key_quoted:
             continue
@@ -847,21 +974,36 @@ def _redact_key_values(text):
             while end < limit and text[end] not in ".;,:\n()[]{}":
                 end += 1
             to_line_end = False
+        elif kind == "loose":
+            end, to_line_end = _log_value_end(text, start, stops=_LOG_LOOSE_VALUE_END)
         else:
             end, to_line_end = _log_value_end(text, start, to_line_end=tier == "header",
                                               stops=_LOG_COOKIE_VALUE_END if tier == "cookie" else None)
         value = text[start:end]
-        if not value.strip():
+        if not value.strip() or _LOG_ESCAPED_SPACE_RE.fullmatch(value):
             continue
-        if kind == "ws" and tier == "strong" and not _log_looks_random(value):
-            continue
+        if kind == "loose":
+            if any(marker in value for marker in _LOG_MARKERS):
+                continue                # diesen Wert hat eine andere Regel bereits ersetzt
+            core = value.strip("\"'\\.,:;!?)")
+            # Hinter einem Cookie-Namen (SID, VISITOR_INFO1_LIVE) bleibt nur ein gewöhnliches Wort stehen
+            # ("SID fehlt"); hinter "token" oder "password" steht öfter Prosa, dort entscheidet das Sprachmodell.
+            # In ".../SID/<wert>/info" zählt der erste Abschnitt.
+            head = core.partition("/")[0]
+            if not (_log_looks_random(value) or _log_looks_random(head)
+                    or (tier == "cookie" and len(head) >= 8 and not _LOG_PLAIN_WORD_RE.fullmatch(head))):
+                continue
         bare = value.strip("\"'").lower()
         if tier in ("weak", "pii", "pii_quoted") and bare in _LOG_PLAIN_VALUES:
             continue
         if tier == "weak":
             digits = sum(ch.isdigit() for ch in bare)
-            if not digits or (bare.isdigit() and digits <= 5):
-                continue                # "code=403", "key=Space": kein Geheimnis
+            if bare.isdigit() and digits <= 5:
+                continue                # "code=403": kein Geheimnis
+            if not digits and not (len(bare) >= 8 and _log_looks_random(bare)):
+                continue                # "key=Space", "code=invalid_grant"
+        if tier not in ("pii", "pii_quoted"):
+            end = _log_continuation_end(text, end)
         out.append(text[last:start])
         out.append(LOG_MASKED if tier in ("pii", "pii_quoted") else LOG_REDACTED)
         last = pos = end
@@ -901,11 +1043,31 @@ def _redact_log_url(match):
     return f"{scheme}://{host}{path}{tail}{trailing}"
 
 
+def _redact_bare_query(match):
+    """Abfrage-Teil ohne Schema davor: entfällt bis auf die Video-ID ("watch?v=<ID>&feature=share")."""
+    query = match.group(0)
+    if _LOG_VIDEO_QUERY_RE.fullmatch(query):
+        return query
+    video = _LOG_URL_VIDEO_RE.search(query.rstrip(".,;:!)"))
+    return f"?v={video.group(1)}" if video else "?…"
+
+
+def _log_plain_pair(name, value):
+    """In einer "a=1; b=2"-Folge ohne bekannte Namen: Werte, die erkennbar kein Geheimnis sind.
+
+    "id=dQw4w9WgXcQ; ext=webm" hat die Form einer Cookie-Kopfzeile, ist aber eine Diagnosezeile.
+    """
+    if _LOG_PLAIN_PAIR_RE.fullmatch(value):
+        return True                     # kurzes Wort oder kleine Zahl: "ext=webm", "tries=3"
+    key = name.strip().lower().replace("_", "").replace("-", "")
+    return key in ("id", "videoid", "vid", "v") and re.fullmatch(r"[A-Za-z0-9_-]{11}", value) is not None
+
+
 def _redact_cookie_run(match):
     parts = []
     for segment in match.group(0).split(";"):
         name, eq, value = segment.partition("=")
-        if eq and value and not value.startswith((LOG_REDACTED, LOG_MASKED)):
+        if eq and value and not value.startswith((LOG_REDACTED, LOG_MASKED)) and not _log_plain_pair(name, value):
             segment = f"{name}={LOG_REDACTED}"
         parts.append(segment)
     return ";".join(parts)
@@ -918,12 +1080,65 @@ def _log_word_coverage(text, letters):
     return sum(len(word) for word in _LOG_WORD_RE.findall(text)) / letters
 
 
+# --- Sprachmodell: Bezeichner oder Zufallswert? ------------------------------
+# Ohne Schlüsselwort davor muss die Schwärzung einem Abschnitt selbst ansehen, ob er ein Name ist
+# ("QThreadPoolThread") oder ein Cookie/Token ("hJ8kLmN0pQrStUvW"). Dazu werden zwei Modelle Zeichen
+# für Zeichen verglichen: "Bezeichner" (Häufigkeiten aus Quelltexten) gegen "gleichverteilter Zufall"
+# über dem Base64-Alphabet. Jede Ziffer der Tabellen ist log2 des Wahrscheinlichkeitsverhältnisses + 5
+# (also 0 = "32-mal eher Zufall", 9 = "16-mal eher Bezeichner"); die Summe über alle Zeichen ist die
+# Wertung. Erzeugt mit tools/log_letter_model.py - nicht von Hand ändern.
+_LOG_LM_START = "65665554523555562665544322"
+_LOG_LM_CLASS = "6206550642776320"
+_LOG_LM_PAIRS = (
+    "05651250503756050767443340734472216507346405646120527142721750653282154752103063358330710513630554520230"
+    "53674442402557243776243530623466208005337306556220405332815660054652066453102271138101702543710546500030"
+    "44655450001658640566040304704180005031007503628000305344834170051553137442503073358310701623730155520050"
+    "75238110602352670153500020626664725043245301674400204456244030466756075564530171337214602722650746512040"
+    "20131001100544230454901000734583416044546304664320405152732560343356226762304062438306701432630665512152"
+    "56545540500667360767100100723092217000326102311010007234730670042663166331310065657503600441370348220432"
+    "3454643260065657247623411161019303600433630115503043"
+)
+_LOG_LM_OPAQUE_BELOW = -4               # unter dieser Wertung gilt ein Abschnitt als Zufallswert
+_LOG_LM_KEYED_BELOW = 4                 # dasselbe für das Wort direkt hinter einem Schlüsselnamen (strenger)
+_LOG_LM_START_BITS = tuple(int(digit) - 5 for digit in _LOG_LM_START)
+_LOG_LM_CLASS_BITS = tuple(int(digit) - 5 for digit in _LOG_LM_CLASS)
+_LOG_LM_PAIR_BITS = tuple(int(digit) - 5 for digit in "".join(_LOG_LM_PAIRS))
+
+
+def _log_naturalness(text):
+    """Wertung eines Abschnitts: deutlich positiv für Bezeichner und Wörter, deutlich negativ für Zufall.
+
+    Gezählt werden die Abfolge der Zeichenklassen (klein, groß, Ziffer, sonstiges) und, innerhalb von
+    Wörtern, die Abfolge der Buchstaben. Ein Durchlauf, keine Muster - die Laufzeit ist linear.
+    """
+    total = 0
+    previous = letter = -1
+    for ch in text:
+        if "a" <= ch <= "z":
+            kind, index = 0, ord(ch) - 97
+        elif "A" <= ch <= "Z":
+            kind, index = 1, ord(ch) - 65
+        else:
+            kind, index = (2 if ch.isdigit() else 3), -1
+        if previous >= 0:
+            total += _LOG_LM_CLASS_BITS[previous * 4 + kind]
+        if index >= 0:
+            if letter >= 0 and (kind == 0 or previous == 1):
+                total += _LOG_LM_PAIR_BITS[letter * 26 + index]     # "ab", "Ab", "AB" - nicht über "aB" hinweg
+            elif kind == 0:
+                total += _LOG_LM_START_BITS[index]
+        letter = index
+        previous = kind
+    return total
+
+
 def _log_is_opaque(atom):
     """Sieht ein Abschnitt aus [A-Za-z0-9_+-] nach einem Zufallswert aus (Token, Cookie, Hash)?
 
     Video-IDs (11 Zeichen) bleiben lesbar, ebenso Wörter, Modul- und Dateinamen,
-    Versionen und Speicheradressen. Ab 12 Zeichen entscheidet, ob die Buchstaben
-    Wörter bilden; die alten, strengeren Grenzen (24/32 Zeichen) gelten unabhängig davon.
+    Versionen und Speicheradressen. Ab 12 Zeichen entscheidet das Sprachmodell
+    (_log_naturalness); ohne Ziffer nur bei gemischter Schreibung ab 16 Zeichen. Lange
+    Hex-Werte gelten immer als Wert.
     """
     core = atom.strip("_-+")
     n = len(core)
@@ -941,16 +1156,13 @@ def _log_is_opaque(atom):
     for piece in re.split(r"[_+-]", core) if n >= 32 else ():
         if len(piece) >= 32 and (not piece.isalpha() or all(ch in "abcdefABCDEF" for ch in piece)):
             return True                 # Hex-Hashes und lange Kennungen, auch als "a_<hash>"
-    if n >= 24 and digits and lower and upper:
-        return True
     if letters < 6:
         return False                    # Zahlen, Zeitstempel
     if digits >= 4 and n >= 16 and letters == sum(ch in "abcdefABCDEF" for ch in core):
         return True                     # kürzere Hex-Werte ("cafe…" zählt sonst als Wort)
-    coverage = _log_word_coverage(core, letters)
-    if digits:
-        return coverage < 0.5
-    return bool(lower and upper) and n >= 16 and coverage < 0.34
+    if not digits and not (lower and upper and n >= 16):
+        return False                    # reine Klein- oder Großschreibung ohne Ziffer: Wörter, Konstanten
+    return _log_naturalness(core) < _LOG_LM_OPAQUE_BELOW
 
 
 def _log_is_natural(part):
@@ -989,6 +1201,14 @@ def _redact_opaque_run(match):
         i = j + 1
     if not any(marks):
         return run
+    # Die andere Hälfte eines "<zufall>/<zufall>"-Paars liest sich manchmal wie ein Wort ("obsvdodccaEst-ktk"):
+    # neben einem geschwärzten Abschnitt genügt, dass sie kein klarer Bezeichner ist
+    for i, part in enumerate(parts):
+        if marks[i] or len(part) < 12:
+            continue
+        neighbours = [k for k in (i - 1, i + 1) if 0 <= k < len(parts) and pieces[2 * min(i, k) + 1] == "/"]
+        if any(marks[k] for k in neighbours) and _log_naturalness(part) < len(part) // 2:
+            marks[i] = True
     # "<zufall>.GaBcDe.<zufall>" (Discord-Token): kurze, nicht wortartige Nachbarn gehören dazu
     for i, part in enumerate(parts):
         if marks[i] or len(part) < 4 or not any(ch.isalpha() for ch in part) or _log_is_natural(part):
@@ -1100,14 +1320,15 @@ def _redact_core(text):
     text = _LOG_WINDOWS_HOME_RE.sub(r"\1[Benutzer]", text)
     text = _LOG_URL_RE.sub(_redact_log_url, text)
     # Abfrage-Teil ohne Schema davor ("/youtubei/v1/browse?alt=json&key=…"); "?v=<Video-ID>" bleibt
-    text = _LOG_QUERY_RE.sub(lambda m: m.group(0) if _LOG_VIDEO_QUERY_RE.fullmatch(m.group(0)) else "?…", text)
+    text = _LOG_QUERY_RE.sub(_redact_bare_query, text)
     # Zugangsdaten und Adressen vor den Schlüssel- und Zufallswert-Regeln: sonst verschluckt eine
     # davon den Benutzernamen und "…:passwort@host" bliebe ohne erkennbaren Anfang stehen
     text = _LOG_USERINFO_RE.sub(LOG_REDACTED + "@", text)
     text = _LOG_EMAIL_RE.sub("[E-Mail]", text)
     text, open_values = _redact_key_values(text)
     open_end = open_end or open_values
-    text = _LOG_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {LOG_REDACTED}", text)
+    text = _LOG_AUTH_SCHEME_RE.sub(
+        lambda m: m.group(0) if _LOG_ESCAPED_SPACE_RE.fullmatch(m.group(2)) else f"{m.group(1)} {LOG_REDACTED}", text)
     text = _LOG_COOKIE_RUN_RE.sub(_redact_cookie_run, text)
     text = _LOG_UUID_RE.sub(LOG_REDACTED, text)
     text = _LOG_OPAQUE_RUN_RE.sub(_redact_opaque_run, text)
@@ -1232,6 +1453,11 @@ def _redact_log_text(text, keep_newlines=True, limit=None):
     if len(text) > LOG_TOKEN_MAX_LEN:
         # Ein "Wort" dieser Länge ist nie eine lesbare Diagnose - und kein Muster soll es ansehen müssen
         text = re.sub(r"\S+", lambda m: LOG_REDACTED if len(m.group(0)) > LOG_TOKEN_MAX_LEN else m.group(0), text)
+    if not text.isascii() or not text.isprintable():
+        # Nicht druckbare Zeichen schon jetzt sichtbar machen (Zeilenumbruch und Tabulator erst am Ende):
+        # die Regeln sehen dann denselben Text wie bei einem zweiten Durchlauf - die Schwärzung bleibt
+        # idempotent, auch wenn aus einem Surrogat "\ud800" wird.
+        text = _LOG_EXOTIC_RE.sub(_log_escape_char, text)
     out = []
     skip_line = False
     for chunk in _log_chunks(text):
