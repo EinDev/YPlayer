@@ -2263,11 +2263,18 @@ class TrackRowWidget(QWidget):
 
     def __init__(self, track, is_queue=False, is_playing=False, is_fav=False):
         super().__init__()
-        self.track = track
+        self.track = track if isinstance(track, dict) else {}
         self.is_queue = is_queue
         self.is_playing = is_playing
         self.is_fav = is_fav
         self.init_ui()
+
+    def _text(self, key, default=""):
+        # Metadaten stammen von YouTube bzw. aus JSON-Dateien: None/Zahlen abfangen
+        value = self.track.get(key)
+        if value is None or value == "":
+            return default
+        return value if isinstance(value, str) else str(value)
 
     def init_ui(self):
         layout = QHBoxLayout(self)
@@ -2284,19 +2291,26 @@ class TrackRowWidget(QWidget):
         info_layout.setSpacing(2)
 
         title_color = "#38bdf8" if self.is_playing else "#f8fafc"
-        self.title_lbl = QLabel(self.track.get("title", ""))
+        self.title_lbl = QLabel()
+        # Fremdtexte niemals als Rich-Text/HTML interpretieren
+        self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.title_lbl.setText(self._text("title"))
         self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {title_color};")
         self.title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.title_lbl.setWordWrap(False)
 
-        self.artist_lbl = QLabel(self.track.get("uploader", ""))
+        self.artist_lbl = QLabel()
+        self.artist_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.artist_lbl.setText(self._text("uploader"))
         self.artist_lbl.setStyleSheet("font-size: 11px; color: #8e99ac;")
 
         info_layout.addWidget(self.title_lbl)
         info_layout.addWidget(self.artist_lbl)
         layout.addLayout(info_layout, 1)
 
-        dur_lbl = QLabel(self.track.get("duration", "--:--"))
+        dur_lbl = QLabel()
+        dur_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        dur_lbl.setText(self._text("duration", "--:--"))
         dur_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-family: monospace;")
         dur_lbl.setFixedWidth(52)
         dur_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -2340,6 +2354,9 @@ class TrackRowWidget(QWidget):
 
     def update_fav_icon(self, is_fav):
         self.is_fav = is_fav
+        if not hasattr(self, "fav_btn"):
+            # Warteschlangen-Zeilen besitzen keinen Favoriten-Button
+            return
         if self.is_fav:
             self.fav_btn.setIcon(IconFactory.heart(filled=True, color="#38bdf8", size=16))
             self.fav_btn.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);")
@@ -2348,7 +2365,13 @@ class TrackRowWidget(QWidget):
             self.fav_btn.setStyleSheet("")
 
     def set_thumbnail(self, pixmap):
-        self.thumb_label.setPixmap(pixmap)
+        if pixmap is None or pixmap.isNull():
+            return
+        try:
+            self.thumb_label.setPixmap(pixmap)
+        except RuntimeError:
+            # Zeile wurde inzwischen von Qt gelöscht (Liste neu aufgebaut)
+            pass
 
 
 # -----------------------------------------------------------------------------
@@ -2356,6 +2379,13 @@ class TrackRowWidget(QWidget):
 # -----------------------------------------------------------------------------
 class YPlayerWindow(QMainWindow):
     thumb_loaded_signal = pyqtSignal(str, bytes)
+    # Bereits im Pool-Thread dekodierte & verkleinerte Thumbnails (entlastet den UI-Thread)
+    thumb_image_signal = pyqtSignal(str, QImage)
+
+    THUMB_CACHE_MAX = 400        # Maximale Anzahl Pixmaps im Speicher (LRU)
+    THUMB_MAX_EDGE = 240         # Thumbnails werden vor dem Cachen verkleinert
+    THUMB_RETRY_SECONDS = 30     # Frühestens dann wird ein Thumbnail erneut angefordert
+    POPULATE_BATCH = 100         # Zeilen-Widgets pro Durchlauf (Rest folgt asynchron)
 
     def __init__(self):
         super().__init__()
@@ -2366,16 +2396,23 @@ class YPlayerWindow(QMainWindow):
         # State
         self.queue = []
         self.current_index = -1
-        self.favorites = load_json(FAVORITES_FILE, [])
-        self.history = load_json(HISTORY_FILE, [])
+        self.favorites = self._sanitize_tracks(load_json(FAVORITES_FILE, []))
+        self.history = self._sanitize_tracks(load_json(HISTORY_FILE, []))[:100]
         self.repeat_mode = "off"
         self.is_shuffle = False
         self.is_seeking = False
         self.cached_pixmaps = {}
+        self._thumb_waiters = {}        # Track-ID -> WeakSet wartender Zeilen
+        self._thumb_requested_at = {}   # Track-ID -> Zeitpunkt der letzten Anfrage
+        self._worker_tokens = {}        # Worker-Attribut -> aktuelle Anfrage-Nummer
+        self._retired_workers = []      # Abgelöste, aber noch laufende Worker
+        self.search_results = []
 
-        # Einstellungen
-        self.settings = load_json(SETTINGS_FILE, {"discord_rpc": True, "google_auto_login": False})
+        # Einstellungen (Dateien können beschädigt/manipuliert sein -> validieren)
+        self.settings = self._sanitize_settings(load_json(SETTINGS_FILE, None))
         self.google_account_info = load_json(GOOGLE_ACCOUNT_FILE, None)
+        if not isinstance(self.google_account_info, dict):
+            self.google_account_info = None
 
         # Google / YTMusic Instanz (Auto-Login standardmäßig AUS)
         if self.settings.get("google_auto_login", False):
@@ -2398,12 +2435,17 @@ class YPlayerWindow(QMainWindow):
         self.thread_pool = QThreadPool()
         self.thread_pool.setMaxThreadCount(4)
         self.thumb_loaded_signal.connect(self.on_thumb_loaded)
+        self.thumb_image_signal.connect(self._apply_thumbnail)
 
         self.search_worker = None
         self.download_worker = None
         self.google_account_worker = None
+        self.google_worker = None
 
         self.discord_user = load_discord_session()
+        if not (isinstance(self.discord_user, dict)
+                and self.discord_user.get("id") and isinstance(self.discord_user.get("username"), str)):
+            self.discord_user = None
 
         # Discord Rich Presence Engine
         self.discord_worker = DiscordRPCWorker()
@@ -2423,6 +2465,49 @@ class YPlayerWindow(QMainWindow):
             self.switch_view(PAGE_HOME)
         else:
             self.switch_view(PAGE_DISCORD_LOGIN)
+
+    @staticmethod
+    def _sanitize_tracks(data, dedupe=True):
+        """Bereinigt Track-Listen aus Dateien/Netzwerk: nur Dicts mit gültiger ID bleiben."""
+        if not isinstance(data, list):
+            return []
+        result = []
+        seen = set()
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            t_id = entry.get("id")
+            if not isinstance(t_id, str) or not t_id.strip():
+                continue
+            if dedupe:
+                if t_id in seen:
+                    continue
+                seen.add(t_id)
+            track = dict(entry)
+            for key, default in (("title", "Unbekannter Titel"), ("uploader", "Unbekannter Interpret"), ("duration", "--:--")):
+                value = track.get(key)
+                if isinstance(value, str) and value:
+                    continue
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    track[key] = str(value)
+                else:
+                    track[key] = default
+            if not isinstance(track.get("thumbnail"), str):
+                track["thumbnail"] = ""
+            result.append(track)
+        return result
+
+    @staticmethod
+    def _sanitize_settings(data):
+        """Stellt sicher, dass die Einstellungen ein Dict mit gültigen Typen sind."""
+        defaults = {"discord_rpc": True, "google_auto_login": False}
+        if not isinstance(data, dict):
+            return dict(defaults)
+        settings = dict(data)
+        for key, default in defaults.items():
+            if not isinstance(settings.get(key), bool):
+                settings[key] = default
+        return settings
 
     def init_ui(self):
         central = QWidget()
@@ -2476,9 +2561,11 @@ class YPlayerWindow(QMainWindow):
         gc_names.setSpacing(1)
 
         self.lbl_google_username = QLabel("GOOGLE KONTO")
+        self.lbl_google_username.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_google_username.setStyleSheet("font-size: 11px; font-weight: 700; color: #f8fafc;")
 
         self.lbl_google_handle = QLabel("Nicht angemeldet")
+        self.lbl_google_handle.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_google_handle.setStyleSheet("font-size: 10px; color: #8e99ac;")
 
         gc_names.addWidget(self.lbl_google_username)
@@ -2526,9 +2613,11 @@ class YPlayerWindow(QMainWindow):
         dc_names.setSpacing(1)
 
         self.lbl_discord_username = QLabel("DISCORD KONTO")
+        self.lbl_discord_username.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_discord_username.setStyleSheet("font-size: 11px; font-weight: 700; color: #f8fafc;")
 
         self.lbl_discord_handle = QLabel("Nicht angemeldet")
+        self.lbl_discord_handle.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_discord_handle.setStyleSheet("font-size: 10px; color: #8e99ac;")
 
         dc_names.addWidget(self.lbl_discord_username)
@@ -2699,6 +2788,7 @@ class YPlayerWindow(QMainWindow):
 
         s_header = QHBoxLayout()
         self.lbl_search_header = QLabel("SUCHERGEBNISSE")
+        self.lbl_search_header.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_search_header.setObjectName("section_title")
         s_header.addWidget(self.lbl_search_header)
         s_header.addStretch()
@@ -2723,6 +2813,7 @@ class YPlayerWindow(QMainWindow):
 
         p_header = QHBoxLayout()
         self.lbl_playlists_title = QLabel("MEINE GOOGLE PLAYLISTS")
+        self.lbl_playlists_title.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_playlists_title.setObjectName("section_title")
         p_header.addWidget(self.lbl_playlists_title)
         p_header.addStretch()
@@ -2754,6 +2845,7 @@ class YPlayerWindow(QMainWindow):
         pd_header.addWidget(btn_back_p)
 
         self.lbl_pdetail_title = QLabel("PLAYLIST INHALT")
+        self.lbl_pdetail_title.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_pdetail_title.setObjectName("section_title")
         pd_header.addWidget(self.lbl_pdetail_title)
         pd_header.addStretch()
@@ -2778,6 +2870,7 @@ class YPlayerWindow(QMainWindow):
 
         a_header = QHBoxLayout()
         self.lbl_albums_title = QLabel("MEINE GOOGLE ALBEN")
+        self.lbl_albums_title.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_albums_title.setObjectName("section_title")
         a_header.addWidget(self.lbl_albums_title)
         a_header.addStretch()
@@ -2809,6 +2902,7 @@ class YPlayerWindow(QMainWindow):
         ad_header.addWidget(btn_back_a)
 
         self.lbl_adetail_title = QLabel("ALBUM TITEL")
+        self.lbl_adetail_title.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_adetail_title.setObjectName("section_title")
         ad_header.addWidget(self.lbl_adetail_title)
         ad_header.addStretch()
@@ -2833,6 +2927,7 @@ class YPlayerWindow(QMainWindow):
 
         l_header = QHBoxLayout()
         self.lbl_liked_title = QLabel("LIEBLINGSLIEDER")
+        self.lbl_liked_title.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_liked_title.setObjectName("section_title")
         l_header.addWidget(self.lbl_liked_title)
         l_header.addStretch()
@@ -2952,11 +3047,13 @@ class YPlayerWindow(QMainWindow):
         meta_box.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self.current_title_lbl = QLabel("Kein Titel ausgewählt")
+        self.current_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.current_title_lbl.setStyleSheet("font-weight: 700; font-size: 14px; color: #f8fafc;")
         self.current_title_lbl.setFixedWidth(230)
         self.current_title_lbl.setWordWrap(False)
 
         self.current_artist_lbl = QLabel("Bereit zum Abspielen")
+        self.current_artist_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.current_artist_lbl.setStyleSheet("font-size: 12px; color: #8e99ac;")
         self.current_artist_lbl.setFixedWidth(230)
 
@@ -3055,6 +3152,7 @@ class YPlayerWindow(QMainWindow):
         right_box.setSpacing(12)
 
         self.lbl_stream_status = QLabel("BEREIT")
+        self.lbl_stream_status.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_stream_status.setStyleSheet("font-size: 11px; color: #64748b; font-weight: 700; letter-spacing: 0.5px;")
         right_box.addWidget(self.lbl_stream_status)
 
@@ -3365,6 +3463,7 @@ class YPlayerWindow(QMainWindow):
 
         # Status Label
         self.lbl_login_status = QLabel("Bereit zur Anmeldung")
+        self.lbl_login_status.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_login_status.setObjectName("login_status_lbl")
         self.lbl_login_status.setStyleSheet("font-size: 11px; color: #8e99ac; font-weight: 600;")
         self.lbl_login_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3700,21 +3799,32 @@ class YPlayerWindow(QMainWindow):
     # Shortcuts
     # -------------------------------------------------------------------------
     def setup_shortcuts(self):
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self.toggle_play_pause)
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self.seek_relative(5000))
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self.seek_relative(-5000))
-        QShortcut(QKeySequence(Qt.Key.Key_N), self, self.play_next)
-        QShortcut(QKeySequence(Qt.Key.Key_P), self, self.play_prev)
-        QShortcut(QKeySequence(Qt.Key.Key_M), self, self.toggle_mute)
-        QShortcut(QKeySequence(Qt.Key.Key_F), self, self.toggle_current_favorite)
+        # Hinweis: Solange das Suchfeld den Fokus hat, beansprucht QLineEdit diese
+        # Tasten selbst (ShortcutOverride) - Tippen löst also keine Shortcuts aus.
+        self.shortcuts = []
+        bindings = [
+            (Qt.Key.Key_Space, self.toggle_play_pause, False),
+            (Qt.Key.Key_Right, lambda: self.seek_relative(5000), True),
+            (Qt.Key.Key_Left, lambda: self.seek_relative(-5000), True),
+            (Qt.Key.Key_N, self.play_next, False),
+            (Qt.Key.Key_P, self.play_prev, False),
+            (Qt.Key.Key_M, self.toggle_mute, False),
+            (Qt.Key.Key_F, self.toggle_current_favorite, False),
+        ]
+        for key, handler, auto_repeat in bindings:
+            shortcut = QShortcut(QKeySequence(key), self, handler)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            # Gedrückt gehaltene Tasten sollen nicht dauernd umschalten/überspringen
+            shortcut.setAutoRepeat(auto_repeat)
+            self.shortcuts.append(shortcut)
 
     # -------------------------------------------------------------------------
     # Google Account Handhabung
     # -------------------------------------------------------------------------
     def get_google_avatar_pixmap(self, size=32):
-        if self.google_account_info:
+        if isinstance(self.google_account_info, dict):
             av_path = self.google_account_info.get("avatar_path")
-            if av_path and os.path.exists(av_path):
+            if isinstance(av_path, str) and av_path and os.path.exists(av_path):
                 try:
                     pix = QPixmap(av_path)
                     if not pix.isNull():
@@ -3722,6 +3832,13 @@ class YPlayerWindow(QMainWindow):
                 except Exception:
                     pass
         return None
+
+    def _google_login_running(self):
+        worker = getattr(self, "google_worker", None)
+        try:
+            return worker is not None and worker.isRunning()
+        except RuntimeError:
+            return False
 
     def update_google_status_ui(self):
         if not hasattr(self, "google_card"):
@@ -3736,12 +3853,15 @@ class YPlayerWindow(QMainWindow):
                 self.btn_google_autologin.setText("AUS")
                 self.btn_google_autologin.setStyleSheet("background-color: #1a1e2b; color: #64748b; border: 1px solid #282e40; font-size: 10px; font-weight: 700; border-radius: 4px;")
 
+        # Während ein Login läuft, darf kein zweiter gestartet werden
+        self.btn_google_auth.setEnabled(not self._google_login_running())
+
         if self.yt_instance:
             username = "Google-Konto"
             handle = "Verbunden"
-            if self.google_account_info:
-                username = self.google_account_info.get("accountName") or username
-                handle = self.google_account_info.get("channelHandle") or handle
+            if isinstance(self.google_account_info, dict):
+                username = str(self.google_account_info.get("accountName") or username)
+                handle = str(self.google_account_info.get("channelHandle") or handle)
 
             pix = self.get_google_avatar_pixmap(32)
             if not pix:
@@ -3779,17 +3899,77 @@ class YPlayerWindow(QMainWindow):
     def fetch_google_account_info(self):
         if not self.yt_instance:
             return
-        self.google_account_worker = GoogleAccountWorker(self.yt_instance)
-        self.google_account_worker.finished.connect(self.on_google_account_info_loaded)
-        self.google_account_worker.error.connect(lambda e: None)
-        self.google_account_worker.start()
+        self._start_worker(
+            "google_account_worker", GoogleAccountWorker(self.yt_instance),
+            self.on_google_account_info_loaded, self._on_google_account_error
+        )
 
     def on_google_account_info_loaded(self, info):
+        # Ergebnis verwerfen, falls inzwischen abgemeldet wurde oder Daten unbrauchbar sind
+        if not self.yt_instance or not isinstance(info, dict):
+            return
         self.google_account_info = info
         save_json(GOOGLE_ACCOUNT_FILE, info)
         self.update_google_status_ui()
 
+    def _on_google_account_error(self, message):
+        if self._is_google_auth_error(message):
+            self._expire_google_session()
+
+    @staticmethod
+    def _is_google_auth_error(message):
+        """Erkennt Fehlermeldungen, die auf eine abgelaufene/ungültige Google-Sitzung hindeuten."""
+        text = str(message or "").lower()
+        markers = ("http 401", "unauthorized", "unauthenticated", "please provide authentication", "sign in")
+        return any(m in text for m in markers)
+
+    def _clear_google_session(self):
+        """Entfernt die Google-Sitzung vollständig: Speicher, Dateien, Avatar und geladene Listen."""
+        for attr in ("google_account_worker", "playlists_worker", "pdetail_worker",
+                     "albums_worker", "adetail_worker", "liked_worker"):
+            self._invalidate_worker(attr)
+
+        files = [SESSION_FILE, GOOGLE_ACCOUNT_FILE]
+        if isinstance(self.google_account_info, dict):
+            av_path = self.google_account_info.get("avatar_path")
+            if isinstance(av_path, str) and av_path:
+                av_file = Path(av_path)
+                # Pfad stammt aus einer JSON-Datei: nur eigene Avatar-Dateien im Cache löschen
+                if av_file.parent == CACHE_THUMBS and av_file.name.startswith("google_avatar_"):
+                    files.append(av_file)
+        for f in files:
+            try:
+                f.unlink(missing_ok=True)
+            except OSError as e:
+                print(f"[YPlayer] Fehler beim Löschen von {f.name}: {e}")
+
+        self.yt_instance = None
+        self.google_account_info = None
+        self.playlists_data = []
+        self.albums_data = []
+        self.current_playlist_tracks = []
+        self.current_album_tracks = []
+        self.current_liked_tracks = []
+        for list_w in (self.list_playlists, self.list_pdetail, self.list_albums, self.list_adetail, self.list_liked):
+            self._clear_list(list_w)
+        self.update_google_status_ui()
+
+    def _expire_google_session(self):
+        """Die gespeicherte Sitzung wird von Google abgelehnt: als abgemeldet darstellen."""
+        if not self.yt_instance:
+            return
+        self._clear_google_session()
+        if self.content_stack.currentIndex() in (PAGE_PLAYLISTS, PAGE_PLAYLIST_DETAIL, PAGE_ALBUMS, PAGE_ALBUM_DETAIL, PAGE_LIKED):
+            self.switch_view(PAGE_HOME)
+        QMessageBox.warning(
+            self, "Google-Sitzung abgelaufen",
+            "Deine Google-Sitzung ist abgelaufen oder ungültig.\nBitte melde dich erneut an."
+        )
+
     def handle_google_auth(self):
+        if self._google_login_running():
+            return
+
         if self.yt_instance:
             reply = QMessageBox.question(
                 self,
@@ -3799,13 +3979,7 @@ class YPlayerWindow(QMainWindow):
                 QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
-                if SESSION_FILE.exists():
-                    SESSION_FILE.unlink(missing_ok=True)
-                if GOOGLE_ACCOUNT_FILE.exists():
-                    GOOGLE_ACCOUNT_FILE.unlink(missing_ok=True)
-                self.yt_instance = None
-                self.google_account_info = None
-                self.update_google_status_ui()
+                self._clear_google_session()
                 QMessageBox.information(self, "Abgemeldet", "Google-Konto wurde getrennt.")
                 self.switch_view(PAGE_HOME)
             return
@@ -3824,19 +3998,24 @@ class YPlayerWindow(QMainWindow):
 
         # Falls keine Sitzung existiert, aus Firefox-Cookies importieren
         self.lbl_google_status.setText("● VERBINDE MIT BROWSER...")
-        self.google_worker = GoogleLoginWorker()
-        self.google_worker.finished.connect(self.on_google_login_finished)
-        self.google_worker.start()
+        self._start_worker("google_worker", GoogleLoginWorker(), self.on_google_login_finished)
+        self.btn_google_auth.setEnabled(False)
 
     def on_google_login_finished(self, success, message):
-        if success:
-            self.yt_instance = build_ytmusic_from_saved()
+        saved_yt = build_ytmusic_from_saved() if success else None
+        if success and not saved_yt:
+            message = "Die gespeicherte Sitzung konnte nicht geladen werden."
+        if saved_yt:
+            self.yt_instance = saved_yt
             self.update_google_status_ui()
+            # Der Login-Worker ist an dieser Stelle fertig: Button wieder freigeben
+            self.btn_google_auth.setEnabled(True)
             self.fetch_google_account_info()
             QMessageBox.information(self, "Erfolg", "Erfolgreich mit deinem Google-Konto verbunden!\nDeine Playlists und Alben sind jetzt verfügbar.")
             self.refresh_home_view()
         else:
             self.update_google_status_ui()
+            self.btn_google_auth.setEnabled(True)
             QMessageBox.warning(self, "Anmeldung", f"Konnte nicht anmelden: {message}\n\nTipp: Stelle sicher, dass du in Firefox auf youtube.com angemeldet bist.")
 
     # -------------------------------------------------------------------------
@@ -4126,6 +4305,9 @@ class YPlayerWindow(QMainWindow):
     def update_nav_active(self, current_page):
         if not hasattr(self, "nav_buttons"):
             return
+        # Detail-Seiten gehören optisch zu ihrer Übersichtsseite
+        parent_pages = {PAGE_PLAYLIST_DETAIL: PAGE_PLAYLISTS, PAGE_ALBUM_DETAIL: PAGE_ALBUMS}
+        current_page = parent_pages.get(current_page, current_page)
         for page, btn in self.nav_buttons.items():
             if page == current_page:
                 btn.setStyleSheet("background-color: #171b26; color: #f8fafc; border-color: #2b3345; font-weight: 700;")
@@ -4141,6 +4323,109 @@ class YPlayerWindow(QMainWindow):
             self.lbl_card_favs_sub.setText(f"{len(self.favorites)} Favoriten")
 
     # -------------------------------------------------------------------------
+    # Worker-Verwaltung (Lebensdauer & veraltete Ergebnisse)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _worker_running(worker):
+        try:
+            return worker is not None and worker.isRunning()
+        except RuntimeError:
+            return False
+
+    def _retire_worker(self, attr):
+        """Hält einen evtl. noch laufenden Worker am Leben, bis sein Thread beendet ist."""
+        self._retired_workers = [w for w in self._retired_workers if self._worker_running(w)]
+        old = getattr(self, attr, None)
+        if old is not None and self._worker_running(old) and old not in self._retired_workers:
+            self._retired_workers.append(old)
+
+    def _invalidate_worker(self, attr):
+        """Verwirft das Ergebnis eines laufenden Workers (z.B. nach dem Abmelden)."""
+        self._retire_worker(attr)
+        self._worker_tokens[attr] = self._worker_tokens.get(attr, 0) + 1
+        setattr(self, attr, None)
+
+    def _start_worker(self, attr, worker, on_result, on_error=None):
+        """Startet `worker` als aktuellen Worker für `attr`.
+
+        Ein noch laufender Vorgänger wird nicht abgebrochen (kein terminate()), sondern
+        bis zu seinem Ende referenziert; seine Signale werden über die Anfrage-Nummer
+        als veraltet erkannt und ignoriert.
+        """
+        from functools import partial
+
+        self._retire_worker(attr)
+        token = self._worker_tokens.get(attr, 0) + 1
+        self._worker_tokens[attr] = token
+        setattr(self, attr, worker)
+        worker.finished.connect(partial(self._deliver_worker_signal, attr, token, on_result))
+        if on_error is not None:
+            worker.error.connect(partial(self._deliver_worker_signal, attr, token, on_error))
+        worker.start()
+
+    def _deliver_worker_signal(self, attr, token, handler, *args):
+        if self._worker_tokens.get(attr) != token:
+            return  # Ergebnis einer überholten Anfrage
+        handler(*args)
+
+    def _on_google_view_error(self, label, message):
+        """Fehler beim Laden einer Google-Ansicht: abgelaufene Sitzung erkennen, sonst anzeigen."""
+        if self._is_google_auth_error(message):
+            self._expire_google_session()
+            return
+        label.setText(f"Fehler: {message}")
+
+    # -------------------------------------------------------------------------
+    # Hilfsfunktionen für YouTube-Music-Daten (Felder können fehlen oder None sein)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _ytm_text(value, default=""):
+        if value is None or value == "":
+            return default
+        return value if isinstance(value, str) else str(value)
+
+    @staticmethod
+    def _ytm_thumb_url(entry):
+        thumbs = entry.get("thumbnails") if isinstance(entry, dict) else None
+        if isinstance(thumbs, list) and thumbs and isinstance(thumbs[-1], dict):
+            url = thumbs[-1].get("url")
+            if isinstance(url, str):
+                return url
+        return ""
+
+    @staticmethod
+    def _ytm_artist_names(entry):
+        artists = entry.get("artists") if isinstance(entry, dict) else None
+        if not isinstance(artists, list):
+            return ""
+        names = [a.get("name") for a in artists if isinstance(a, dict)]
+        return ", ".join(n for n in names if isinstance(n, str) and n)
+
+    def _convert_ytm_tracks(self, raw_tracks, fallback_artist="Unbekannt"):
+        tracks = []
+        if not isinstance(raw_tracks, list):
+            return tracks
+        for t in raw_tracks:
+            if not isinstance(t, dict):
+                continue
+            video_id = t.get("videoId")
+            if not isinstance(video_id, str) or not video_id:
+                continue
+            tracks.append({
+                "id": video_id,
+                "title": self._ytm_text(t.get("title"), "Unbekannter Titel"),
+                "uploader": self._ytm_artist_names(t) or fallback_artist,
+                "duration": self._ytm_text(t.get("duration"), "--:--"),
+                "thumbnail": self._ytm_thumb_url(t) or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+            })
+        return tracks
+
+    def _clear_list(self, list_widget):
+        """Leert eine Liste und bricht einen evtl. noch laufenden schrittweisen Aufbau ab."""
+        list_widget._populate_gen = getattr(list_widget, "_populate_gen", 0) + 1
+        list_widget.clear()
+
+    # -------------------------------------------------------------------------
     # Google Playlists View
     # -------------------------------------------------------------------------
     def open_playlists_view(self):
@@ -4149,45 +4434,45 @@ class YPlayerWindow(QMainWindow):
             return
 
         self.switch_view(PAGE_PLAYLISTS)
-        self.list_playlists.clear()
+        self._clear_list(self.list_playlists)
+        self.playlists_data = []
         self.lbl_playlists_title.setText("LADE PLAYLISTS...")
 
-        self.playlists_worker = PlaylistsWorker(self.yt_instance)
-        self.playlists_worker.finished.connect(self.on_playlists_loaded)
-        self.playlists_worker.error.connect(lambda e: self.lbl_playlists_title.setText(f"Fehler: {e}"))
-        self.playlists_worker.start()
+        self._start_worker(
+            "playlists_worker", PlaylistsWorker(self.yt_instance),
+            self.on_playlists_loaded,
+            lambda e: self._on_google_view_error(self.lbl_playlists_title, e)
+        )
 
     def on_playlists_loaded(self, playlists):
+        playlists = [p for p in (playlists if isinstance(playlists, list) else []) if isinstance(p, dict) and p.get("playlistId")]
         self.playlists_data = playlists
         self.lbl_playlists_title.setText(f"MEINE GOOGLE PLAYLISTS ({len(playlists)})")
-        self.list_playlists.clear()
+        self._clear_list(self.list_playlists)
 
         for p in playlists:
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, 56))
 
-            thumb_url = ""
-            if p.get("thumbnails"):
-                thumb_url = p["thumbnails"][-1].get("url", "")
-
+            count = p.get("count")
             track_repr = {
-                "id": p.get("playlistId"),
-                "title": p.get("title", "Unbenannte Playlist"),
-                "uploader": f"{p.get('count', '')} Titel",
+                "id": self._ytm_text(p.get("playlistId")),
+                "title": self._ytm_text(p.get("title"), "Unbenannte Playlist"),
+                "uploader": f"{count} Titel" if count not in (None, "") else "Playlist",
                 "duration": "PLAYLIST",
-                "thumbnail": thumb_url
+                "thumbnail": self._ytm_thumb_url(p)
             }
 
             row = TrackRowWidget(track_repr, is_queue=False)
             row.play_btn.setToolTip("Playlist öffnen")
             row.play_btn.clicked.disconnect()
-            row.play_btn.clicked.connect(lambda checked, pl=p: self.open_playlist_detail(pl))
+            row.play_btn.clicked.connect(lambda checked=False, pl=p: self.open_playlist_detail(pl))
             row.queue_btn.hide()
             row.fav_btn.hide()
 
-            self.request_thumbnail(track_repr, row)
             self.list_playlists.addItem(item)
             self.list_playlists.setItemWidget(item, row)
+            self.request_thumbnail(track_repr, row)
 
     def on_playlist_item_clicked(self, item):
         row = self.list_playlists.row(item)
@@ -4195,38 +4480,34 @@ class YPlayerWindow(QMainWindow):
             self.open_playlist_detail(self.playlists_data[row])
 
     def open_playlist_detail(self, playlist):
+        if not self.yt_instance:
+            self.handle_google_auth()
+            return
+        if not isinstance(playlist, dict):
+            return
+
         self.switch_view(PAGE_PLAYLIST_DETAIL)
         pid = playlist.get("playlistId")
-        title = playlist.get("title", "Playlist")
+        title = self._ytm_text(playlist.get("title"), "Playlist")
+        self._clear_list(self.list_pdetail)
+        self.current_playlist_tracks = []
+        if not pid:
+            self._invalidate_worker("pdetail_worker")
+            self.lbl_pdetail_title.setText(f"{title.upper()} (NICHT VERFÜGBAR)")
+            return
         self.lbl_pdetail_title.setText(f"{title.upper()} (LADE TITEL...)")
-        self.list_pdetail.clear()
 
-        self.pdetail_worker = PlaylistTracksWorker(self.yt_instance, pid)
-        self.pdetail_worker.finished.connect(self.on_playlist_detail_loaded)
-        self.pdetail_worker.error.connect(lambda e: self.lbl_pdetail_title.setText(f"Fehler: {e}"))
-        self.pdetail_worker.start()
+        self._start_worker(
+            "pdetail_worker", PlaylistTracksWorker(self.yt_instance, pid),
+            self.on_playlist_detail_loaded,
+            lambda e: self._on_google_view_error(self.lbl_pdetail_title, e)
+        )
 
     def on_playlist_detail_loaded(self, data):
-        title = data.get("title", "Playlist")
-        raw_tracks = data.get("tracks", [])
-        self.current_playlist_tracks = []
-
-        for t in raw_tracks:
-            if not t or not t.get("videoId"):
-                continue
-            dur = t.get("duration") or "--:--"
-            artists = ", ".join([a.get("name", "") for a in t.get("artists", [])]) or "Unbekannt"
-            thumb = ""
-            if t.get("thumbnails"):
-                thumb = t["thumbnails"][-1].get("url", "")
-
-            self.current_playlist_tracks.append({
-                "id": t.get("videoId"),
-                "title": t.get("title", "Unbekannter Titel"),
-                "uploader": artists,
-                "duration": dur,
-                "thumbnail": thumb or f"https://i.ytimg.com/vi/{t.get('videoId')}/hqdefault.jpg"
-            })
+        if not isinstance(data, dict):
+            data = {}
+        title = self._ytm_text(data.get("title"), "Playlist")
+        self.current_playlist_tracks = self._convert_ytm_tracks(data.get("tracks"))
 
         self.lbl_pdetail_title.setText(f"{title.upper()} ({len(self.current_playlist_tracks)} TITEL)")
         self.populate_list(self.list_pdetail, self.current_playlist_tracks, is_queue=False)
@@ -4251,46 +4532,44 @@ class YPlayerWindow(QMainWindow):
             return
 
         self.switch_view(PAGE_ALBUMS)
-        self.list_albums.clear()
+        self._clear_list(self.list_albums)
+        self.albums_data = []
         self.lbl_albums_title.setText("LADE ALBEN...")
 
-        self.albums_worker = AlbumsWorker(self.yt_instance)
-        self.albums_worker.finished.connect(self.on_albums_loaded)
-        self.albums_worker.error.connect(lambda e: self.lbl_albums_title.setText(f"Fehler: {e}"))
-        self.albums_worker.start()
+        self._start_worker(
+            "albums_worker", AlbumsWorker(self.yt_instance),
+            self.on_albums_loaded,
+            lambda e: self._on_google_view_error(self.lbl_albums_title, e)
+        )
 
     def on_albums_loaded(self, albums):
+        albums = [a for a in (albums if isinstance(albums, list) else []) if isinstance(a, dict) and a.get("browseId")]
         self.albums_data = albums
         self.lbl_albums_title.setText(f"MEINE GOOGLE ALBEN ({len(albums)})")
-        self.list_albums.clear()
+        self._clear_list(self.list_albums)
 
         for a in albums:
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, 56))
 
-            thumb_url = ""
-            if a.get("thumbnails"):
-                thumb_url = a["thumbnails"][-1].get("url", "")
-            artists = ", ".join([art.get("name", "") for art in a.get("artists", [])]) or a.get("year", "")
-
             track_repr = {
-                "id": a.get("browseId"),
-                "title": a.get("title", "Unbekanntes Album"),
-                "uploader": artists,
+                "id": self._ytm_text(a.get("browseId")),
+                "title": self._ytm_text(a.get("title"), "Unbekanntes Album"),
+                "uploader": self._ytm_artist_names(a) or self._ytm_text(a.get("year")),
                 "duration": "ALBUM",
-                "thumbnail": thumb_url
+                "thumbnail": self._ytm_thumb_url(a)
             }
 
             row = TrackRowWidget(track_repr, is_queue=False)
             row.play_btn.setToolTip("Album öffnen")
             row.play_btn.clicked.disconnect()
-            row.play_btn.clicked.connect(lambda checked, alb=a: self.open_album_detail(alb))
+            row.play_btn.clicked.connect(lambda checked=False, alb=a: self.open_album_detail(alb))
             row.queue_btn.hide()
             row.fav_btn.hide()
 
-            self.request_thumbnail(track_repr, row)
             self.list_albums.addItem(item)
             self.list_albums.setItemWidget(item, row)
+            self.request_thumbnail(track_repr, row)
 
     def on_album_item_clicked(self, item):
         row = self.list_albums.row(item)
@@ -4298,41 +4577,38 @@ class YPlayerWindow(QMainWindow):
             self.open_album_detail(self.albums_data[row])
 
     def open_album_detail(self, album):
+        if not self.yt_instance:
+            self.handle_google_auth()
+            return
+        if not isinstance(album, dict):
+            return
+
         self.switch_view(PAGE_ALBUM_DETAIL)
         bid = album.get("browseId")
-        title = album.get("title", "Album")
+        title = self._ytm_text(album.get("title"), "Album")
+        self._clear_list(self.list_adetail)
+        self.current_album_tracks = []
+        if not bid:
+            self._invalidate_worker("adetail_worker")
+            self.lbl_adetail_title.setText(f"{title.upper()} (NICHT VERFÜGBAR)")
+            return
         self.lbl_adetail_title.setText(f"{title.upper()} (LADE TITEL...)")
-        self.list_adetail.clear()
 
-        self.adetail_worker = AlbumTracksWorker(self.yt_instance, bid)
-        self.adetail_worker.finished.connect(self.on_album_detail_loaded)
-        self.adetail_worker.error.connect(lambda e: self.lbl_adetail_title.setText(f"Fehler: {e}"))
-        self.adetail_worker.start()
+        self._start_worker(
+            "adetail_worker", AlbumTracksWorker(self.yt_instance, bid),
+            self.on_album_detail_loaded,
+            lambda e: self._on_google_view_error(self.lbl_adetail_title, e)
+        )
 
     def on_album_detail_loaded(self, data):
-        title = data.get("title", "Album")
-        artist = ", ".join([a.get("name", "") for a in data.get("artists", [])]) or ""
-        raw_tracks = data.get("tracks", [])
-        self.current_album_tracks = []
+        if not isinstance(data, dict):
+            data = {}
+        title = self._ytm_text(data.get("title"), "Album")
+        artist = self._ytm_artist_names(data)
+        self.current_album_tracks = self._convert_ytm_tracks(data.get("tracks"), fallback_artist=artist or "Unbekannt")
 
-        for t in raw_tracks:
-            if not t or not t.get("videoId"):
-                continue
-            dur = t.get("duration") or "--:--"
-            t_artist = ", ".join([a.get("name", "") for a in t.get("artists", [])]) or artist
-            thumb = ""
-            if t.get("thumbnails"):
-                thumb = t["thumbnails"][-1].get("url", "")
-
-            self.current_album_tracks.append({
-                "id": t.get("videoId"),
-                "title": t.get("title", "Unbekannter Titel"),
-                "uploader": t_artist,
-                "duration": dur,
-                "thumbnail": thumb or f"https://i.ytimg.com/vi/{t.get('videoId')}/hqdefault.jpg"
-            })
-
-        self.lbl_adetail_title.setText(f"{title.upper()} - {artist} ({len(self.current_album_tracks)} TITEL)")
+        heading = f"{title.upper()} - {artist}" if artist else title.upper()
+        self.lbl_adetail_title.setText(f"{heading} ({len(self.current_album_tracks)} TITEL)")
         self.populate_list(self.list_adetail, self.current_album_tracks, is_queue=False)
 
     def play_all_album_tracks(self):
@@ -4355,32 +4631,18 @@ class YPlayerWindow(QMainWindow):
             return
 
         self.switch_view(PAGE_LIKED)
-        self.list_liked.clear()
+        self._clear_list(self.list_liked)
+        self.current_liked_tracks = []
         self.lbl_liked_title.setText("LADE LIEBLINGSLIEDER...")
 
-        self.liked_worker = LikedSongsWorker(self.yt_instance)
-        self.liked_worker.finished.connect(self.on_liked_songs_loaded)
-        self.liked_worker.error.connect(lambda e: self.lbl_liked_title.setText(f"Fehler: {e}"))
-        self.liked_worker.start()
+        self._start_worker(
+            "liked_worker", LikedSongsWorker(self.yt_instance),
+            self.on_liked_songs_loaded,
+            lambda e: self._on_google_view_error(self.lbl_liked_title, e)
+        )
 
     def on_liked_songs_loaded(self, tracks):
-        self.current_liked_tracks = []
-        for t in tracks:
-            if not t or not t.get("videoId"):
-                continue
-            dur = t.get("duration") or "--:--"
-            artists = ", ".join([a.get("name", "") for a in t.get("artists", [])]) or "Unbekannt"
-            thumb = ""
-            if t.get("thumbnails"):
-                thumb = t["thumbnails"][-1].get("url", "")
-
-            self.current_liked_tracks.append({
-                "id": t.get("videoId"),
-                "title": t.get("title", "Unbekannter Titel"),
-                "uploader": artists,
-                "duration": dur,
-                "thumbnail": thumb or f"https://i.ytimg.com/vi/{t.get('videoId')}/hqdefault.jpg"
-            })
+        self.current_liked_tracks = self._convert_ytm_tracks(tracks)
 
         self.lbl_liked_title.setText(f"LIEBLINGSLIEDER ({len(self.current_liked_tracks)} TITEL)")
         self.populate_list(self.list_liked, self.current_liked_tracks, is_queue=False)
@@ -4401,7 +4663,6 @@ class YPlayerWindow(QMainWindow):
     # -------------------------------------------------------------------------
     def trigger_quick_search(self, q):
         self.search_input.setText(q)
-        self.switch_view(PAGE_SEARCH)
         self.start_search()
 
     def start_search(self):
@@ -4411,71 +4672,154 @@ class YPlayerWindow(QMainWindow):
 
         self.switch_view(PAGE_SEARCH)
         self.lbl_search_header.setText(f"SUCHE NACH '{q.upper()}'...")
-        self.list_search.clear()
+        self._clear_list(self.list_search)
+        # Alte Treffer dürfen nach einer neuen (oder fehlgeschlagenen) Suche nicht mehr abspielbar sein
+        self.search_results = []
 
-        if self.search_worker and self.search_worker.isRunning():
-            self.search_worker.terminate()
-
-        self.search_worker = SearchWorker(q)
-        self.search_worker.finished.connect(self.on_search_finished)
-        self.search_worker.error.connect(lambda err: self.lbl_search_header.setText(f"FEHLER: {err}"))
-        self.search_worker.start()
+        # Eine laufende Suche wird nicht hart beendet (terminate() kann den Interpreter
+        # blockieren); ihr Ergebnis wird stattdessen als veraltet verworfen.
+        self._start_worker(
+            "search_worker", SearchWorker(q),
+            self.on_search_finished,
+            lambda err: self.lbl_search_header.setText(f"FEHLER: {err}")
+        )
 
     def on_search_finished(self, results):
+        results = self._sanitize_tracks(results, dedupe=False)
         self.search_results = results
         self.lbl_search_header.setText(f"SUCHERGEBNISSE ({len(results)})")
         self.populate_list(self.list_search, results, is_queue=False)
 
     def populate_list(self, list_widget, tracks, is_queue=False):
+        tracks = [t for t in (tracks or []) if isinstance(t, dict)]
+        gen = getattr(list_widget, "_populate_gen", 0) + 1
+        list_widget._populate_gen = gen
         list_widget.clear()
-        for track in tracks:
+        # Die (billigen) Einträge entstehen sofort, damit Zeilenzahl und Indizes stimmen;
+        # die teuren Zeilen-Widgets folgen blockweise, damit große Listen die UI nicht einfrieren.
+        for _ in tracks:
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, 56))
-            is_playing = (self.current_index >= 0 and self.current_index < len(self.queue) and self.queue[self.current_index]["id"] == track["id"])
-            is_fav = any(f["id"] == track["id"] for f in self.favorites)
-
-            row = TrackRowWidget(track, is_queue=is_queue, is_playing=is_playing, is_fav=is_fav)
-            row.play_requested.connect(self.play_track_now)
-            row.queue_requested.connect(self.add_to_queue)
-            row.fav_requested.connect(self.toggle_favorite)
-            row.remove_requested.connect(self.remove_from_queue)
-
-            self.request_thumbnail(track, row)
             list_widget.addItem(item)
-            list_widget.setItemWidget(item, row)
+        self._populate_rows(list_widget, tracks, is_queue, gen, 0)
+
+    def _populate_rows(self, list_widget, tracks, is_queue, gen, start):
+        from functools import partial
+        from PyQt6.QtCore import QTimer
+
+        try:
+            if getattr(list_widget, "_populate_gen", None) != gen:
+                return  # Liste wurde inzwischen neu befüllt oder geleert
+            current_id = None
+            if 0 <= self.current_index < len(self.queue) and isinstance(self.queue[self.current_index], dict):
+                current_id = self.queue[self.current_index].get("id")
+            fav_ids = {f.get("id") for f in self.favorites if isinstance(f, dict)}
+
+            end = min(start + self.POPULATE_BATCH, len(tracks))
+            for i in range(start, end):
+                item = list_widget.item(i)
+                if item is None:
+                    return
+                track = tracks[i]
+                t_id = track.get("id")
+                is_playing = t_id is not None and t_id == current_id
+                is_fav = t_id is not None and t_id in fav_ids
+
+                row = TrackRowWidget(track, is_queue=is_queue, is_playing=is_playing, is_fav=is_fav)
+                row.play_requested.connect(self.play_track_now)
+                row.queue_requested.connect(self.add_to_queue)
+                row.fav_requested.connect(self.toggle_favorite)
+                row.remove_requested.connect(self.remove_from_queue)
+
+                list_widget.setItemWidget(item, row)
+                self.request_thumbnail(track, row)
+        except RuntimeError:
+            return  # Liste/Fenster wurde inzwischen zerstört
+
+        if end < len(tracks):
+            QTimer.singleShot(0, partial(self._populate_rows, list_widget, tracks, is_queue, gen, end))
 
     def request_thumbnail(self, track, row_widget):
-        t_id = track.get("id")
-        if not t_id:
+        import weakref
+
+        t_id = track.get("id") if isinstance(track, dict) else None
+        if not isinstance(t_id, str) or not t_id:
             return
         if t_id in self.cached_pixmaps:
-            row_widget.set_thumbnail(self.cached_pixmaps[t_id])
+            # Als "zuletzt benutzt" markieren (LRU)
+            pix = self.cached_pixmaps.pop(t_id)
+            self.cached_pixmaps[t_id] = pix
+            row_widget.set_thumbnail(pix)
             return
 
-        def on_done(tid, bytes_data):
-            self.thumb_loaded_signal.emit(tid, bytes_data)
+        waiters = self._thumb_waiters.get(t_id)
+        if waiters is None:
+            waiters = self._thumb_waiters[t_id] = weakref.WeakSet()
+        waiters.add(row_widget)
 
-        task = ThumbnailLoader(track.get("thumbnail"), t_id, on_done)
-        self.thread_pool.start(task)
+        # Dasselbe Thumbnail nicht mehrfach parallel laden (Listen werden häufig neu aufgebaut)
+        now = time.monotonic()
+        last = self._thumb_requested_at.get(t_id)
+        if last is not None and now - last < self.THUMB_RETRY_SECONDS:
+            return
+        if len(self._thumb_requested_at) > 5000:
+            self._thumb_requested_at.clear()
+        self._thumb_requested_at[t_id] = now
+
+        # Nur Web-Adressen laden (keine file:// o.ä. aus manipulierten Daten)
+        url = track.get("thumbnail")
+        if not isinstance(url, str) or not url.lower().startswith(("https://", "http://")):
+            url = None
+
+        max_edge = self.THUMB_MAX_EDGE
+        image_signal = self.thumb_image_signal
+
+        def on_done(tid, bytes_data):
+            # Läuft im Pool-Thread: Dekodieren & Verkleinern blockiert so nicht die UI
+            img = QImage()
+            if not img.loadFromData(bytes_data):
+                return
+            if img.width() > max_edge or img.height() > max_edge:
+                img = img.scaled(max_edge, max_edge, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            try:
+                image_signal.emit(tid, img)
+            except RuntimeError:
+                pass  # Fenster wurde inzwischen geschlossen
+
+        task = ThumbnailLoader(url, t_id, on_done)
+        # Niedrigere Priorität als das Vorladen des nächsten Titels im selben Pool
+        self.thread_pool.start(task, -1)
 
     def on_thumb_loaded(self, t_id, bytes_data):
         img = QImage()
         if img.loadFromData(bytes_data):
-            pix = QPixmap.fromImage(img)
-            self.cached_pixmaps[t_id] = pix
-            lists = [self.list_search, self.list_pdetail, self.list_adetail, self.list_liked, self.list_queue, self.list_favs, self.list_hist]
-            if hasattr(self, "list_home_recent"):
-                lists.insert(0, self.list_home_recent)
-            for list_w in lists:
-                for i in range(list_w.count()):
-                    item = list_w.item(i)
-                    widget = list_w.itemWidget(item)
-                    if widget and widget.track.get("id") == t_id:
-                        widget.set_thumbnail(pix)
+            if img.width() > self.THUMB_MAX_EDGE or img.height() > self.THUMB_MAX_EDGE:
+                img = img.scaled(self.THUMB_MAX_EDGE, self.THUMB_MAX_EDGE, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self._apply_thumbnail(t_id, img)
 
-            if self.current_index >= 0 and self.current_index < len(self.queue):
-                if self.queue[self.current_index].get("id") == t_id:
-                    self.current_thumb.setPixmap(pix)
+    def _apply_thumbnail(self, t_id, img):
+        if img is None or img.isNull():
+            return
+        pix = QPixmap.fromImage(img)
+        self.cached_pixmaps.pop(t_id, None)
+        self.cached_pixmaps[t_id] = pix
+        # Cache begrenzen: älteste (am längsten unbenutzte) Einträge verwerfen
+        while len(self.cached_pixmaps) > self.THUMB_CACHE_MAX:
+            self.cached_pixmaps.pop(next(iter(self.cached_pixmaps)))
+        self._thumb_requested_at.pop(t_id, None)
+
+        # Nur die Zeilen aktualisieren, die auf genau dieses Thumbnail warten
+        waiters = self._thumb_waiters.pop(t_id, None)
+        for widget in (list(waiters) if waiters else []):
+            try:
+                widget.set_thumbnail(pix)
+            except RuntimeError:
+                pass  # Zeile wurde inzwischen gelöscht
+
+        if 0 <= self.current_index < len(self.queue):
+            current = self.queue[self.current_index]
+            if isinstance(current, dict) and current.get("id") == t_id:
+                self.current_thumb.setPixmap(pix)
 
     # -------------------------------------------------------------------------
     # Playback & Audio-Streaming mit Caching
