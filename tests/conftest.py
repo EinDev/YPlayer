@@ -46,6 +46,9 @@ atexit.register(shutil.rmtree, _TMP_HOME, ignore_errors=True)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+_APP_MODULE = None
+
+
 # -----------------------------------------------------------------------------
 # Schutz vor einem stillen Ende des Testlaufs
 #
@@ -221,11 +224,20 @@ def _no_process_exit():
 
 
 def _load_app_module():
-    spec = importlib.util.spec_from_file_location("YPlayer", REPO_ROOT / "YPlayer.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["YPlayer"] = module
-    spec.loader.exec_module(module)
-    return module
+    """Lädt YPlayer.py genau einmal je Testlauf.
+
+    Manche Testdateien brauchen das Modul schon beim Einsammeln (Parametrisierung über
+    yp.SKINS). Ein zweites Laden hinge u. a. einen zweiten Zwischenspeicher an den
+    Logger "yplayer" - es gäbe dann zwei Fassungen des Moduls mit geteiltem Zustand.
+    """
+    global _APP_MODULE
+    if _APP_MODULE is None:
+        spec = importlib.util.spec_from_file_location("YPlayer", REPO_ROOT / "YPlayer.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["YPlayer"] = module
+        spec.loader.exec_module(module)
+        _APP_MODULE = module
+    return _APP_MODULE
 
 
 @pytest.fixture(scope="session")

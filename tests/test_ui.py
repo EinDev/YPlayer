@@ -215,11 +215,12 @@ def test_sanitize_tracks_drops_invalid_entries(yp):
 
 def test_sanitize_settings(yp):
     fn = yp.YPlayerWindow._sanitize_settings
-    assert fn(None) == {"discord_rpc": True, "google_auto_login": False}
-    assert fn([1, 2]) == {"discord_rpc": True, "google_auto_login": False}
+    skin = yp.DEFAULT_SKIN
+    assert fn(None) == {"discord_rpc": True, "google_auto_login": False, "skin": skin}
+    assert fn([1, 2]) == {"discord_rpc": True, "google_auto_login": False, "skin": skin}
     cleaned = fn({"discord_rpc": "nein", "google_auto_login": "yes", "volume": 55})
-    assert cleaned == {"discord_rpc": True, "google_auto_login": False, "volume": 55}
-    assert fn({"discord_rpc": False, "google_auto_login": True}) == {"discord_rpc": False, "google_auto_login": True}
+    assert cleaned == {"discord_rpc": True, "google_auto_login": False, "volume": 55, "skin": skin}
+    assert fn({"discord_rpc": False, "google_auto_login": True}) == {"discord_rpc": False, "google_auto_login": True, "skin": skin}
 
 
 def test_window_survives_corrupt_state_files(yp, qapp):
@@ -233,7 +234,7 @@ def test_window_survives_corrupt_state_files(yp, qapp):
     try:
         assert [f["id"] for f in win.favorites] == ["vid00000001"]
         assert win.history == []
-        assert win.settings == {"discord_rpc": True, "google_auto_login": False}
+        assert win.settings == {"discord_rpc": True, "google_auto_login": False, "skin": yp.DEFAULT_SKIN}
         assert win.google_account_info is None
         assert win.discord_user is None
         assert win.yt_instance is None
@@ -270,7 +271,7 @@ def test_auto_login_only_with_real_boolean(yp, qapp, monkeypatch):
     win = yp.YPlayerWindow()
     try:
         assert built == [1] and win.yt_instance is not None
-        assert win.btn_google_auth.text() == "ABMELDEN"
+        assert win.btn_google_auth.text() == "Abmelden"
         assert win.btn_nav_playlists.isEnabled()
     finally:
         win.close()
@@ -281,7 +282,8 @@ def test_auto_login_only_with_real_boolean(yp, qapp, monkeypatch):
 # -----------------------------------------------------------------------------
 def test_page_indices_match_constants(yp, window):
     stack = window.content_stack
-    assert stack.count() == 11
+    assert stack.count() == 12
+    assert stack.widget(yp.PAGE_DESIGN) is window.view_design
     assert stack.widget(yp.PAGE_HOME) is window.view_home
     assert stack.widget(yp.PAGE_DISCORD_LOGIN) is window.view_discord_login
     expected = {
@@ -311,15 +313,20 @@ def test_labels_for_untrusted_text_are_plain_text(window):
 
 
 def test_nav_highlight_follows_page_and_detail_pages(yp, window):
+    # Der aktive Eintrag wird als Zustand ("active") markiert, nicht über Farben im Code
+    def active(btn):
+        return bool(btn.property("active"))
+
     window.switch_view(yp.PAGE_SEARCH)
-    assert window.btn_nav_search.styleSheet() != ""
-    assert window.btn_nav_home.styleSheet() == ""
+    assert active(window.btn_nav_search)
+    assert not active(window.btn_nav_home)
     window.switch_view(yp.PAGE_PLAYLIST_DETAIL)
-    assert window.btn_nav_playlists.styleSheet() != ""
-    assert window.btn_nav_search.styleSheet() == ""
+    assert active(window.btn_nav_playlists)
+    assert not active(window.btn_nav_search)
     window.switch_view(yp.PAGE_ALBUM_DETAIL)
-    assert window.btn_nav_albums.styleSheet() != ""
-    assert window.btn_nav_playlists.styleSheet() == ""
+    assert active(window.btn_nav_albums)
+    assert not active(window.btn_nav_playlists)
+    assert all(btn.styleSheet() == "" for btn in window.nav_buttons.values())
 
 
 def test_badge_counts(window):
@@ -372,8 +379,8 @@ def test_typing_in_search_field_does_not_trigger_shortcuts(yp, qapp, window):
 
 def test_toggle_shortcuts_do_not_auto_repeat(window):
     by_key = {s.key().toString(): s for s in window.shortcuts}
-    assert set(by_key) == {"Space", "Right", "Left", "N", "P", "M", "F"}
-    for key in ("Space", "N", "P", "M", "F"):
+    assert set(by_key) == {"Space", "Right", "Left", "N", "P", "M", "F", "D"}
+    for key in ("Space", "N", "P", "M", "F", "D"):
         assert by_key[key].autoRepeat() is False
     assert by_key["Right"].autoRepeat() is True
 
@@ -825,7 +832,7 @@ def test_rejected_session_is_reflected_as_logged_out(yp, qapp, window, monkeypat
     # Die Gegenprobe hat kein 401 bestätigt (die Attrappe kennt den Aufruf gar nicht):
     # abgemeldet wird nur im Arbeitsspeicher, die gespeicherte Sitzung bleibt.
     assert yp.SESSION_FILE.exists()
-    assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
+    assert window.btn_google_auth.text() == "Anmelden"
     assert not window.btn_nav_playlists.isEnabled()
     assert window.content_stack.currentIndex() == yp.PAGE_HOME
     assert [c[0] for c in dialogs.calls] == ["warning"]
@@ -869,8 +876,8 @@ def test_logout_clears_memory_files_avatar_and_lists(yp, qapp, window, dialogs, 
     assert not avatar.exists()
     assert window.playlists_data == [] and window.current_liked_tracks == []
     assert window.list_playlists.count() == 0 and window.list_liked.count() == 0
-    assert window.lbl_google_username.text() == "GOOGLE KONTO"
-    assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
+    assert window.lbl_google_username.text() == "Google-Konto"
+    assert window.btn_google_auth.text() == "Anmelden"
     assert not window.btn_nav_liked.isEnabled()
     assert window.content_stack.currentIndex() == yp.PAGE_HOME
     assert [c[0] for c in dialogs.calls] == ["question", "information"]
@@ -954,7 +961,7 @@ def test_double_click_starts_only_one_login_worker(yp, qapp, window, monkeypatch
     assert dialogs.calls[0][0] == "warning"
     assert window.yt_instance is None
     assert window.btn_google_auth.isEnabled()
-    assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
+    assert window.btn_google_auth.text() == "Anmelden"
 
 
 def test_login_success_without_loadable_session_is_reported_as_failure(yp, window, monkeypatch, dialogs):
@@ -962,7 +969,7 @@ def test_login_success_without_loadable_session_is_reported_as_failure(yp, windo
     window.on_google_login_finished(True, "Erfolgreich mit Google angemeldet")
     assert window.yt_instance is None
     assert dialogs.calls[0][0] == "warning"
-    assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
+    assert window.btn_google_auth.text() == "Anmelden"
 
 
 def test_login_success_updates_ui(yp, qapp, window, monkeypatch, dialogs):
@@ -972,7 +979,7 @@ def test_login_success_updates_ui(yp, qapp, window, monkeypatch, dialogs):
     monkeypatch.setattr(yp, "GoogleAccountWorker", lambda yt: worker)
     window.on_google_login_finished(True, "ok")
     assert window.yt_instance is marker
-    assert window.btn_google_auth.text() == "ABMELDEN"
+    assert window.btn_google_auth.text() == "Abmelden"
     assert window.btn_google_auth.isEnabled()
     assert window.btn_nav_albums.isEnabled()
     assert dialogs.calls[0][0] == "information"

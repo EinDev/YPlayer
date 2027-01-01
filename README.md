@@ -6,9 +6,9 @@ Ein minimalistischer, nativer Desktop-Musikplayer für Linux & Windows mit Googl
 
 > YPlayer ist ein inoffizielles Hobbyprojekt und steht in keiner Verbindung zu Google, YouTube oder Discord – siehe [Rechtliches](#rechtliches).
 
-![YPlayer-Startseite mit Schnellzugriff, noch leerem Bereich „Zuletzt gehört“ und sechs Stimmungs-Mixen](docs/screenshot.png)
+![YPlayer-Startseite im Design „Mitternacht“ mit Schnellzugriff, sechs Stimmungs-Mixen und zuletzt gehörten Titeln](docs/screenshot.png)
 
-**Inhalt:** [Funktionen](#funktionen) · [Voraussetzungen](#voraussetzungen) · [Installation](#installation--downloads) · [Tastenkürzel](#tastenkürzel) · [Google-Anmeldung](#google-anmeldung) · [Einstellungen](#einstellungen-settingsjson) · [Datenschutz & Sicherheit](#datenschutz--sicherheit) · [Diagnoseprotokoll](#diagnoseprotokoll) · [Fehlerbehebung](#fehlerbehebung) · [Entwicklung](#entwicklung) · [Projektstruktur](#projektstruktur) · [Rechtliches](#rechtliches) · [Lizenz](#lizenz)
+**Inhalt:** [Funktionen](#funktionen) · [Voraussetzungen](#voraussetzungen) · [Installation](#installation--downloads) · [Tastenkürzel](#tastenkürzel) · [Designs](#designs) · [Google-Anmeldung](#google-anmeldung) · [Einstellungen](#einstellungen-settingsjson) · [Datenschutz & Sicherheit](#datenschutz--sicherheit) · [Diagnoseprotokoll](#diagnoseprotokoll) · [Fehlerbehebung](#fehlerbehebung) · [Entwicklung](#entwicklung) · [Projektstruktur](#projektstruktur) · [Rechtliches](#rechtliches) · [Lizenz](#lizenz)
 
 *English summary:* YPlayer is a small native desktop music player for Linux and Windows (PyQt6) that plays YouTube Music via yt-dlp, with optional Google library access and Discord Rich Presence. The interface and this documentation are in German. Licensed under GPL-3.0-or-later.
 
@@ -26,7 +26,7 @@ Ein minimalistischer, nativer Desktop-Musikplayer für Linux & Windows mit Googl
   - Synchronisiert aktuellen Titel, Interpreten, Cover und Laufzeit in Echtzeit zu Discord.
   - Direkte Schaltfläche „Auf YouTube anhören“ im Discord-Status.
   - Solange kein Discord-Konto angemeldet ist, beginnt YPlayer mit der Seite „Discord-Anmeldung“; „Ohne Discord fortfahren (Gast-Modus)“ überspringt sie. Im Gast-Modus funktioniert alles außer Rich Presence.
-- **Vektor-Design:** Dunkles Studio-Design mit 100 % QtSvg-Vektorsymbolen (keine Emojis auf Schaltflächen).
+- **Designs (Skins):** Mehrere helle und dunkle Designs mit eigenem Charakter, direkt in der Oberfläche wählbar (Seitenleiste → „Design“ oder Taste `D`): jede Karte zeigt eine Miniatur der Oberfläche im jeweiligen Design, ein Klick wendet es sofort an und speichert es – siehe [Designs](#designs). Alle Symbole sind QtSvg-Vektoren (keine Emojis auf Schaltflächen); Begrüßungsfläche, Stimmungs-Kacheln und Platzhalter-Cover werden vom Programm selbst gezeichnet, es werden keine Bilddateien mitgeliefert.
 
 ## Voraussetzungen
 
@@ -130,15 +130,56 @@ Das AppImage lässt sich mit `./build_appimage.sh` selbst bauen; was dafür nöt
 - `P`: Vorheriger Titel (springt nach mehr als 3 Sekunden Laufzeit zuerst an den Titelanfang)
 - `M`: Stummschalten
 - `F`: Aktuellen Titel zu den Favoriten hinzufügen bzw. daraus entfernen
+- `D`: Design-Auswahl öffnen (nochmals `D`: zurück zur vorigen Seite). In der Auswahl wechseln die Pfeiltasten bzw. `Tab` zwischen den Karten, `Enter` oder die `Leertaste` wendet das Design an.
 
-Zufallswiedergabe und Wiederholung haben keine Tastenkürzel; sie werden über die Schaltflächen in der Wiedergabeleiste umgeschaltet. Solange das Suchfeld den Fokus hat, gehen die Tasten als Text in das Feld.
+Zufallswiedergabe und Wiederholung haben keine Tastenkürzel; sie werden über die Schaltflächen in der Wiedergabeleiste umgeschaltet. Solange das Suchfeld den Fokus hat, gehen die Tasten als Text in das Feld. Ein Klick in die Fortschrittsleiste springt genau an die angeklickte Stelle des Titels.
+
+## Designs
+
+Das Design wird in der Oberfläche gewählt: Seitenleiste → „Design“ (oder Taste `D`) öffnet eine Übersicht aller Designs mit Vorschau; ein Klick wendet das Design sofort an und speichert es. Alternativ lässt es sich über den Schlüssel `"skin"` in `settings.json` setzen:
+
+- **Linux:** `~/.local/share/yplayer/settings.json`
+- **Windows:** `%APPDATA%\YPlayer\settings.json`
+
+YPlayer beenden, den Eintrag setzen (fehlt die Datei, genügt eine neue mit genau diesem Inhalt) und neu starten:
+
+```json
+{"skin": "abendrot"}
+```
+
+Es gibt 20 Designs, 13 dunkle und 7 helle:
+
+| `"skin"` | Name | Art | Charakter |
+| --- | --- | --- | --- |
+| `mitternacht` | Mitternacht | dunkel | Tiefes Nachtblau mit kühlem Cyan – der klassische YPlayer-Look (Standard). |
+| `abendrot` | Abendrot | dunkel | Warmes Pflaumendunkel mit Koralle und Magenta wie ein Sonnenuntergang. |
+| `neon` | Neon | dunkel | Synthwave: Schwarzviolett, Pink und Elektro-Cyan, kantig und kontrastreich. |
+| `papier` | Papier | hell | Helles Sepia mit Tinte und Rostrot, wie ein gedrucktes Plattencover. |
+| `tageslicht` | Tageslicht | hell | Klares, kühles Hell mit kräftigem Blau – sachlich und frisch. |
+| `wald` | Wald | dunkel | Tiefer Tannenwald in der Dämmerung: Grünschwarz, Minze und warmes Bernstein. |
+| `graphit` | Graphit | dunkel | Strenges Monochrom in neutralem Graphitgrau mit feinen Bleistiftlinien – Eleganz durch Zurückhaltung. |
+| `ozean` | Ozean | dunkel | Tiefsee: dunkles Petrol, leuchtendes Türkis und Meeresschaum, weich und fließend. |
+| `lava` | Lava | dunkel | Vulkanisch: basaltschwarzes Gestein, glühende Risse in Glutorange und flüssigem Gelb. |
+| `polar` | Polar | hell | Schneeweiß und Eisgrau mit Gletscher-Türkis und Nordlicht-Violett – hell, kühl und luftig. |
+| `sakura` | Sakura | hell | Kirschblüte auf Reispapier: zartes Rosé, tiefes Kirschrot und Pflaume, fein und ruhig. |
+| `terminal` | Terminal | dunkel | Phosphorgrüne Bildröhre mit Bernstein-Akzent – kantig wie eine Textkonsole. |
+| `bernstein` | Bernstein | dunkel | Vintage-HiFi: dunkles Nussbaumbraun, glühendes Bernstein und Messing wie ein Verstärker der 70er. |
+| `lavendel` | Lavendel | hell | Sanftes Pastell: Fliederweiß, Violett und Pfirsich, rund und freundlich. |
+| `kosmos` | Kosmos | dunkel | Tiefer Weltraum: Indigoschwarz, Nebelviolett und Elektroblau unter stillen Sternbildern. |
+| `wueste` | Wüste | hell | Sonniger Sand und heller Lehm mit Terrakotta und staubigem Türkis – Adobe-Stimmung im Südwesten. |
+| `kontrast` | Kontrast | dunkel | Maximaler Kontrast: reines Schwarz, reines Weiß und Signalgelb – für beste Lesbarkeit. |
+| `deko` | Art déco | dunkel | Zwanzigerjahre-Luxus: Flaschengrün und Schwarz, Messinggold und Kupfer, feine Strahlenornamente. |
+| `bauhaus` | Bauhaus | hell | Plakat der Moderne: cremeweißer Grund, Schwarz, Signalrot und Blau, kantig und geometrisch. |
+| `mokka` | Mokka | dunkel | Gemütliches Kaffeehaus: Espressobraun, Milchschaum-Creme und Karamell mit einem Hauch Altrosa. |
+
+Ein unbekannter Wert fällt auf `mitternacht` zurück. Jedes Design erfüllt die Kontrastvorgaben der WCAG 2.1 (Stufe AA); das prüfen die Tests für jedes angemeldete Design automatisch.
 
 ## Google-Anmeldung
 
 YPlayer fragt **kein** Google-Passwort ab und öffnet kein Anmeldefenster. Stattdessen:
 
 1. Im Browser auf [youtube.com](https://www.youtube.com) anmelden – am zuverlässigsten in **Firefox**.
-2. In YPlayer auf „MIT GOOGLE ANMELDEN“ klicken. YPlayer liest die YouTube-Cookies über `yt-dlp` aus dem Browserprofil, behält davon nur die Cookies der Domain `youtube.com` und speichert die Sitzung geschützt – im Schlüsselbund (Linux) bzw. verschlüsselt mit dem Windows-Konto, siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung).
+2. In YPlayer in der Google-Karte der Seitenleiste auf „Anmelden“ klicken. YPlayer liest die YouTube-Cookies über `yt-dlp` aus dem Browserprofil, behält davon nur die Cookies der Domain `youtube.com` und speichert die Sitzung geschützt – im Schlüsselbund (Linux) bzw. verschlüsselt mit dem Windows-Konto, siehe [Schutz der Google-Sitzung](#schutz-der-google-sitzung).
 
 **Welcher Browser?** Standardmäßig probiert YPlayer die Browser der Reihe nach – zuerst den der letzten erfolgreichen Anmeldung, dann Firefox, LibreWolf und die Chromium-Familie (Linux: Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Whale; Windows: Edge, Chrome, Brave, Vivaldi, Opera, Chromium, Whale) – und nimmt den ersten, in dem tatsächlich jemand bei YouTube angemeldet ist. Je Browser wartet YPlayer höchstens 30 Sekunden. Eine Auswahl in der Oberfläche gibt es nicht; wer einen bestimmten Browser erzwingen will, trägt ihn bei beendetem YPlayer in [`settings.json`](#einstellungen-settingsjson) im [Datenverzeichnis](#datenschutz--sicherheit) ein:
 
@@ -163,7 +204,7 @@ YPlayer fragt **kein** Google-Passwort ab und öffnet kein Anmeldefenster. Statt
 
 Unter Windows ist deshalb praktisch **Firefox** der Weg; YPlayer meldet in den anderen Fällen, woran es lag („Chrome muss vollständig geschlossen sein“, „Cookies lassen sich nicht entschlüsseln“). Frisch im Browser angemeldet und YPlayer findet die Sitzung nicht? Den Browser einmal schließen – yt-dlp liest nur die Hauptdatei der Cookie-Datenbank, in der ganz neue Cookies noch fehlen können.
 
-Nach einem Neustart ist YPlayer zunächst wieder abgemeldet; ein Klick auf „MIT GOOGLE ANMELDEN“ verwendet dann die gespeicherte Sitzung, ohne den Browser erneut zu lesen. Der kleine Schalter „AN/AUS“ in der Google-Karte der Seitenleiste aktiviert die automatische Anmeldung beim Programmstart (standardmäßig aus).
+Nach einem Neustart ist YPlayer zunächst wieder abgemeldet; ein Klick auf „Anmelden“ in der Google-Karte verwendet dann die gespeicherte Sitzung, ohne den Browser erneut zu lesen. Der kleine Schalter „AN/AUS“ in der Google-Karte der Seitenleiste aktiviert die automatische Anmeldung beim Programmstart (standardmäßig aus).
 
 Ohne Google-Konto funktionieren Suche, Warteschlange, Favoriten und Verlauf uneingeschränkt.
 
@@ -179,6 +220,7 @@ Die Datei liegt im [Datenverzeichnis](#datenschutz--sicherheit). Die Schalter de
 | `google_browser_profile` | – | Profilname oder -pfad, nur bei fester Browserwahl. |
 | `google_browser_container` | `"none"` | Firefox-Container, aus dem gelesen wird (nur Firefox und LibreWolf). |
 | `google_browser_last` | – | Von YPlayer gepflegt: Browser der letzten erfolgreichen Anmeldung; `auto` probiert ihn zuerst. |
+| `skin` | `"mitternacht"` | Gewähltes Design – von der Design-Auswahl der Oberfläche geschrieben; siehe [Designs](#designs). |
 | `audio_cache_max_mb` | `2048` | Obergrenze des Audio-Caches in MB, `0` = unbegrenzt; siehe [Audio-Cache](#datenschutz--sicherheit). |
 
 ## Datenschutz & Sicherheit
@@ -203,7 +245,7 @@ Dateien im Datenverzeichnis:
 
 Die vollständige Liste samt Hilfsdateien (`<name>.corrupt`, `google_session.logout`) steht in [SECURITY.md](SECURITY.md#welche-daten-yplayer-verarbeitet).
 
-**Abmelden:** Ein Klick auf „ABMELDEN“ in der Google- bzw. Discord-Karte der Seitenleiste meldet das Konto nach Rückfrage ab. Bei Google löscht das die Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`), `google_account.json` und das Profilbild im Cache; bei Discord `discord_session.json` und das Profilbild im Cache. Favoriten, Verlauf, Einstellungen, Audio-Cache und Protokoll bleiben erhalten. Wichtig: Ist die automatische Anmeldung aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Anmeldung im Browser selbst bleibt davon unberührt.
+**Abmelden:** Ein Klick auf „Abmelden“ in der Google- bzw. Discord-Karte der Seitenleiste meldet das Konto nach Rückfrage ab. Bei Google löscht das die Sitzung aus allen Ablagen (Schlüsselbund-Eintrag, `google_session.bin`, `google_session.json`), `google_account.json` und das Profilbild im Cache; bei Discord `discord_session.json` und das Profilbild im Cache. Favoriten, Verlauf, Einstellungen, Audio-Cache und Protokoll bleiben erhalten. Wichtig: Ist die automatische Anmeldung aus, wirkt YPlayer nach einem Neustart abgemeldet, obwohl die Sitzung noch gespeichert ist – zum Löschen erst anmelden und dann abmelden. Die Anmeldung im Browser selbst bleibt davon unberührt.
 
 **yt-dlp-Plugins und -Konfiguration:** YPlayer bindet yt-dlp als Bibliothek ein und schaltet dessen Plugin-Schnittstelle bewusst ab. Plugins, die für das Kommandozeilenprogramm `yt-dlp` installiert sind (z. B. unter `~/.config/yt-dlp/plugins/`), und dessen Konfigurationsdateien (`yt-dlp.conf`) wirken in YPlayer **nicht** – sie liefen sonst in dem Prozess, der die Google-Sitzung hält. Außerdem sind nur die YouTube-Extraktoren freigegeben. Einzelheiten in [SECURITY.md](SECURITY.md).
 
@@ -328,7 +370,7 @@ Nach einem Programmfehler in der Oberfläche läuft YPlayer nach Möglichkeit we
   Lehnt Google die Sitzung ab (abgelaufen oder im Google-Konto beendet), meldet YPlayer das Konto mit dem Hinweis „Google-Sitzung abgelaufen“ ab – danach einfach erneut anmelden; YPlayer liest die Sitzung dann frisch aus dem Browser. Die gespeicherte Sitzung löscht YPlayer erst, wenn eine zweite Prüfung die Ablehnung bestätigt.
 - **Linux: Entsperr-Abfrage des Schlüsselbunds beim Start oder kurzes Hängen bei der Anmeldung:** YPlayer liest die Google-Sitzung aus dem Schlüsselbund. Wer das nicht möchte, startet mit `YPLAYER_SESSION_STORE=file ./run_yplayer.sh` (Ablage als Datei, nur für den eigenen Benutzer lesbar). Beim An- und Abmelden kann die Abfrage trotzdem einmal erscheinen, weil YPlayer dann einen älteren Schlüsselbund-Eintrag entfernt.
 - **Discord wird nicht gefunden:** Bei der Anmeldung versucht YPlayer, die Discord-Desktop-App selbst zu starten, und wartet bis zu 14 Sekunden auf sie. Klappt das nicht (Meldung „Discord konnte nicht automatisch gestartet werden“), Discord von Hand starten und erneut anmelden. Discord im Browser funktioniert nicht. Rich Presence verbindet sich später von selbst wieder, sobald Discord läuft – gestartet wird Discord dafür nicht.
-- **„DISCORD: ANDERES KONTO“:** Im Discord-Client ist ein anderes Konto angemeldet als in YPlayer; Rich Presence ist angehalten. Zum Wechseln in YPlayer von Discord abmelden und neu anmelden.
+- **„● ANDERES KONTO“ in der Discord-Karte:** Im Discord-Client ist ein anderes Konto angemeldet als in YPlayer; Rich Presence ist angehalten. Zum Wechseln in YPlayer von Discord abmelden und neu anmelden.
 
 ### Lieder gehen nicht weiter / Wiedergabe bleibt stehen
 

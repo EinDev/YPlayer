@@ -508,16 +508,21 @@ def test_add_to_queue_prefetches_only_when_the_new_track_is_next(queue, monkeypa
 # ----------------------------------------------------------------------------
 # Wiederholen, Spulen
 # ----------------------------------------------------------------------------
-def test_repeat_button_cycles_off_all_one_off(win):
+def test_repeat_button_cycles_off_all_one_off(yp, win):
+    """Der aktive Zustand ist eine dynamische Eigenschaft (gefärbt vom Stylesheet), kein eigenes Stylesheet."""
+    assert win.repeat_mode == "off" and win.btn_repeat.property("active") is None
+    assert win.btn_repeat.objectName() == "btn_ctrl_round"
+    assert '#btn_ctrl_round[active="true"]' in yp.QSS_TEMPLATE.template
     seen = []
     for _ in range(4):
         win.toggle_repeat()
-        seen.append((win.repeat_mode, win.btn_repeat.toolTip(), bool(win.btn_repeat.styleSheet())))
+        seen.append((win.repeat_mode, win.btn_repeat.toolTip(), win.btn_repeat.property("active"),
+                     win.btn_repeat.styleSheet()))
     assert seen == [
-        ("all", "Wiederholen: Alle", True),
-        ("one", "Wiederholen: 1 Titel", True),
-        ("off", "Wiederholen: Aus", False),
-        ("all", "Wiederholen: Alle", True),
+        ("all", "Wiederholen: Alle", True, ""),
+        ("one", "Wiederholen: 1 Titel", True, ""),
+        ("off", "Wiederholen: Aus", False, ""),
+        ("all", "Wiederholen: Alle", True, ""),
     ]
 
 
@@ -869,16 +874,23 @@ def test_discarding_an_unplayable_file_releases_it_from_the_player_first(yp, que
     assert not path.exists()
 
 
-def test_toggle_shuffle_resets_history_and_marks_the_button(queue):
+def test_toggle_shuffle_resets_history_and_marks_the_button(yp, queue):
     win = queue(3)
+    assert win.btn_shuffle.objectName() == "btn_ctrl_round"
+    assert '#btn_ctrl_round[active="true"]' in yp.QSS_TEMPLATE.template
+    assert win.btn_shuffle.property("active") is None
     win._shuffle_history = [tid(1), tid(2)]
     win.toggle_shuffle()
     assert win.is_shuffle is True and win._shuffle_history == []
-    assert "border-color: #38bdf8" in win.btn_shuffle.styleSheet()
+    assert win.btn_shuffle.property("active") is True
+    assert win.btn_shuffle.styleSheet() == ""           # Zustand statt Farbe im Code
+    assert win.btn_shuffle.toolTip() == "Zufallswiedergabe"
     win._shuffle_history = [tid(3)]
     win.toggle_shuffle()
     assert win.is_shuffle is False and win._shuffle_history == []
+    assert win.btn_shuffle.property("active") is False
     assert win.btn_shuffle.styleSheet() == ""
+    assert win.btn_repeat.property("active") is None    # der Nachbarknopf bleibt unberührt
 
 
 @pytest.mark.parametrize("on_queue_page", [True, False])
@@ -896,42 +908,75 @@ def test_clear_queue_resets_shuffle_history_and_rebuilds_only_the_visible_list(y
 
 @pytest.fixture
 def icons(yp, monkeypatch):
-    """Zeichnet auf, welche Symbole angefordert werden (Name, Farbe, Größe, Zusätze)."""
+    """Zeichnet auf, welche Symbole angefordert werden (Name, Farb-Token, Größe, Zusätze).
+    Jedes gelieferte Symbol ist unterscheidbar; icons.keys[i] ist der cacheKey des i-ten Aufrufs."""
     from PyQt6.QtGui import QIcon
 
-    drawn = []
+    class Drawn(list):
+        keys = []
+
+    drawn = Drawn()
+    drawn.keys = []
     for name in ("repeat", "shuffle", "play", "pause"):
         def make(*args, _name=name, **kwargs):
             drawn.append((_name, *args, *sorted(kwargs.items())))
-            return QIcon()
+            icon = QIcon(QPixmap(2, 2))
+            drawn.keys.append(icon.cacheKey())
+            return icon
         monkeypatch.setattr(yp.IconFactory, name, staticmethod(make))
     return drawn
 
 
 def test_repeat_button_icon_follows_the_mode(win, icons):
     win.repeat_mode = "off"
-    win.toggle_repeat()
-    win.toggle_repeat()
-    win.toggle_repeat()
+    shown = []
+    for _ in range(3):
+        win.toggle_repeat()
+        shown.append(win.btn_repeat.icon().cacheKey())
     assert icons == [
-        ("repeat", "#38bdf8", 18, ("one", False)),      # alle wiederholen
-        ("repeat", "#38bdf8", 18, ("one", True)),       # einen wiederholen
-        ("repeat", "#8e99ac", 18, ("one", False)),      # aus
+        ("repeat", "accent_text", 18, ("one", False)),  # alle wiederholen
+        ("repeat", "accent_text", 18, ("one", True)),   # einen wiederholen
+        ("repeat", "icon", 18, ("one", False)),         # aus
     ]
+    assert shown == icons.keys and len(set(shown)) == 3     # genau das angeforderte Symbol sitzt auf dem Knopf
 
 
 def test_shuffle_button_icon_follows_the_mode(win, icons):
     win.is_shuffle = False
-    win.toggle_shuffle()
-    win.toggle_shuffle()
-    assert icons == [("shuffle", "#38bdf8", 18), ("shuffle", "#8e99ac", 18)]
+    shown = []
+    for _ in range(2):
+        win.toggle_shuffle()
+        shown.append(win.btn_shuffle.icon().cacheKey())
+    assert icons == [("shuffle", "accent_text", 18), ("shuffle", "icon", 18)]
+    assert shown == icons.keys and len(set(shown)) == 2
 
 
 def test_play_button_shows_pause_while_playing_and_play_after_a_failure(yp, queue, icons):
     win = queue(1)
     win.current_index = 0
     win.on_audio_ready(win.queue[0], str(yp.CACHE_AUDIO / f"{tid(1)}.webm"))
-    assert icons == [("pause", "#090a0f", 22)]
+    assert icons == [("pause", "on_accent", 22)]
+    assert win.btn_play_pause.icon().cacheKey() == icons.keys[-1]
+    assert win._play_icon_pause is True             # ein Skin-Wechsel färbt genau dieses Symbol neu
     del icons[:]
     win._handle_track_failure("kaputt")
-    assert icons == [("play", "#090a0f", 22)]
+    assert icons == [("play", "on_accent", 22)]
+    assert win.btn_play_pause.icon().cacheKey() == icons.keys[-1]
+    assert win._play_icon_pause is False
+    assert win.btn_play_pause.styleSheet() == "" and win.btn_play_pause.objectName() == "btn_play_main"
+
+
+def test_skin_change_redraws_the_playback_icons_for_the_shown_state(win, icons):
+    """Nach einem Skin-Wechsel werden Zufall, Wiederholen und Wiedergabe mit denselben Tokens neu gezeichnet."""
+    win.is_shuffle = True
+    win.repeat_mode = "one"
+    win._set_play_icon(True)
+    del icons[:]
+    win._sync_playback_icons()
+    assert sorted(icons) == [
+        ("pause", "on_accent", 22),
+        ("repeat", "accent_text", 18, ("one", True)),
+        ("shuffle", "accent_text", 18),
+    ]
+    assert win.btn_shuffle.property("active") is True and win.btn_repeat.property("active") is True
+    assert win.btn_repeat.toolTip() == "Wiederholen: 1 Titel"

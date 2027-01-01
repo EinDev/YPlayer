@@ -269,7 +269,10 @@ import faulthandler
 import functools
 import hashlib
 import json
+import colorsys
+import contextlib
 import ctypes
+import html
 import importlib.util
 import ipaddress
 import itertools
@@ -289,6 +292,7 @@ import traceback
 import socket
 import struct
 import uuid
+import zlib
 import threading
 import subprocess
 import unicodedata
@@ -298,21 +302,26 @@ import urllib.request
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, TypedDict
+from string import Template
 
 # PyQt6 & QtSvg Imports
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, QUrl, QSize, QRunnable, QThreadPool, QByteArray, QTimer, QBuffer, QIODevice
+    Qt, QThread, pyqtSignal, QUrl, QSize, QRunnable, QThreadPool, QByteArray, QTimer, QBuffer, QIODevice,
+    QRect, QRectF, QPointF, QEvent
 )
 from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QtMsgType, qInstallMessageHandler
 from PyQt6.QtGui import (
-    QPixmap, QImage, QImageReader, QFont, QKeySequence, QShortcut, QIcon, QPainter, QPainterPath
+    QPixmap, QImage, QImageReader, QFont, QFontMetrics, QKeySequence, QShortcut, QIcon, QPainter, QPainterPath,
+    QColor, QLinearGradient, QRadialGradient, QPen, QBrush, QPalette, QGuiApplication, QTextLayout, QTextOption
 )
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QSlider, QListWidget, QListWidgetItem,
-    QStackedWidget, QFrame, QSizePolicy, QMessageBox, QScrollArea, QGridLayout, QAbstractSlider
+    QStackedWidget, QFrame, QSizePolicy, QScrollArea, QGridLayout, QAbstractSlider, QAbstractScrollArea, QSpacerItem,
+    QStyle, QStyleOptionSlider
 )
+from PyQt6.QtWidgets import QMessageBox as QtMessageBox
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 
 # yt-dlp & ytmusicapi
@@ -2223,6 +2232,7 @@ PAGE_QUEUE = 7
 PAGE_FAVORITES = 8
 PAGE_HISTORY = 9
 PAGE_DISCORD_LOGIN = 10
+PAGE_DESIGN = 11
 
 
 def _quarantine_corrupt_file(filepath, reason):
@@ -2510,38 +2520,2908 @@ def find_app_icon():
 
 
 # -----------------------------------------------------------------------------
+# Designs (Skins): Farb-Tokens, abgeleitete Farben, Stylesheet
+# -----------------------------------------------------------------------------
+# Ein Skin ist eine kleine, deklarative Menge von Farb-Tokens plus wenigen
+# Form-Angaben (Eckenradius, Motiv der generierten Grafiken). Alles Weitere -
+# Hover-/Pressed-Töne, Akzentflächen, lesbare Textvarianten der Akzent- und
+# Markenfarben, Verläufe der Kacheln - wird daraus berechnet (build_palette).
+# Literale Farbwerte stehen ausschließlich in BRAND_COLORS, _WHITE/_BLACK und in den
+# register_skin(...)-Aufrufen; tests/test_skins.py schlägt fehl, wenn anderswo wieder
+# ein "#rrggbb" auftaucht.
+
+_WHITE = "#ffffff"
+_BLACK = "#000000"
+
+# Markenfarben: in jedem Skin gleich
+BRAND_COLORS = {
+    "discord": "#5865f2",
+    "on_brand": "#ffffff",
+    "google_blue": "#4285f4",
+    "google_green": "#34a853",
+    "google_yellow": "#fbbc05",
+    "google_red": "#ea4335",
+}
+
+# Tokens, die jeder Skin definieren muss
+SKIN_COLOR_TOKENS = (
+    "bg",               # Hintergrund des Inhaltsbereichs
+    "bg_sidebar",       # Seitenleiste
+    "bg_bar",           # Wiedergabeleiste
+    "surface",          # Karten, Eingabefelder
+    "surface_raised",   # erhöhte Flächen (Tooltips, Menüs, runde Buttons)
+    "border",           # Trennlinien und Rahmen
+    "text",             # Primärtext
+    "text_secondary",   # Sekundärtext, Symbole
+    "text_muted",       # Platzhalter, deaktivierte Elemente
+    "accent",           # Akzentfarbe (Zustände, primäre Aktionen)
+    "accent_alt",       # zweite Akzentfarbe für Verläufe
+    "on_accent",        # Text/Symbole auf Akzentflächen
+    "danger",           # Fehler, destruktive Aktionen
+    "success",          # Erfolg
+)
+
+# Optionale Form-Angaben eines Skins mit ihren Standardwerten. Damit kann sich ein
+# Design über die Farben hinaus unterscheiden, ohne dass Code dupliziert wird.
+SKIN_OPTION_DEFAULTS: dict[str, Any] = {
+    "radius": 8,                # Grundradius in px; daraus entstehen r_sm / r_md / r_lg
+    "round_controls": None,     # runde (True) oder eckige (False) Buttons; None: ab Radius 6 rund
+    "border_width": 1,          # Rahmenstärke von Karten und Eingabefeldern (1 oder 2)
+    "heading_weight": 800,      # Schriftstärke von Seitentiteln und Abschnittsmarken
+    "heading_tracking": 1.2,    # Laufweite der Seitentitel in px
+    "eyebrow_tracking": 1.6,    # Laufweite der kleinen Abschnittsmarken in px
+    "sidebar": "tint",          # Seitenleiste: "plain" (flach), "tint" (Akzentschimmer), "motif" (Schimmer + Motiv)
+    "hero": "accent",           # Begrüßungsfläche: "accent" (kräftiger Verlauf) oder "surface" (zurückhaltend getönt)
+    "motif": "orbs",            # eingebautes Motiv der generierten Grafiken (siehe ArtFactory.MOTIFS)
+    "art": None,                # eigener Motiv-Zeichner: art(painter, w, h, rng, ink) - ink(alpha) liefert die Motivfarbe;
+                                # zusätzlich: ink.alt(alpha) (zweite Farbe), ink.kind ("hero", "tile", "cover",
+                                # "sidebar") und ink.is_dark
+    "art_ink": "auto",          # Motivfarbe auf Kacheln/Covern/Hero: "auto" (Gegenton zu on_accent), "light", "dark",
+                                # "accent" oder "accent_alt" - die Verläufe werden so abgeleitet, dass Text lesbar bleibt
+    "tile_hue_spread": 1.0,     # 0..1: wie weit die Farbtöne der Kacheln und Cover vom Akzent abweichen dürfen
+    "tile_saturation": 1.0,     # 0..1: Obergrenze der Farbsättigung von Kacheln und Covern
+    "tile_colors": None,        # feste Kachelfarben: Liste aus Farben oder (Farbe, Farbe)-Paaren statt Farbton-Verschiebung
+    "hero_tint": 0.20,          # Stärke der Tönung bei hero="surface"
+    "hero_motif_color": None,   # Motivfarbe bei hero="surface": "accent" (Standard) oder "accent_alt"
+    "sidebar_strength": 1.0,    # 0..2: Deckkraft von Schimmer und Motiv im Kopf der Seitenleiste
+    "font_families": None,      # eigene Schriftfamilien (z.B. Monospace); die Standard-Ersatzkette wird angehängt
+    "groove": None,             # eigene Farbe der Schieberegler-Rille (sonst abgeleitet, mindestens 3:1 zur Leiste)
+}
+DEFAULT_SKIN = "mitternacht"
+SKINS: dict[str, dict[str, Any]] = {}
+
+
+def register_skin(skin_id, name, description, colors, **options):
+    """Meldet einen Skin an. Jeder Skin ist ein eigener, in sich geschlossener Block;
+    neue Designs werden einfach als weiterer register_skin(...)-Aufruf angehängt."""
+    unknown = set(options) - set(SKIN_OPTION_DEFAULTS)
+    if unknown:
+        raise ValueError(f"Skin {skin_id!r}: unbekannte Angaben {sorted(unknown)}")
+    missing = [token for token in SKIN_COLOR_TOKENS if token not in colors]
+    if missing:
+        raise ValueError(f"Skin {skin_id!r}: fehlende Farben {missing}")
+    skin = dict(SKIN_OPTION_DEFAULTS)
+    skin.update(options)
+    skin.update({"name": name, "description": description, "colors": dict(colors)})
+    SKINS[skin_id] = skin
+    return skin
+
+
+register_skin(
+    "mitternacht", "Mitternacht",
+    "Tiefes Nachtblau mit kühlem Cyan – der klassische YPlayer-Look",
+    colors={
+        "bg": "#090b11", "bg_sidebar": "#0d1018", "bg_bar": "#0c0f17",
+        "surface": "#131722", "surface_raised": "#1a2030", "border": "#222a3a",
+        "text": "#f1f5f9", "text_secondary": "#a3aec0", "text_muted": "#75819a",
+        "accent": "#38bdf8", "accent_alt": "#818cf8", "on_accent": "#06121c",
+        "danger": "#f87171", "success": "#34d399",
+    },
+    radius=10, motif="orbs", sidebar="motif", tile_hue_spread=0.6,
+)
+
+register_skin(
+    "abendrot", "Abendrot",
+    "Warmes Pflaumendunkel mit Koralle und Magenta wie ein Sonnenuntergang",
+    colors={
+        "bg": "#170d14", "bg_sidebar": "#1e111a", "bg_bar": "#21121c",
+        "surface": "#291622", "surface_raised": "#371d2d", "border": "#4a2a3d",
+        "text": "#fff1e8", "text_secondary": "#dcb5b8", "text_muted": "#a98592",
+        "accent": "#ff9166", "accent_alt": "#f0609a", "on_accent": "#2a0b12",
+        "danger": "#ff6b81", "success": "#8ddf9b",
+    },
+    radius=16, motif="sun", sidebar="tint", heading_tracking=0.6, tile_hue_spread=0.5,
+)
+
+register_skin(
+    "neon", "Neon",
+    "Synthwave: Schwarzviolett, Pink und Elektro-Cyan, kantig und kontrastreich",
+    colors={
+        "bg": "#07010f", "bg_sidebar": "#0c0319", "bg_bar": "#0f041f",
+        "surface": "#150728", "surface_raised": "#210c3d", "border": "#4a1f85",
+        "text": "#ffffff", "text_secondary": "#dccbff", "text_muted": "#a58bdc",
+        "accent": "#ff4fd8", "accent_alt": "#22e6ff", "on_accent": "#16001f",
+        "danger": "#ff5c7a", "success": "#3dff9a",
+    },
+    radius=2, motif="grid", sidebar="motif", border_width=2, heading_tracking=2.4, eyebrow_tracking=2.4,
+    tile_hue_spread=0.5,
+)
+
+register_skin(
+    "papier", "Papier",
+    "Helles Sepia mit Tinte und Rostrot, wie ein gedrucktes Plattencover",
+    colors={
+        "bg": "#f4ecdc", "bg_sidebar": "#ebe0ca", "bg_bar": "#e8dcc4",
+        "surface": "#fbf5e8", "surface_raised": "#fffaf0", "border": "#d3c4a4",
+        "text": "#2b2118", "text_secondary": "#5a4a38", "text_muted": "#7d6c57",
+        "accent": "#a6401b", "accent_alt": "#7a5a12", "on_accent": "#fff8ec",
+        "danger": "#b3261e", "success": "#2e6b3a",
+    },
+    radius=5, motif="lines", sidebar="plain", heading_weight=700, heading_tracking=1.8,
+    # Druckfarben statt Farbkreis: Rostrot, Senf, Ochsenblut, Tinte, Umbra, Moos
+    tile_colors=[
+        ("#a6401b", "#7a5a12"), ("#8a6a1c", "#6b5a1e"), ("#8e2a22", "#7a3418"),
+        ("#2b2118", "#5a4a38"), ("#6b4a2e", "#a6401b"), ("#5f6328", "#7a5a12"),
+    ],
+)
+
+register_skin(
+    "tageslicht", "Tageslicht",
+    "Klares, kühles Hell mit kräftigem Blau – sachlich und frisch",
+    colors={
+        "bg": "#f4f6fb", "bg_sidebar": "#ffffff", "bg_bar": "#ffffff",
+        "surface": "#ffffff", "surface_raised": "#edf1f8", "border": "#d8dfeb",
+        "text": "#0f172a", "text_secondary": "#475569", "text_muted": "#66748b",
+        "accent": "#2563eb", "accent_alt": "#7c3aed", "on_accent": "#ffffff",
+        "danger": "#dc2626", "success": "#15803d",
+    },
+    radius=12, motif="blocks", sidebar="tint", heading_tracking=0.8, tile_hue_spread=0.7,
+)
+
+def _art_wald(painter, w, h, rng, ink):
+    """Motiv des Skins "Wald": Mondring, Nebelbänder und drei gestaffelte
+    Tannenreihen, die nach rechts ansteigen - links bleibt Platz für Text."""
+    painter.setPen(Qt.PenStyle.NoPen)
+    small = min(w, h) < 90
+    # Im Kopf der Seitenleiste wird das Motiv stark ausgeblendet: dort kräftiger zeichnen
+    boost = 2.4 if ink.kind == "sidebar" else 1.0
+    # Mond in der zweiten Farbe: Bernstein über dem grünen Wald (Begrüßungsfläche, Seitenleiste),
+    # heller Schein über den dunklen Silhouetten der Kacheln und Cover. Er steht oben rechts,
+    # abseits der Schrift.
+    moon = ink.alt
+    mx, my = w * rng.uniform(0.62, 0.86), h * rng.uniform(0.24, 0.40)
+    mr = min(h * 0.17, w * 0.16)
+    halo = QRadialGradient(QPointF(mx, my), mr * 2.8)
+    halo.setColorAt(0.0, moon(0.22))
+    halo.setColorAt(0.45, moon(0.08))
+    halo.setColorAt(1.0, moon(0.0))
+    painter.setBrush(QBrush(halo))
+    painter.drawEllipse(QPointF(mx, my), mr * 2.8, mr * 2.8)
+    # Scheibe mit Licht von oben links und weichem Rand statt harter Kontur
+    disc = QRadialGradient(QPointF(mx - mr * 0.35, my - mr * 0.35), mr * 1.5)
+    disc.setColorAt(0.0, moon(0.54))
+    disc.setColorAt(1.0, moon(0.20))
+    painter.setBrush(QBrush(disc))
+    painter.setPen(QPen(moon(0.30), max(1.0, h / 110.0)))
+    painter.drawEllipse(QPointF(mx, my), mr, mr)
+    painter.setPen(Qt.PenStyle.NoPen)
+    # Tannenreihen von hinten (blass, hoch) nach vorn (kräftig, niedrig)
+    layers = 3
+    for layer in range(layers):
+        depth = layer / (layers - 1.0)
+        tree_h = h * (0.84 - 0.20 * depth) * rng.uniform(0.92, 1.08)
+        spacing = tree_h * 0.30
+        ground = h * (0.90 + 0.05 * depth)
+        path = QPainterPath()
+        path.setFillRule(Qt.FillRule.WindingFill)
+        path.addRect(QRectF(0, ground, w, h - ground + 1))
+        x = -spacing * rng.random()
+        while x < w + spacing:
+            # Hüllkurve: links niedrig, rechts hoch; dazu ein wenig Zufall
+            rise = 0.34 + 0.66 * min(1.0, max(0.0, x / max(1.0, w))) ** 1.3
+            th = tree_h * rise * rng.uniform(0.62, 1.08)
+            half = th * rng.uniform(0.21, 0.27)
+            tiers = 3 if small else rng.choice((4, 5, 5, 6))
+            tip = ground - th
+            path.moveTo(x, tip)
+            right, left = [], []
+            for tier in range(1, tiers + 1):
+                f = tier / tiers
+                y = tip + th * 0.94 * f
+                reach = half * (0.30 + 0.70 * f)
+                right.append((x + reach, y))
+                right.append((x + reach * 0.48, y - th * 0.035))
+                left.append((x - reach, y))
+                left.append((x - reach * 0.48, y - th * 0.035))
+            for px, py in right[:-1]:
+                path.lineTo(px, py)
+            path.lineTo(x + half * 0.12, right[-2][1])
+            path.lineTo(x + half * 0.12, ground + 1)
+            path.lineTo(x - half * 0.12, ground + 1)
+            path.lineTo(x - half * 0.12, left[-2][1])
+            for px, py in reversed(left[:-1]):
+                path.lineTo(px, py)
+            path.closeSubpath()
+            x += max(spacing * 0.45, half * rng.uniform(1.05, 2.3))
+        painter.setBrush(ink(min(0.9, (0.10 + 0.14 * depth) * boost)))
+        painter.drawPath(path)
+        # Nebelband zwischen den Reihen
+        if layer < layers - 1:
+            fog = QLinearGradient(QPointF(0, ground - tree_h * 0.45), QPointF(0, ground))
+            fog.setColorAt(0.0, ink(0.0))
+            fog.setColorAt(1.0, ink(0.07))
+            painter.fillRect(QRectF(0, ground - tree_h * 0.45, w, tree_h * 0.45), QBrush(fog))
+
+
+register_skin(
+    "wald", "Wald",
+    "Tiefer Tannenwald in der Dämmerung: Grünschwarz, Minze und warmes Bernstein",
+    colors={
+        "bg": "#070c09", "bg_sidebar": "#09110c", "bg_bar": "#0a120d",
+        "surface": "#0b130e", "surface_raised": "#18271e", "border": "#243629",
+        "text": "#e8f1e8", "text_secondary": "#a9bdac", "text_muted": "#76917e",
+        "accent": "#0b8755", "accent_alt": "#c98a2b", "on_accent": "#ffffff",
+        "danger": "#f08a7a", "success": "#9ad36a",
+    },
+    radius=14, sidebar="motif", hero="surface", heading_weight=700, heading_tracking=0.4,
+    eyebrow_tracking=2.0, art=_art_wald, sidebar_strength=1.4,
+    # Nur Farben der Dämmerung im Wald: Tanne, Moos, Nebel, Rinde, Bernstein und Abendrot
+    tile_colors=[
+        ("#0c7a50", "#9a6a1e"), ("#0e6a70", "#557a22"), ("#3a7420", "#a9521f"),
+        ("#0d4d5e", "#16805a"), ("#6a4a24", "#ab7a1c"), ("#12483a", "#4d7c6a"),
+    ],
+)
+
+
+def _art_graphit(painter, w, h, rng, ink):
+    """Motiv des Skins "Graphit": Höhenlinien wie auf einer Bleistiftskizze, eine
+    Zone davon fein schraffiert. Alles nur Haarlinien, keine Flächen."""
+    small = min(w, h) < 90
+    hair = max(0.8, min(w, h) / 150.0)
+    # Kacheln und Cover sind helles Papier: dort zeichnet der dunkle Bleistift (zweite Farbe),
+    # auf den dunklen Flächen (Begrüßung) die helle Motivfarbe. Die Skizze sitzt rechts, die
+    # Schrift steht links auf dem hellen Ende des Verlaufs.
+    paper = ink.kind in ("tile", "cover") and not ink.is_dark
+    pencil = ink.alt if paper else ink
+
+    def stroke(alpha, width):
+        if paper and ink.kind == "tile":
+            # Der dunkle Strich wird zur Schrift hin (links) blasser
+            fade = QLinearGradient(QPointF(w * 0.30, 0), QPointF(w * 0.82, 0))
+            fade.setColorAt(0.0, pencil(alpha * 0.25))
+            fade.setColorAt(1.0, pencil(alpha))
+            return QPen(QBrush(fade), width)
+        return QPen(pencil(alpha), width)
+
+    cx, cy = w * rng.uniform(0.62, 0.92), h * rng.uniform(0.20, 0.80)
+    reach = max(h * rng.uniform(0.95, 1.30), w * 0.30)
+    # Unregelmäßige Grundform: wenige überlagerte Wellen um den Mittelpunkt
+    waves = [(k, rng.uniform(0.04, 0.13), rng.uniform(0, math.tau)) for k in (2, 3, 5)]
+    squash = rng.uniform(0.55, 0.80)
+    tilt = rng.uniform(-0.5, 0.5)
+    steps = 28 if small else 72
+
+    def contour(scale, wobble=0.0):
+        path = QPainterPath()
+        for i in range(steps + 1):
+            a = math.tau * i / steps
+            r = reach * scale * (1.0 + sum(amp * math.sin(k * a + ph + scale * 1.6) for k, amp, ph in waves))
+            r += wobble * math.sin(a * 9 + scale * 40)
+            x, y = r * math.cos(a), r * math.sin(a) * squash
+            point = QPointF(cx + x * math.cos(tilt) - y * math.sin(tilt), cy + x * math.sin(tilt) + y * math.cos(tilt))
+            if i == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+        path.closeSubpath()
+        return path
+
+    rings = 5 if small else 11
+    scales = [(k + 0.6) / rings for k in range(rings)]
+    # Schraffur in einem Ring zwischen zwei Höhenlinien
+    inner = rng.randrange(1, max(2, rings - 3))
+    band = contour(scales[min(rings - 1, inner + 2)]).subtracted(contour(scales[inner]))
+    core = contour(scales[0])
+    gap = max(2.6, min(w, h) / 22.0)
+    slope = rng.choice((-1.0, 1.0)) * rng.uniform(0.7, 1.3)
+
+    def hatch(clip, direction, spacing):
+        painter.save()
+        painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+        run = h * abs(direction)
+        x = -run - spacing
+        while x < w + run + spacing:
+            painter.setPen(stroke(rng.uniform(0.12, 0.26), hair * 0.8))
+            x0 = x + rng.uniform(-spacing * 0.18, spacing * 0.18)
+            if direction > 0:
+                painter.drawLine(QPointF(x0, h), QPointF(x0 + run, 0.0))
+            else:
+                painter.drawLine(QPointF(x0, 0.0), QPointF(x0 + run, h))
+            x += spacing
+        painter.restore()
+
+    hatch(band, slope, gap)
+    if not small and rng.random() < 0.6:
+        # Kreuzschraffur im Kern, wie ein nachgedunkelter Gipfel
+        hatch(core, slope, gap * 0.7)
+        hatch(core, -slope, gap * 0.7)
+    # Höhenlinien, jede fünfte etwas kräftiger wie auf einer Karte
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for k, scale in enumerate(scales):
+        major = k % 4 == 1
+        painter.setPen(stroke(0.40 if major else 0.20, hair * (1.25 if major else 0.85)))
+        painter.drawPath(contour(scale, wobble=hair * 0.6))
+    if not small:
+        # Maßstrich und Gipfelkreuz - die einzige "Beschriftung" der Skizze
+        painter.setPen(stroke(0.32, hair))
+        tick = h * 0.045
+        painter.drawLine(QPointF(cx - tick, cy), QPointF(cx + tick, cy))
+        painter.drawLine(QPointF(cx, cy - tick), QPointF(cx, cy + tick))
+
+
+register_skin(
+    "graphit", "Graphit",
+    "Strenges Monochrom in neutralem Graphitgrau mit feinen Bleistiftlinien – Eleganz durch Zurückhaltung",
+    colors={
+        "bg": "#151515", "bg_sidebar": "#101010", "bg_bar": "#111111",
+        "surface": "#1c1c1c", "surface_raised": "#262626", "border": "#303030",
+        "text": "#ededed", "text_secondary": "#b2b2b2", "text_muted": "#8a8a8a",
+        "accent": "#dedede", "accent_alt": "#767676", "on_accent": "#0c0c0c",
+        "danger": "#d98880", "success": "#9cc4a4",
+    },
+    radius=3, round_controls=True, border_width=1, heading_weight=400, heading_tracking=3.2, eyebrow_tracking=2.8,
+    sidebar="plain", hero="surface", art=_art_graphit,
+    # Sechs Papiersorten: links hell (dort steht die Schrift), nach rechts in Graphit auslaufend
+    tile_colors=[
+        ("#f2f2f2", "#8c8c8c"), ("#cfcfcf", "#868686"), ("#e4e4e4", "#b4b4b4"),
+        ("#bcbcbc", "#828282"), ("#f6f6f6", "#c6c6c6"), ("#dadada", "#929292"),
+    ],
+)
+
+
+def _art_ozean(painter, w, h, rng, ink):
+    """Motiv des Skins "Ozean": geschichtete Dünung, feine Strömungslinien und
+    aufsteigende Luftblasen. Alles relativ zu w/h, damit es von der Begrüßungsfläche
+    bis zum 40-px-Cover trägt."""
+    small = min(w, h) < 90
+    steps = 16 if small else 56
+    span = max(1.0, w)
+    # Zwei Töne, wo beide Akzentfarben zur Verfügung stehen: Wasser in Türkis, Schaumkronen
+    # und Blasen in Meeresschaum. Auf Kacheln und Covern bleibt es bei der einen (hellen) Motivfarbe.
+    if ink.kind == "hero":
+        water, foam = ink.alt, ink
+    elif ink.kind == "sidebar":
+        water, foam = ink, ink.alt
+    else:
+        water = foam = ink
+
+    def swell(base, amp, freq, phase, ripple):
+        # Überlagerung zweier Sinuswellen: wirkt wie Wasser statt wie ein Hügelzug
+        points = []
+        for i in range(steps + 1):
+            x = w * i / steps
+            t = x / span * math.pi
+            y = base + amp * math.sin(t * freq + phase) + amp * ripple * math.sin(t * freq * 2.7 + phase * 1.9)
+            points.append(QPointF(x, y))
+        return points
+
+    # Dünung: von hinten (blass, hoch) nach vorn (kräftiger, tief), jede Schicht mit Lichtkante
+    layers = 3 if small else 4
+    for layer in range(layers):
+        depth = layer / max(1, layers - 1)
+        points = swell(
+            h * (0.40 + 0.17 * layer + rng.uniform(-0.03, 0.03)),
+            h * rng.uniform(0.07, 0.13),
+            rng.uniform(1.1, 2.3) * (1.0 if w > h * 2 else 0.8),
+            rng.uniform(0, math.tau),
+            rng.uniform(0.15, 0.35),
+        )
+        path = QPainterPath()
+        path.moveTo(0, h)
+        for point in points:
+            path.lineTo(point)
+        path.lineTo(w, h)
+        path.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(water(0.06 + 0.05 * depth))
+        painter.drawPath(path)
+        crest = QPainterPath()
+        crest.moveTo(points[0])
+        for point in points[1:]:
+            crest.lineTo(point)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(foam(0.18 + 0.16 * depth), max(1.0, h / 110.0)))
+        painter.drawPath(crest)
+
+    if not small:
+        # Strömungslinien im oberen Wasser, nach links auslaufend (dort steht Text)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for _ in range(3):
+            start = w * rng.uniform(0.38, 0.58)
+            length = w * rng.uniform(0.22, 0.40)
+            base = h * rng.uniform(0.10, 0.34)
+            amp = h * rng.uniform(0.02, 0.05)
+            phase = rng.uniform(0, math.tau)
+            freq = rng.uniform(2.0, 3.4)
+            path = QPainterPath()
+            for i in range(25):
+                x = start + length * i / 24
+                y = base + amp * math.sin(x / span * math.pi * freq + phase)
+                if i == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            pen = QPen(water(0.24), max(1.0, h / 130.0))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPath(path)
+
+    # Luftblasen: steigen in einer leicht pendelnden Säule auf und werden nach oben größer
+    column = w * rng.uniform(0.66, 0.88)
+    count = 4 if small else rng.randint(8, 11)
+    unit = min(h, w * 0.5)
+    for k in range(count):
+        rise = (k + rng.uniform(0.1, 0.9)) / count
+        radius = unit * (0.026 + 0.085 * rise * rng.uniform(0.5, 1.0))
+        if small:
+            radius *= 1.7
+        cx = column + unit * 0.34 * math.sin(rise * 5.0 + k) * (0.3 + rise)
+        cy = h * (0.96 - 0.86 * rise)
+        painter.setPen(QPen(foam(0.30), max(1.0, radius * 0.16)))
+        painter.setBrush(foam(0.07))
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+        if radius > 3.0:
+            # Glanzlicht oben links
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(foam(0.34))
+            painter.drawEllipse(QPointF(cx - radius * 0.36, cy - radius * 0.36), radius * 0.20, radius * 0.20)
+
+
+register_skin(
+    "ozean", "Ozean",
+    "Tiefsee: dunkles Petrol, leuchtendes Türkis und Meeresschaum, weich und fließend",
+    colors={
+        "bg": "#04191e", "bg_sidebar": "#06232a", "bg_bar": "#052027",
+        "surface": "#0a2d35", "surface_raised": "#113c46", "border": "#1c4d58",
+        "text": "#e8fbf7", "text_secondary": "#9dcdcb", "text_muted": "#6f9fa1",
+        "accent": "#2ad4d0", "accent_alt": "#7ff5bd", "on_accent": "#021d1f",
+        "danger": "#ff8478", "success": "#9be36a",
+    },
+    radius=14, round_controls=True, sidebar="motif", hero="surface", art=_art_ozean,
+    heading_weight=600, heading_tracking=0.3, eyebrow_tracking=2.2,
+    hero_tint=0.09, hero_motif_color="accent_alt",
+    # Vom Flachwasser bis zur Tiefe: Türkis, Lagune, Petrol, Meeresschaum und Jade
+    tile_colors=[
+        ("#2ad4d0", "#7ff5bd"), ("#2f8fd0", "#62e0dc"), ("#2e93a4", "#2ad4d0"),
+        ("#7ff5bd", "#3fbde0"), ("#4683b6", "#a6ecd6"), ("#1fae86", "#8ce8e2"),
+    ],
+)
+
+
+def _art_lava(p, w, h, rng, ink):
+    """Motiv des Skins "Lava": glühende Risse im Basalt, darüber aufsteigende Funken.
+    Die Risse wachsen von der rechten Seite her, damit links Platz für Text bleibt."""
+    small = min(w, h)
+    wide = w > h * 1.6
+    unit = max(1.0, small / 100.0)
+    # Glut in zwei Farben: der Kern der Risse in flüssigem Gelb, der Schein in Glutorange.
+    # (Auf Kacheln und Covern ist Gelb die Motivfarbe, auf der Begrüßungsfläche die zweite.)
+    # Die Kacheln und Cover sind selbst glutfarben: dort bekommt der gelbe Kern einen orangen
+    # Rand und beides mehr Deckkraft, damit die Risse auf Rot wie auf Gelb zu sehen sind. Beide
+    # Farben sind hell genug, dass die dunkle Schrift darüber lesbar bleibt.
+    molten = ink.kind in ("tile", "cover")
+    strokes: tuple[tuple[Any, float, float], ...]
+    if molten:
+        core, glow = ink, ink.alt
+        strokes = ((glow, 7.0, 0.07), (core, 4.2, 0.20), (glow, 2.0, 0.60), (core, 0.9, 0.85))
+    else:
+        core, glow = ink.alt, ink
+        strokes = ((glow, 7.0, 0.05), (glow, 3.4, 0.14), (core, 1.0, 0.35))
+
+    def fissure(x, y, angle, length, width, depth):
+        # Kantiger Riss: gerade Stücke mit gelegentlichem scharfem Knick
+        path = QPainterPath()
+        path.moveTo(x, y)
+        forks = []
+        steps = max(2, round(length / (small * 0.26)))
+        for i in range(steps):
+            angle += rng.uniform(-0.30, 0.30) + (rng.choice((-0.8, 0.8)) if rng.random() < 0.3 else 0.0)
+            seg = length / steps * rng.uniform(0.75, 1.25)
+            x += math.cos(angle) * seg
+            y += math.sin(angle) * seg
+            path.lineTo(x, y)
+            if depth < 2 and i < steps - 1 and rng.random() < 0.55:
+                forks.append((x, y, angle + rng.choice((-1, 1)) * rng.uniform(0.7, 1.25)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Glut: breit und schwach, dann schmaler und heller, zuletzt der helle Kern
+        fade = 1.0 - depth * 0.2
+        for color, scale, alpha in strokes:
+            pen = QPen(color(alpha * fade), width * scale)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+            p.setPen(pen)
+            p.drawPath(path)
+        for fx, fy, fangle in forks:
+            fissure(fx, fy, fangle, length * rng.uniform(0.30, 0.50), width * 0.55, depth + 1)
+
+    # Glutherd, aus dem die Risse kommen
+    hx = w * (rng.uniform(0.84, 1.0) if wide else rng.uniform(0.6, 1.05))
+    hy = h * rng.uniform(0.85, 1.15)
+    hearth = QRadialGradient(QPointF(hx, hy), max(h * 1.2, w * 0.24))
+    hearth.setColorAt(0.0, glow(0.26))
+    hearth.setColorAt(0.45, glow(0.08))
+    hearth.setColorAt(1.0, glow(0.0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(hearth))
+    p.drawRect(QRectF(0, 0, w, h))
+
+    count = 3
+    for k in range(count):
+        # Fächer nach links oben
+        angle = math.pi * 1.02 + (k + rng.uniform(0.25, 0.75)) / count * (math.pi * 0.46)
+        reach = (w * 0.50 if wide else math.hypot(w, h) * 0.9) * rng.uniform(0.7, 1.0)
+        fissure(hx, hy, angle, reach, unit * rng.uniform(2.2, 3.2), 0)
+
+    # Funken: kleine helle Punkte mit Hof, nach oben hin kleiner und blasser
+    p.setPen(Qt.PenStyle.NoPen)
+    for _ in range(int(6 + w / 45)):
+        t = rng.random() ** 1.5
+        sx = w * (rng.uniform(0.42, 1.0) if wide else rng.random())
+        sy = h * (1.0 - t)
+        r = unit * rng.uniform(0.8, 2.0) * (1.0 - t * 0.5)
+        p.setBrush(glow(0.16 if molten else 0.09))
+        p.drawEllipse(QPointF(sx, sy), r * 3.0, r * 3.0)
+        p.setBrush(core((0.80 if molten else 0.35) * (1.0 - t * 0.6)))
+        p.drawEllipse(QPointF(sx, sy), r, r)
+
+
+register_skin(
+    "lava", "Lava",
+    "Vulkanisch: basaltschwarzes Gestein, glühende Risse in Glutorange und flüssigem Gelb",
+    colors={
+        "bg": "#110d0b", "bg_sidebar": "#17110e", "bg_bar": "#1b1410",
+        "surface": "#221915", "surface_raised": "#30231c", "border": "#45322a",
+        "text": "#fff4e8", "text_secondary": "#d3b9a6", "text_muted": "#9c8473",
+        "accent": "#ff5a1f", "accent_alt": "#ffb020", "on_accent": "#1c0803",
+        "danger": "#ff5c7c", "success": "#a3d65c",
+    },
+    radius=5, round_controls=True, border_width=2, heading_weight=900, heading_tracking=0.4,
+    eyebrow_tracking=2.6, sidebar="motif", hero="surface", art=_art_lava,
+    art_ink="accent_alt", hero_tint=0.08,
+    # Nur Glutfarben: Lavarot, Glutorange, flüssiges Gelb und warme Asche
+    tile_colors=[
+        ("#ff5a1f", "#ffb020"), ("#e8402a", "#ff6a1f"), ("#ffb020", "#ffe066"),
+        ("#a48a74", "#f0602a"), ("#ff7e2e", "#e8402a"), ("#ffd24a", "#ff7a1f"),
+    ],
+)
+
+
+def _art_polar(p, w, h, rng, ink):
+    """Polar: facettierter Gletscherkamm unter weichen Nordlicht-Bändern."""
+    wide = w > h * 2.5
+    left = w * 0.30 if wide else 0.0          # auf breiten Flächen bleibt die Textseite ruhig
+    span = w - left
+    # Schwarze Motivfarbe (auf kräftigen Verläufen) wirkt schwerer als die Akzentfarbe: dort leiser zeichnen
+    shade = ink(1.0).lightnessF() < 0.05
+    # Nordlicht: auf den kräftigen Kacheln und Covern leuchtet es hell (zweite Farbe) über dem dunklen
+    # Kamm, auf Begrüßungsfläche und Seitenleiste wechseln die Bänder zwischen Türkis und Violett.
+    lights = (ink.alt, ink.alt) if shade else (ink, ink.alt)
+    glow = 1.9 if shade else 1.0
+    p.setPen(Qt.PenStyle.NoPen)
+    # Nordlicht: zwei bis drei geschwungene Bänder, nach oben ausblendend
+    steps = 36
+    # Auf den Kacheln steht unten Schrift: das Nordlicht dort in den oberen Teil stauchen
+    squeeze = 0.64 if ink.kind == "tile" else 1.0
+    for band in range(3 if wide else 2):
+        base = (h * rng.uniform(0.16, 0.30) + band * h * 0.13) * squeeze
+        amp = h * rng.uniform(0.05, 0.11) * squeeze
+        freq = rng.uniform(1.0, 2.0) * math.pi / max(1.0, span)
+        phase = rng.uniform(0, math.tau)
+        thick = h * rng.uniform(0.16, 0.26) * squeeze
+        lower, upper = [], []
+        for i in range(steps + 1):
+            x = left + span * i / steps
+            y = base + amp * math.sin((x - left) * freq + phase) + amp * 0.4 * math.sin((x - left) * freq * 2.3 + band)
+            swell = 0.55 + 0.45 * math.sin((x - left) * freq * 0.8 + phase * 0.5 + band * 2.0)
+            lower.append(QPointF(x, y + thick * 0.5))
+            upper.append(QPointF(x, y - thick * swell))
+        ribbon = QPainterPath()
+        ribbon.moveTo(lower[0])
+        for point in lower[1:]:
+            ribbon.lineTo(point)
+        for point in reversed(upper):
+            ribbon.lineTo(point)
+        ribbon.closeSubpath()
+        grad = QLinearGradient(QPointF(left, 0), QPointF(w, 0))
+        peak = (0.17 - band * 0.035) * glow
+        light = lights[band % 2]
+        grad.setColorAt(0.0, light(0.0))
+        grad.setColorAt(0.35 if wide else 0.0, light(peak * 0.6))
+        grad.setColorAt(rng.uniform(0.55, 0.80), light(peak))
+        grad.setColorAt(1.0, light(peak * 0.35))
+        p.setBrush(QBrush(grad))
+        p.drawPath(ribbon)
+        # Leuchtender Saum an der Unterkante des Vorhangs
+        hem = QPainterPath()
+        hem.moveTo(lower[0])
+        for point in lower[1:]:
+            hem.lineTo(point)
+        edge = QLinearGradient(QPointF(left, 0), QPointF(w, 0))
+        edge.setColorAt(0.0, light(0.0))
+        edge.setColorAt(0.45 if wide else 0.1, light(min(0.5, peak * 1.3)))
+        edge.setColorAt(1.0, light(min(0.5, peak * 0.9)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QBrush(edge), max(1.0, h / 90.0)))
+        p.drawPath(hem)
+        p.setPen(Qt.PenStyle.NoPen)
+    # Gletscherkamm: Dreiecksnetz, jede Facette mit eigenem Licht
+    cols = max(3, min(13, round(span / max(1.0, h) * 2.2)))
+    rows = 3 if h >= 90 else 2
+    mesh = []
+    for i in range(cols + 1):
+        t = i / cols
+        rise = min(1.0, t / 0.45) if wide else 1.0          # Kamm wächst von der Textseite her an
+        crest = h - h * rise * (rng.uniform(0.30, 0.52) if i % 2 else rng.uniform(0.12, 0.26))
+        column = []
+        for j in range(rows + 1):
+            inner = 0 < j < rows
+            x = left + span * t + (rng.uniform(-0.32, 0.32) * span / cols if inner else 0.0)
+            y = crest + (h + 2 - crest) * j / rows + (rng.uniform(-0.10, 0.10) * (h - crest) if inner else 0.0)
+            column.append(QPointF(x, y))
+        mesh.append(column)
+    for i in range(cols):
+        for j in range(rows):
+            a, b, c, d = mesh[i][j], mesh[i + 1][j], mesh[i + 1][j + 1], mesh[i][j + 1]
+            split = ((a, b, d), (b, c, d)) if (i + j) % 2 else ((a, b, c), (a, c, d))
+            for k, corners in enumerate(split):
+                lit = 0.07 if (i + k) % 2 else 0.17      # Licht- und Schattenseite im Wechsel
+                facet = QPainterPath()
+                facet.moveTo(corners[0])
+                facet.lineTo(corners[1])
+                facet.lineTo(corners[2])
+                facet.closeSubpath()
+                p.setBrush(ink((lit + rng.uniform(-0.035, 0.07) + j * 0.025) * (0.8 if shade else 1.0)))
+                p.drawPath(facet)
+    # Einzelne Sterne im freien Himmel
+    for _ in range(9 if wide else 2):
+        r = max(0.7, h * rng.uniform(0.007, 0.013))
+        p.setBrush(lights[0](rng.uniform(0.20, 0.34) * (1.6 if shade else 1.0)))
+        p.drawEllipse(QPointF(left + span * rng.uniform(0.08, 0.98), h * rng.uniform(0.06, 0.34)), r, r)
+
+
+register_skin(
+    "polar", "Polar",
+    "Schneeweiß und Eisgrau mit Gletscher-Türkis und Nordlicht-Violett – hell, kühl und luftig",
+    colors={
+        "bg": "#f2f6f9", "bg_sidebar": "#e4ecf2", "bg_bar": "#f8fbfd",
+        "surface": "#fbfdfe", "surface_raised": "#ffffff", "border": "#cddae3",
+        "text": "#14303d", "text_secondary": "#45606d", "text_muted": "#62798a",
+        "accent": "#0f6e7a", "accent_alt": "#6a5fc7", "on_accent": "#ffffff",
+        "danger": "#c2364a", "success": "#1c7d5a",
+    },
+    radius=14, art=_art_polar, sidebar="motif", hero="surface",
+    heading_weight=600, heading_tracking=1.6, eyebrow_tracking=2.6,
+    hero_tint=0.30,
+    # Polarnacht: Gletscher-Türkis, Fjordblau, Nordlicht-Grün und -Violett
+    tile_colors=[
+        ("#0f6e7a", "#6a5fc7"), ("#1d4f8c", "#0f6e7a"), ("#157a66", "#2b6f9e"),
+        ("#3f3a9e", "#6a5fc7"), ("#0f6e7a", "#1c7d5a"), ("#4a3f9e", "#1a5f8a"),
+    ],
+)
+
+
+def _art_sakura(p, w, h, rng, ink):
+    """Sakura: ein dünner Blütenzweig, der von rechts oben ins Bild ragt, dazu wenige treibende Blütenblätter.
+    Zweig und Blüten haben eigene Farben: auf Reispapier (Hero, Seitenleiste) ein brauner Zweig mit
+    kirschroten Blüten, auf den kräftigen Kacheln und Covern ein dunkler Zweig mit hellen Blüten."""
+    unit = min(h, w * 0.40)
+    small = min(w, h) < 90
+    on_color = ink.kind in ("tile", "cover")
+    tile = ink.kind == "tile"
+    wood, bloom = (ink, ink.alt) if on_color else (ink.alt, ink)
+    # Deckkraft: helle Blüten auf Farbe dürfen kräftig sein, sie bleiben abseits der Schrift
+    wood_alpha = 0.36 if on_color else 0.42 if ink.kind == "sidebar" else 0.62
+    bloom_gain = 2.8 if on_color else 1.25
+
+    def petal(cx, cy, length, angle, alpha, width=0.62):
+        path = QPainterPath()
+        half = length * width / 2.0
+        path.moveTo(0, 0)
+        path.cubicTo(-half * 1.25, -length * 0.35, -half * 1.05, -length * 0.92, -length * 0.07, -length)
+        path.lineTo(0, -length * 0.88)   # kleine Kerbe an der Spitze
+        path.lineTo(length * 0.07, -length)
+        path.cubicTo(half * 1.05, -length * 0.92, half * 1.25, -length * 0.35, 0, 0)
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(angle)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bloom(min(0.92, alpha * bloom_gain)))
+        p.drawPath(path)
+        p.restore()
+
+    def blossom(cx, cy, radius, alpha):
+        turn = rng.uniform(0, 72)
+        for k in range(5):
+            petal(cx, cy, radius, turn + k * 72, alpha)
+        p.setPen(Qt.PenStyle.NoPen)
+        # Blütenmitte: auf Farbe dunkel (Staubgefäße), auf Papier ein tieferes Rot
+        p.setBrush(wood(0.42) if on_color else bloom(min(0.75, alpha * 2.4)))
+        p.drawEllipse(QPointF(cx, cy), radius * 0.14, radius * 0.14)
+
+    def bezier(a, b, c, d, t):
+        u = 1.0 - t
+        return (u * u * u * a[0] + 3 * u * u * t * b[0] + 3 * u * t * t * c[0] + t * t * t * d[0],
+                u * u * u * a[1] + 3 * u * u * t * b[1] + 3 * u * t * t * c[1] + t * t * t * d[1])
+
+    def twig(a, b, c, d, thick, alpha, steps=18):
+        """Zeichnet einen sich verjüngenden Ast und gibt seine Stützpunkte zurück."""
+        points = [bezier(a, b, c, d, i / steps) for i in range(steps + 1)]
+        for i in range(steps):
+            pen = QPen(wood(alpha), max(0.8, thick * (1.0 - 0.75 * i / steps)))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(*points[i]), QPointF(*points[i + 1]))
+        return points
+
+    if small:
+        # Cover: eine einzelne, angeschnittene Blüte an kurzem Zweig und zwei lose Blätter
+        side = min(w, h)
+        cx, cy = w * rng.uniform(0.56, 0.74), h * rng.uniform(0.30, 0.48)
+        twig((w * 1.05, h * rng.uniform(-0.05, 0.12)), (w * 0.95, cy * 0.6), (cx + side * 0.2, cy), (cx, cy),
+             side * 0.045, wood_alpha, steps=6)
+        blossom(cx, cy, side * rng.uniform(0.30, 0.38), 0.28)
+        for _ in range(2):
+            petal(w * rng.uniform(0.10, 0.45), h * rng.uniform(0.60, 0.92), side * rng.uniform(0.12, 0.17),
+                  rng.uniform(0, 360), 0.20)
+        return
+
+    # Hauptast: kommt oben rechts aus dem Bild und senkt sich leicht nach links.
+    # Auf Kacheln steht unten links Schrift: dort bleibt der Zweig kürzer und im oberen Teil.
+    floor = h * 0.40 if tile else h - unit * 0.12
+    start = (w * 1.04, unit * rng.uniform(-0.10, 0.14 if tile else 0.22))
+    reach = min(unit * rng.uniform(1.25, 1.65), w * 0.52) if tile else min(unit * rng.uniform(1.9, 2.5), w * 0.60)
+    end = (w - reach, unit * (rng.uniform(0.24, 0.38) if tile else rng.uniform(0.50, 0.78)))
+    bend = unit * rng.uniform(0.10, 0.22 if tile else 0.34)
+    main = twig(start, (w - reach * 0.30, start[1] + bend), (w - reach * 0.62, end[1] - bend * 1.6), end,
+                unit * 0.030, wood_alpha)
+    size = unit * 0.125
+    blossom(end[0], end[1], size * 0.92, 0.26)
+
+    # Seitenzweige mit Blüten oder Knospen, unregelmäßig verteilt
+    for at in rng.sample((0.22, 0.36, 0.50, 0.64, 0.78), 3):
+        base = main[int(at * (len(main) - 1))]
+        side = rng.choice((-1, 1))
+        length = unit * rng.uniform(0.20, 0.40)
+        tip = (base[0] - length * rng.uniform(0.35, 0.95), base[1] + side * length * rng.uniform(0.55, 0.9))
+        low = h - unit * 0.14 if tile and tip[0] > w * 0.86 else floor
+        tip = (tip[0], min(max(tip[1], unit * 0.10), low))
+        mid = (base[0] - length * 0.15, (base[1] + tip[1]) / 2.0 + side * length * 0.10)
+        twig(base, mid, mid, tip, unit * 0.015, wood_alpha * 0.9, steps=8)
+        if rng.random() < 0.7:
+            blossom(tip[0], tip[1], size * rng.uniform(0.75, 1.1), rng.uniform(0.20, 0.30))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bloom(min(0.9, 0.30 * bloom_gain)))
+            p.drawEllipse(QPointF(*tip), size * 0.20, size * 0.26)
+
+    # Treibende Blütenblätter: wenige, nach links hin kleiner und blasser
+    for _ in range(rng.randint(4, 5) if tile else rng.randint(5, 7)):
+        far = rng.random()
+        if tile:
+            x = w * (0.94 - 0.50 * far)
+            y = h * (rng.uniform(0.10, 0.90) if x > w * 0.86 else rng.uniform(0.08, 0.44))
+        else:
+            x = end[0] - unit * 0.25 - far * max(unit * 0.4, end[0] - unit * 0.25 - w * 0.44)
+            y = h * rng.uniform(0.12, 0.90)
+        petal(x, y, size * rng.uniform(0.55, 0.85) * (1.0 - 0.3 * far), rng.uniform(0, 360),
+              0.24 - 0.12 * far, width=rng.uniform(0.5, 0.7))
+
+
+register_skin(
+    "sakura", "Sakura",
+    "Kirschblüte auf Reispapier: zartes Rosé, tiefes Kirschrot und Pflaume, fein und ruhig",
+    colors={
+        "bg": "#fdf9f5", "bg_sidebar": "#f9eff0", "bg_bar": "#fbf3f1",
+        "surface": "#fffdfb", "surface_raised": "#f6e7e9", "border": "#e7d2d5",
+        "text": "#2e1c25", "text_secondary": "#684856", "text_muted": "#8a6b78",
+        "accent": "#b3264f", "accent_alt": "#8a5340", "on_accent": "#fff8f6",
+        "danger": "#b9340b", "success": "#2f6f4e",
+    },
+    radius=9, border_width=1, heading_weight=600, heading_tracking=0.4, eyebrow_tracking=2.2,
+    sidebar="motif", hero="surface", art=_art_sakura, hero_tint=0.16,
+    # Kacheln und Cover bleiben in der Familie aus Kirschrot, Altrosa, Pflaume und Zweigbraun
+    tile_colors=[
+        ("#b3264f", "#c2506f"), ("#a8475c", "#8a5340"), ("#6f2f58", "#8e4470"),
+        ("#8f5440", "#a8554f"), ("#8c2140", "#a63a52"), ("#b5657c", "#9c5568"),
+    ],
+)
+
+
+def _art_terminal(p, w, h, rng, ink):
+    """Motiv des Skins "terminal": Bildröhren-Zeilen und ein Pegelmesser aus Rechtecken,
+    wie mit Blockzeichen in eine Textkonsole gesetzt. Zwei Phosphore: Pegel in der Hauptfarbe,
+    Spitzenwerte und Cursor in der zweiten (auf dunklem Grund Grün mit Bernstein). Auf den
+    Kacheln steht das Motiv dunkel auf leuchtendem Grund - wie invers gesetzter Text."""
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    p.setPen(Qt.PenStyle.NoPen)
+    small = h < 80
+    tile = ink.kind == "tile"
+    inverse = ink.is_dark
+    # Zeilenraster der Bildröhre
+    pitch = 2 if small else 3
+    p.setBrush(ink(0.09 if inverse else 0.07))
+    for y in range(0, int(h), pitch):
+        p.drawRect(QRectF(0, y, w, 1))
+    # Zeichenraster: der Pegelmesser steht rechts, damit links Platz für Text bleibt
+    wide = w > h * 1.6
+    if tile:
+        # Kachel: unten links steht Schrift - der Pegelmesser ist ein flaches Band oben rechts
+        rows = 5
+        cell_h = max(3.0, math.floor(h * 0.070))
+        cell_w = cell_h * 2
+        gap = 2.0
+        left = math.floor(w * 0.44)
+        right = w - math.floor(w * 0.045)
+        base = math.floor(h * 0.10) + rows * (cell_h + gap)
+    else:
+        rows = 5 if small else (8 if w > h * 2 else 11)
+        cell_h = max(3.0, math.floor(h * (0.74 if small else 0.66) / rows))
+        cell_w = max(3.0, math.floor(cell_h * (1.7 if wide else 1.0)))
+        gap = 1.0 if small else max(2.0, math.floor(cell_h * 0.28))
+        left = math.floor(w * ((0.50 if w > 600 else 0.68) if wide else 0.10))
+        right = w - math.floor(w * (0.045 if wide else 0.10))
+        base = math.floor(h * (0.88 if small else 0.80))
+    cols = max(3, int((right - left + gap) // (cell_w + gap)))
+    left = right - cols * (cell_w + gap) + gap
+    lit_low, lit_high, peak_alpha, off_alpha = (0.24, 0.35, 0.35, 0.06) if inverse else (0.20, 0.36, 0.34, 0.045)
+    level = rng.uniform(0.4, 0.9)
+    drift = rng.uniform(0.18, 0.34)
+    for col in range(cols):
+        level = min(1.0, max(0.12, 0.5 * level + 0.5 * rng.uniform(0.1, 1.0) + rng.uniform(-drift, drift)))
+        lit = max(1, round(level * rows))
+        peak = min(rows, lit + rng.choice((1, 1, 2))) if rng.random() < 0.6 else 0
+        x = left + col * (cell_w + gap)
+        for row in range(rows):
+            y = base - (row + 1) * cell_h - row * gap
+            if row + 1 == peak and row >= lit:
+                p.setBrush(ink.alt(0.62 if not inverse else peak_alpha))
+            elif row < lit:
+                p.setBrush(ink(lit_low + (lit_high - lit_low) * row / rows))
+            else:
+                p.setBrush(ink(off_alpha))
+            p.drawRect(QRectF(x, y, cell_w, cell_h))
+    if small:
+        return
+    # Grundlinie und Fortschrittsbalken aus vollen und leeren Blöcken darunter
+    p.setBrush(ink(0.30))
+    p.drawRect(QRectF(left, base + gap, right - left, 1))
+    if tile:
+        return
+    unit = max(3.0, math.floor(cell_h * 0.55))
+    top = base + gap * 2 + 2
+    count = int((right - left + 2) // (unit + 2))
+    filled = int(count * rng.uniform(0.25, 0.8))
+    for k in range(count):
+        p.setBrush(ink(0.30 if k < filled else 0.09))
+        p.drawRect(QRectF(left + k * (unit + 2), top, unit, unit))
+    # blinkender Cursor am Zeilenende, im zweiten Phosphor
+    p.setBrush(ink.alt(0.35 if inverse else 0.70))
+    p.drawRect(QRectF(left + filled * (unit + 2), top - 1, unit, unit + 2))
+
+
+register_skin(
+    "terminal", "Terminal",
+    "Phosphorgrüne Bildröhre mit Bernstein-Akzent – kantig wie eine Textkonsole",
+    colors={
+        "bg": "#040a06", "bg_sidebar": "#060e08", "bg_bar": "#07110a",
+        "surface": "#0a160d", "surface_raised": "#0f2014", "border": "#22572f",
+        "text": "#c9ffd6", "text_secondary": "#7fd695", "text_muted": "#b0812c",
+        "accent": "#33ff66", "accent_alt": "#ffb000", "on_accent": "#021306",
+        "danger": "#ff6650", "success": "#b4f24a",
+    },
+    radius=0, round_controls=False, border_width=1, heading_weight=700,
+    heading_tracking=3.2, eyebrow_tracking=3.0, sidebar="motif", hero="surface",
+    art=_art_terminal, art_ink="dark",
+    font_families=["JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", "monospace"],
+    # Zwei Phosphore statt Regenbogen: Kacheln und Cover wechseln zwischen Grün und Bernstein
+    tile_colors=[
+        ("#33ff66", "#7dff9a"), ("#ffb000", "#ffc94a"), ("#5cf07a", "#b4f24a"),
+        ("#ff9a1f", "#ffb000"), ("#a8ffbe", "#33ff66"), ("#ffd27a", "#ffa51a"),
+    ],
+)
+
+
+def _art_bernstein(painter, w, h, rng, ink):
+    """Motiv des Skins "Bernstein": eine Schallplatte mit Rillen, Lichtreflex und Etikett.
+    Auf den farbigen Kacheln und Covern ist es eine gepresste, dunkle Scheibe, deren Etikett die
+    Farbe der Fläche zeigt; auf dunklem Grund (Hero, Seitenleiste) zeichnen sich nur die Rillen ab
+    und das Etikett leuchtet in der Motivfarbe."""
+    kind = ink.kind
+    # Dunkle zweite Farbe (on_accent) vorhanden: Scheibe wirklich schwarz pressen
+    pressed = kind in ("tile", "cover") and ink.alt(1.0).lightnessF() < 0.30
+    wide = w > h * 1.5
+    if kind == "tile" and wide:
+        # Kachel: unten links steht dunkle Schrift - die Platte ragt aus der Ecke oben rechts
+        radius = h * rng.uniform(0.52, 0.57)
+        center = QPointF(w * rng.uniform(0.885, 0.925), h * rng.uniform(0.22, 0.30))
+    elif wide:
+        radius = h * rng.uniform(0.92, 1.18)
+        center = QPointF(w * rng.uniform(0.76, 0.90), h * rng.uniform(0.38, 0.70))
+    else:
+        radius = min(w, h) * rng.uniform(0.50, 0.66)
+        center = QPointF(w * rng.uniform(0.50, 0.66), h * rng.uniform(0.50, 0.66))
+    box = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
+    label = radius * 0.36
+    thin = max(0.8, radius / 150.0)
+    body = QPainterPath()
+    body.addEllipse(center, radius, radius)
+    body.addEllipse(center, label, label)   # das Etikett bleibt ausgespart (OddEvenFill)
+    # Plattenkörper
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(ink.alt(0.90) if pressed else ink(0.05))
+    painter.drawPath(body)
+    # Lichtreflex: zwei gegenüberliegende, weich gestaffelte Keile
+    painter.save()
+    painter.setClipPath(body, Qt.ClipOperation.IntersectClip)
+    angle = rng.uniform(20, 70)
+    for step in range(4):
+        span = 34 - step * 8
+        painter.setBrush(ink(0.045 if pressed else 0.035))
+        for side in (0, 180):
+            painter.drawPie(box, int((angle + side - span / 2) * 16), int(span * 16))
+    painter.restore()
+    # Rillen, dazwischen breitere Leerrillen zwischen den "Titeln"
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    count = max(4, min(30, int(radius / 4.5)))
+    inner, outer = radius * 0.43, radius * 0.96
+    gaps = set(rng.sample(range(1, count - 1), min(3, count - 2))) if count > 6 else set()
+    for k in range(count + 1):
+        r = inner + (outer - inner) * k / count
+        if k in gaps:
+            painter.setPen(QPen(ink(0.20 if pressed else 0.26), thin * 2.2))
+        else:
+            low, high = (0.05, 0.13) if pressed else (0.09, 0.19)
+            painter.setPen(QPen(ink(rng.uniform(low, high)), thin))
+        painter.drawEllipse(center, r, r)
+    painter.setPen(QPen(ink.alt(0.95) if pressed else ink.alt(0.45), thin * 1.6))
+    painter.drawEllipse(center, radius, radius)
+    # Etikett mit Zierring, Schriftbalken und Mittelloch
+    hole = max(1.2, label * 0.13)
+    bars = [(row, part) for row, part in ((-0.50, 0.42), (0.42, 0.50), (0.60, 0.30))] if radius > 60 else []
+    stroke = thin * 2.0
+    if pressed:
+        # Das Etikett ist die Farbe der Kachel: etwas aufgehellt, Aufdruck in der dunklen Farbe
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(ink(0.16))
+        painter.drawEllipse(center, label, label)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(ink.alt(0.55), thin * 1.4))
+        painter.drawEllipse(center, label * 0.82, label * 0.82)
+        painter.setPen(QPen(ink.alt(0.55), stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for row, part in bars:
+            y = center.y() + label * row
+            painter.drawLine(QPointF(center.x() - label * part, y), QPointF(center.x() + label * part, y))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(ink.alt(0.92))
+        painter.drawEllipse(center, hole, hole)
+        return
+    # Leuchtendes Etikett: Zierring, Schriftbalken und Mittelloch bleiben als Aussparung dunkel
+    disc = QPainterPath()
+    disc.addEllipse(center, label, label)
+    disc.addEllipse(center, label * 0.86, label * 0.86)
+    disc.addEllipse(center, label * 0.81, label * 0.81)
+    disc.addEllipse(center, hole, hole)
+    for row, part in bars:
+        y = center.y() + label * row
+        disc.addRoundedRect(QRectF(center.x() - label * part, y - stroke / 2, label * part * 2, stroke), stroke / 2, stroke / 2)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(ink(0.50 if kind == "sidebar" else 0.80))
+    painter.drawPath(disc)
+
+
+register_skin(
+    "bernstein", "Bernstein",
+    "Vintage-HiFi: dunkles Nussbaumbraun, glühendes Bernstein und Messing wie ein Verstärker der 70er",
+    colors={
+        "bg": "#15100b", "bg_sidebar": "#1d150e", "bg_bar": "#211810",
+        "surface": "#251b12", "surface_raised": "#332519", "border": "#4b3824",
+        "text": "#f7ecd6", "text_secondary": "#cfb994", "text_muted": "#9c8566",
+        "accent": "#f6a821", "accent_alt": "#c9974a", "on_accent": "#241403",
+        "danger": "#f2745c", "success": "#a9c76a",
+    },
+    radius=7, art=_art_bernstein, sidebar="motif", hero="surface",
+    heading_weight=900, heading_tracking=0.5, eyebrow_tracking=2.2,
+    # Kacheln und Cover bleiben bei Bernstein, Honig, Kupfer und Messing - keine Fremdfarben
+    tile_colors=[
+        ("#f6a821", "#e8902a"), ("#eec25a", "#d9a441"), ("#e9853a", "#d96a2c"),
+        ("#f3d58a", "#e3b45c"), ("#dd7440", "#cf5f3c"), ("#cfa55a", "#b98a45"),
+    ],
+)
+
+
+def _art_lavendel(painter, w, h, rng, ink):
+    """Motiv des Skins "Lavendel": weiche, sich überlappende Kleckse und ein paar Tupfen."""
+    def blob(cx, cy, radius, squash=1.0):
+        # Geschlossene, organische Form: Kreis mit zwei sanften Wellen im Radius
+        waves = [(n, rng.uniform(0.05, 0.13), rng.uniform(0, math.tau)) for n in (2, 3)]
+        points = []
+        steps = 40
+        for i in range(steps):
+            angle = math.tau * i / steps
+            r = radius * (1.0 + sum(amp * math.sin(n * angle + phase) for n, amp, phase in waves))
+            points.append(QPointF(cx + r * math.cos(angle), cy + r * squash * math.sin(angle)))
+        path = QPainterPath()
+        path.moveTo((points[-1] + points[0]) / 2.0)
+        for i, point in enumerate(points):
+            path.quadTo(point, (point + points[(i + 1) % steps]) / 2.0)
+        path.closeSubpath()
+        return path
+
+    unit = min(h, w * 0.55)
+    painter.setPen(Qt.PenStyle.NoPen)
+    # Zwei Farben: die hellere (Pfirsich) trägt die großen Kleckse, die dunklere (Violett) setzt nur
+    # Umriss, Tupfen und einen blassen Klecks - sie dunkelt ab und bleibt deshalb sparsam und rechts.
+    warm, cool = (ink, ink.alt) if ink(1.0).lightnessF() >= ink.alt(1.0).lightnessF() else (ink.alt, ink)
+    if w < h * 1.5:
+        # Cover: wenige große Kleckse über die ganze Fläche, sonst wird es im Kleinen unruhig
+        for k in range(3):
+            painter.setBrush(cool(0.14) if k == 0 else warm(0.26 + 0.09 * k))
+            painter.drawPath(blob(w * rng.uniform(0.1, 0.9), h * rng.uniform(0.1, 0.9),
+                                  unit * rng.uniform(0.34, 0.56), rng.uniform(0.8, 1.15)))
+        r = unit * rng.uniform(0.07, 0.10)
+        painter.setBrush(cool(0.45))
+        painter.drawEllipse(QPointF(w * rng.uniform(0.2, 0.8), h * rng.uniform(0.2, 0.8)), r, r)
+        return
+    # Große Kleckse, nach rechts hin dichter - links bleibt Platz für Text
+    for k in range(5):
+        cx = w * (0.38 + 0.15 * k + rng.uniform(-0.05, 0.05))
+        cy = h * rng.uniform(0.05, 0.95)
+        painter.setBrush(cool(0.08) if k == 3 else warm(0.18 + 0.05 * (k % 3)))
+        painter.drawPath(blob(cx, cy, unit * rng.uniform(0.42, 0.78), rng.uniform(0.8, 1.15)))
+    # Ein Klecks nur als Umriss
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(cool(0.30), max(1.2, unit / 55.0)))
+    painter.drawPath(blob(w * rng.uniform(0.62, 0.82), h * rng.uniform(0.35, 0.65), unit * rng.uniform(0.30, 0.42)))
+    # Tupfen in beiden Farben
+    painter.setPen(Qt.PenStyle.NoPen)
+    for k in range(4):
+        r = unit * rng.uniform(0.035, 0.075)
+        painter.setBrush(cool(rng.uniform(0.22, 0.32)) if k % 2 else warm(rng.uniform(0.50, 0.70)))
+        painter.drawEllipse(QPointF(w * rng.uniform(0.55, 0.96), h * rng.uniform(0.12, 0.88)), r, r)
+
+
+register_skin(
+    "lavendel", "Lavendel",
+    "Sanftes Pastell: Fliederweiß, Violett und Pfirsich, rund und freundlich",
+    colors={
+        "bg": "#f7f3fd", "bg_sidebar": "#f3eefc", "bg_bar": "#fcfaff",
+        "surface": "#ffffff", "surface_raised": "#ede5fa", "border": "#ddd1f2",
+        "text": "#2a1b47", "text_secondary": "#5b4a7d", "text_muted": "#7a6a9c",
+        "accent": "#8a66ec", "accent_alt": "#ffb199", "on_accent": "#120726",
+        "danger": "#c8325e", "success": "#1f8a66",
+    },
+    radius=20, round_controls=True, border_width=1, heading_weight=600, heading_tracking=0.2,
+    eyebrow_tracking=1.0, sidebar="motif", hero="accent", art=_art_lavendel,
+    art_ink="accent_alt", groove="#a995dd",
+    # Pastell in der Familie des Skins: Violett, Flieder und Rosé laufen in Pfirsich aus
+    tile_colors=[
+        ("#9273f0", "#ffb199"), ("#b78af2", "#ffc7a6"), ("#8a80f2", "#eba6e2"),
+        ("#e58ad6", "#ffd0a8"), ("#a08af5", "#f0a8e0"), ("#f08aa6", "#ffcf9e"),
+    ],
+)
+
+
+def _art_kosmos(p, w, h, rng, ink):
+    """Motiv des Skins "Kosmos": Sternenfeld, Sternbilder aus verbundenen Punkten,
+    eine geneigte Umlaufbahn mit kleinem Planeten und ein ferner Planetenbogen.
+    Zwei Farben: die hellere (Sternenlicht) für Sterne und Sternbilder, die andere (Nebelviolett)
+    für Nebelschleier, Planet und Umlaufbahn."""
+    unit = min(w, h)
+    wide = w > h * 1.6
+    small = unit < 90
+    tile = ink.kind == "tile"
+    hair = max(0.8, unit / 130.0)
+    star, haze = (ink, ink.alt) if ink(1.0).lightnessF() >= ink.alt(1.0).lightnessF() else (ink.alt, ink)
+    # Auf dunklem Grund dürfen die feinen Sternpunkte kräftig leuchten
+    glow = 1.0 if ink.kind == "sidebar" else 1.5
+    # Bei breiten Flächen steht links Text: das Motiv hält sich rechts.
+    # Auf Kacheln steht die Schrift unten links - dort bleibt der Himmel leer.
+    left = w * (0.50 if tile else 0.36) if wide else 0.0
+    sky = h * 0.50 if tile else h
+
+    # Nebelschleier
+    p.setPen(Qt.PenStyle.NoPen)
+    for _ in range(1 if small else 2):
+        radius = unit * rng.uniform(0.55, 0.95)
+        center = QPointF(rng.uniform(left + (w - left) * 0.25, w), h * rng.uniform(0.05, 0.95))
+        cloud = QRadialGradient(center, radius)
+        cloud.setColorAt(0.0, haze(0.30))
+        cloud.setColorAt(1.0, haze(0.0))
+        p.setBrush(QBrush(cloud))
+        p.drawEllipse(center, radius, radius)
+
+    # Planetenbogen: großer Kreis, der aus einer Ecke ins Bild ragt
+    radius = unit * rng.uniform(0.62, 0.82)
+    center = QPointF(w + radius * rng.uniform(0.18, 0.42), h + radius * rng.uniform(0.18, 0.42))
+    body = QRadialGradient(QPointF(center.x() - radius * 0.5, center.y() - radius * 0.5), radius * 1.3)
+    body.setColorAt(0.0, haze(0.34))
+    body.setColorAt(1.0, haze(0.04))
+    p.setBrush(QBrush(body))
+    p.setPen(QPen(star(0.34), hair))
+    p.drawEllipse(center, radius, radius)
+
+    # Umlaufbahn: geneigte Ellipse mit einem kleinen Planeten darauf
+    orbit_x = left + (w - left) * rng.uniform(0.42, 0.62)
+    orbit_y = h * (rng.uniform(0.30, 0.40) if tile else rng.uniform(0.42, 0.58))
+    rx = max(unit * 0.62, (w - left) * rng.uniform(0.30, 0.38))
+    ry = rx * rng.uniform(0.20, 0.30)
+    p.save()
+    p.translate(orbit_x, orbit_y)
+    p.rotate(rng.uniform(-24.0, -10.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(haze(0.55), hair))
+    p.drawEllipse(QPointF(0, 0), rx, ry)
+    angle = rng.uniform(0.0, math.tau)
+    moon = QPointF(rx * math.cos(angle), ry * math.sin(angle))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(haze(0.30))
+    p.drawEllipse(moon, unit * 0.085, unit * 0.085)
+    p.setBrush(star(min(0.9, 0.42 * glow)))
+    p.drawEllipse(moon, unit * 0.036, unit * 0.036)
+    p.restore()
+
+    # Sternenfeld: viele feine Punkte, wenige mit Strahlenkreuz
+    p.setPen(Qt.PenStyle.NoPen)
+    count = int(max(7, min(130, w * h / 1100.0)))
+    for _ in range(count):
+        x, y = rng.uniform(0, w), rng.uniform(0, h)
+        dim = 0.45 if x < left or (y > sky and x < w * 0.82) else 1.0
+        p.setBrush(star(min(0.9, rng.uniform(0.14, 0.50) * dim * glow)))
+        r = min(hair, 1.3) * rng.choice((0.7, 0.7, 0.9, 0.9, 1.2, 1.7))
+        p.drawEllipse(QPointF(x, y), r, r)
+    for _ in range(3 if wide else 1 if small else 2):
+        x, y = rng.uniform(left, w), rng.uniform(0, sky)
+        arm = unit * rng.uniform(0.035, 0.065)
+        p.setPen(QPen(star(min(0.8, 0.36 * glow)), hair * 0.8))
+        p.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
+        p.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(star(min(0.95, 0.55 * glow)))
+        p.drawEllipse(QPointF(x, y), hair * 1.5, hair * 1.5)
+
+    # Sternbilder: Punkte, mit dünnen Linien verbunden
+    floor = (sky if tile else h) - unit * 0.10
+    for index in range(1 if tile or not wide else 2):
+        span = unit * (rng.uniform(0.85, 1.15) if wide else rng.uniform(0.50, 0.72))
+        if tile:
+            span *= 0.72
+            x = left + (w - left) * rng.uniform(0.05, 0.30)
+        elif wide:
+            x = left + (w - left) * (0.10 + 0.50 * index + rng.uniform(0.0, 0.12))
+        else:
+            x = w * rng.uniform(0.08, 0.30)
+        y = h * (rng.uniform(0.16, 0.34) if tile else rng.uniform(0.22, 0.50))
+        heading = rng.uniform(-0.5, 0.5)
+        points = [QPointF(x, y)]
+        for _ in range(3 if small else rng.randint(3, 5)):
+            heading += rng.uniform(-0.95, 0.95)
+            step = span * rng.uniform(0.26, 0.42)
+            dx, dy = step * math.cos(heading), step * math.sin(heading) * 0.8
+            # am Rand umkehren statt die Punkte dort zusammenzuschieben
+            if not left + unit * 0.06 <= x + dx <= w - unit * 0.08:
+                dx, heading = -dx, math.pi - heading
+            if not unit * 0.10 <= y + dy <= floor:
+                dy, heading = -dy, -heading
+            x, y = x + dx, min(max(y + dy, unit * 0.08), floor)
+            points.append(QPointF(x, y))
+        p.setPen(QPen(star(min(0.6, 0.30 * glow)), hair))
+        for k in range(len(points) - 1):
+            p.drawLine(points[k], points[k + 1])
+        # Abzweig, damit es wie ein Sternbild und nicht wie eine Kette aussieht
+        branch = points[rng.randrange(1, len(points) - 1)]
+        twig = QPointF(branch.x() + span * rng.uniform(-0.22, 0.22),
+                       max(unit * 0.06, branch.y() - span * rng.uniform(0.18, 0.30)))
+        p.drawLine(branch, twig)
+        p.setPen(Qt.PenStyle.NoPen)
+        for point in points + [twig]:
+            core = hair * rng.uniform(1.5, 2.2)
+            p.setBrush(star(0.16))
+            p.drawEllipse(point, core * 2.0, core * 2.0)
+            p.setBrush(star(min(0.95, 0.60 * glow)))
+            p.drawEllipse(point, core, core)
+
+
+register_skin(
+    "kosmos", "Kosmos",
+    "Tiefer Weltraum: Indigoschwarz, Nebelviolett und Elektroblau unter stillen Sternbildern",
+    colors={
+        "bg": "#07061a", "bg_sidebar": "#0a0920", "bg_bar": "#0c0a26",
+        "surface": "#100e2e", "surface_raised": "#1b1845", "border": "#27245a",
+        "text": "#eeedfb", "text_secondary": "#b1aed6", "text_muted": "#807cb0",
+        "accent": "#8556ee", "accent_alt": "#b4ccff", "on_accent": "#ffffff",
+        "danger": "#ff7d95", "success": "#6fe3b4",
+    },
+    radius=14, art=_art_kosmos, sidebar="motif", hero="surface",
+    heading_weight=500, heading_tracking=2.2, eyebrow_tracking=2.6,
+    # Sterne im blauen Sternenlicht, Nebel und Planeten im Violett; Kacheln und Cover bleiben
+    # nachtdunkel (Indigo, Violett, Tiefblau, Pflaume) statt bunt
+    art_ink="accent_alt", hero_motif_color="accent_alt", hero_tint=0.16,
+    tile_colors=[
+        ("#3a2180", "#22307e"), ("#55226f", "#2e2270"), ("#22327c", "#194c74"),
+        ("#621f57", "#3b2170"), ("#183f63", "#222262"), ("#47205f", "#632e49"),
+    ],
+)
+
+
+def _art_wueste(painter, w, h, rng, ink):
+    """Wüste: tief stehende Sonne über gestaffelten Dünenkämmen mit Windrippeln.
+    Auf den dunklen Kacheln und Covern leuchtet die Sonne hell (zweite Motivfarbe), auf den hellen
+    Flächen (Begrüßung, Seitenleiste) steht sie in Terrakotta vor türkisfarbenen Fernkämmen."""
+    painter.setPen(Qt.PenStyle.NoPen)
+    small = min(w, h) < 90
+    on_field = ink.kind in ("tile", "cover")    # kräftige Farbfläche, Motivfarbe dunkel, zweite Farbe hell
+    # Sonne mit zwei Lichthöfen, knapp über dem hintersten Kamm - oben rechts, abseits der Schrift
+    sun_x = w * rng.uniform(0.66, 0.86)
+    sun_y = h * rng.uniform(0.34, 0.44)
+    sun_r = max(h * 0.17, min(w, h) * 0.13)
+    if on_field:
+        halos = ((2.3, 0.07), (1.6, 0.11), (1.0, 0.80 if small else 0.88))
+        sun = ink.alt
+    else:
+        halos = ((2.3, 0.07), (1.6, 0.11), (1.0, 0.55))
+        sun = ink
+    for scale, alpha in halos:
+        painter.setBrush(sun(alpha))
+        painter.drawEllipse(QPointF(sun_x, sun_y), sun_r * scale, sun_r * scale)
+    # Dünen: lange flache Luvseite, kurzer steiler Abfall hinter dem Kamm
+    layers = 3 if small else 5
+    steps = 16 if small else 64
+    for layer in range(layers):
+        depth = layer / max(1, layers - 1)
+        base = h * (0.56 + 0.40 * depth)
+        amp = h * rng.uniform(0.10, 0.17) * (1.0 - 0.35 * depth)
+        span = w * rng.uniform(0.55, 0.95)
+        shift = rng.uniform(0.0, span)
+        lean = rng.uniform(0.68, 0.80)
+        # in breiten Formaten steigen die Dünen nach rechts an - links steht die Schrift
+        tilt = h * (rng.uniform(-0.04, 0.04) - (0.16 if w > h * 2.5 else 0.0))
+        points = []
+        for i in range(steps + 1):
+            x = w * i / steps
+            t = ((x + shift) % span) / span
+            rise = t / lean if t < lean else (1.0 - t) / (1.0 - lean)
+            crest = math.sin(rise * math.pi / 2.0) ** 2
+            points.append(QPointF(x, base - amp * crest + tilt * (i / steps - 0.6)))
+        dune = QPainterPath()
+        dune.moveTo(0, h)
+        for point in points:
+            dune.lineTo(point)
+        dune.lineTo(w, h)
+        dune.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        # die beiden fernsten Kämme liegen auf hellen Flächen im türkisfarbenen Dunst
+        far = not on_field and layer < 2
+        tone = ink.alt if far else ink
+        painter.setBrush(tone(0.16 + 0.05 * layer if far else 0.07 + 0.035 * layer))
+        painter.drawPath(dune)
+        if small:
+            continue
+        # Kammlinie im Streiflicht
+        ridge = QPainterPath()
+        ridge.moveTo(points[0])
+        for point in points[1:]:
+            ridge.lineTo(point)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(tone(0.34 if far else 0.20), max(1.0, h / 110.0)))
+        painter.drawPath(ridge)
+        # Windrippel: kurze Linien, die dem Hang folgen
+        painter.setPen(QPen(ink(0.09), max(1.0, h / 150.0)))
+        for _ in range(2):
+            start = rng.randrange(0, steps - 12)
+            length = rng.randrange(6, 12)
+            drop = h * rng.uniform(0.035, 0.085)
+            ripple = QPainterPath()
+            ripple.moveTo(points[start].x(), points[start].y() + drop)
+            for point in points[start + 1:start + length]:
+                ripple.lineTo(point.x(), point.y() + drop)
+            painter.drawPath(ripple)
+
+
+register_skin(
+    "wueste", "Wüste",
+    "Sonniger Sand und heller Lehm mit Terrakotta und staubigem Türkis – Adobe-Stimmung im Südwesten",
+    colors={
+        "bg": "#f6e3bd", "bg_sidebar": "#ecc8a0", "bg_bar": "#e6bd90",
+        "surface": "#fdf1d9", "surface_raised": "#fff8e8", "border": "#d3a56f",
+        "text": "#3b1e10", "text_secondary": "#613a22", "text_muted": "#7d532d",
+        "accent": "#bd4a1f", "accent_alt": "#1f8a84", "on_accent": "#fff7e8",
+        "danger": "#a8201f", "success": "#4f7426",
+    },
+    radius=9, border_width=2, heading_weight=900, heading_tracking=0.4, eyebrow_tracking=2.2,
+    sidebar="motif", hero="surface", art=_art_wueste, sidebar_strength=1.4,
+    # Kacheln und Cover bleiben in der Wüste: Terrakotta, Ocker, Lehm und das staubige Türkis
+    tile_colors=[
+        ("#bd4a1f", "#b27a1e"), ("#1f8a84", "#2c6f80"), ("#a2341c", "#7c3a26"),
+        ("#a9741c", "#bd4a1f"), ("#8a5a35", "#b5522a"), ("#17696e", "#2a9d8f"),
+    ],
+)
+
+
+def _art_kontrast(painter, w, h, rng, ink):
+    """Motiv des Skins "Kontrast": wenige kräftige Wegweiser-Winkel am rechten Rand -
+    große, ruhige Formen mit geringer Deckkraft, damit der Text links frei bleibt."""
+    painter.setPen(Qt.PenStyle.NoPen)
+    small = min(w, h) < 90
+    wide = w >= h * 4.5
+    count = 1 if small else 3 if wide else 2
+    size = h * (0.80 if small else rng.uniform(0.96, 1.14))    # Höhe eines Winkels
+    thick = size * (0.26 if small else 0.20)                   # Balkenstärke (waagerecht gemessen)
+    depth = size * 0.46                                        # wie weit die Spitze vorsteht
+    gap = thick * rng.uniform(1.75, 2.05)
+    direction = rng.choice((1, 1, -1)) if small else 1
+    cy = h * (0.5 if small else rng.uniform(0.44, 0.56))
+    span = depth + thick + gap * (count - 1)
+    left = (w - span) / 2.0 if small else w * rng.uniform(0.89, 0.96) - span
+    for k in range(count):
+        x = left + k * gap
+        tip, back = (x + depth, x) if direction > 0 else (x, x + depth)
+        path = QPainterPath()
+        path.moveTo(back, cy - size / 2.0)
+        path.lineTo(back + thick, cy - size / 2.0)
+        path.lineTo(tip + thick, cy)
+        path.lineTo(back + thick, cy + size / 2.0)
+        path.lineTo(back, cy + size / 2.0)
+        path.lineTo(tip, cy)
+        path.closeSubpath()
+        # Cover tragen keine Schrift: dort steht der Winkel kräftig wie auf einem Warnschild
+        painter.setBrush(ink(0.55 if small else 0.08 + 0.07 * (k + 3 - count)))
+        painter.drawPath(path)
+
+
+register_skin(
+    "kontrast", "Kontrast",
+    "Maximaler Kontrast: reines Schwarz, reines Weiß und Signalgelb – für beste Lesbarkeit",
+    colors={
+        "bg": "#000000", "bg_sidebar": "#000000", "bg_bar": "#000000",
+        "surface": "#0b0b0b", "surface_raised": "#1a1a1a", "border": "#7d7d7d",
+        "text": "#ffffff", "text_secondary": "#e2e2e2", "text_muted": "#bcbcbc",
+        "accent": "#ffe100", "accent_alt": "#40ecff", "on_accent": "#000000",
+        "danger": "#ffa59c", "success": "#5dfc9a",
+    },
+    radius=4, round_controls=True, border_width=2, heading_weight=900, heading_tracking=0.4,
+    eyebrow_tracking=1.4, sidebar="plain", hero="accent", art=_art_kontrast, art_ink="dark", groove="#8c8c8c",
+    # Ein Akzent, keine Regenbogenfarben: ruhige Felder in Signalgelb, Cyan und Weiß, schwarze Schrift >= 7:1
+    tile_colors=[
+        ("#ffe100", "#ffe100"), ("#40ecff", "#40ecff"), ("#ffffff", "#e4e4e4"),
+        ("#fff3a0", "#ffe100"), ("#b8f7ff", "#40ecff"), ("#40ecff", "#ffe100"),
+    ],
+)
+
+
+def _deko_art(p, w, h, rng, ink):
+    """Art-déco-Motiv: Sonnenfächer, Stufenwinkel und symmetrische Strahlen aus dünnen Linien."""
+    unit = min(w, h)
+    thin = max(0.8, unit / 130.0)
+    small = w < 100
+    wide = w > h * 4.0
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    # Auf den dunkelgrünen Flächen (Begrüßung, Seitenleiste) trägt das Gold kräftiger auf. Auf den
+    # goldenen und jadegrünen Kacheln und Covern sind die Linien dunkel graviert (zweite Motivfarbe);
+    # auf Kacheln so zart (höchstens 0,22 deckend), dass die Schrift darüber bei mindestens 4,5:1 bleibt -
+    # die Kachelfarben des Skins sind dafür hell genug gewählt.
+    engraved = ink.kind in ("tile", "cover")
+    line = ink.alt if engraved else ink
+    boost = {"hero": 1.7, "sidebar": 1.7, "tile": 0.64, "cover": 1.3}.get(ink.kind, 1.0)
+
+    def pen(alpha, width=1.0):
+        p.setPen(QPen(line(min(1.0, alpha * boost)), thin * width))
+
+    def fan(cx, cy, radius, rays, start=180.0, span=180.0, inner=0.22):
+        # Strahlenkranz: abwechselnd lange und kurze Strahlen, gefasst von Doppelbögen
+        for k in range(rays + 1):
+            angle = math.radians(start + span * k / rays)
+            reach = radius * (1.0 if k % 2 == 0 else 0.80)
+            pen(0.30 if k % 2 == 0 else 0.18)
+            p.drawLine(
+                QPointF(cx + math.cos(angle) * radius * inner, cy + math.sin(angle) * radius * inner),
+                QPointF(cx + math.cos(angle) * reach, cy + math.sin(angle) * reach))
+        for factor, alpha, width in ((inner, 0.34, 1.6), (inner * 0.62, 0.24, 1.0), (0.80, 0.16, 1.0), (1.06, 0.22, 1.0)):
+            r = radius * factor
+            pen(alpha, width)
+            p.drawArc(QRectF(cx - r, cy - r, r * 2, r * 2), int(-start * 16), int(-span * 16))
+
+    def chevrons(cx, base, half, rise, count, flip=1.0):
+        # ineinander gestellte Stufenwinkel
+        for k in range(count):
+            scale = 1.0 - k / (count + 0.6)
+            pen(0.30 - 0.04 * k, 1.5 if k == 0 else 1.0)
+            path = QPainterPath()
+            path.moveTo(cx - half * scale, base)
+            path.lineTo(cx, base - flip * rise * scale)
+            path.lineTo(cx + half * scale, base)
+            p.drawPath(path)
+
+    def steps(cx, base, half, rise, levels):
+        # Stufenpyramide (Wolkenkratzer-Silhouette) als Linienzug
+        path = QPainterPath()
+        path.moveTo(cx - half, base)
+        for k in range(1, levels + 1):
+            x = half * (1.0 - k / (levels + 0.5))
+            y = base - rise * k / levels
+            path.lineTo(cx - half * (1.0 - (k - 1) / (levels + 0.5)), y)
+            path.lineTo(cx - x, y)
+        for k in range(levels, 0, -1):
+            x = half * (1.0 - k / (levels + 0.5))
+            y = base - rise * k / levels
+            path.lineTo(cx + x, y)
+            path.lineTo(cx + half * (1.0 - (k - 1) / (levels + 0.5)), y)
+        path.lineTo(cx + half, base)
+        p.drawPath(path)
+
+    if small:
+        # Cover: ein einzelnes, mittig gesetztes Ornament
+        kind = rng.randrange(3)
+        if kind == 0:
+            fan(w / 2.0, h * 0.92, h * 0.72, rng.choice((8, 10, 12)))
+        elif kind == 1:
+            chevrons(w / 2.0, h * 0.86, w * 0.40, h * 0.66, 4)
+            pen(0.26)
+            p.drawLine(QPointF(w / 2.0, h * 0.08), QPointF(w / 2.0, h * 0.30))
+        else:
+            fan(0.0, h, h * 0.92, rng.choice((6, 8)), start=270.0, span=90.0, inner=0.30)
+        return
+
+    if wide:
+        # Begrüßungsfläche: grosser Sonnenfächer, flankiert von Stufenpyramiden und Doppellinien
+        cx = w * 0.78
+        radius = h * 0.84
+        fan(cx, h * 0.98, radius, 24)
+        pen(0.24)
+        for side in (-1.0, 1.0):
+            steps(cx + side * radius * 1.50, h * 0.98, radius * 0.30, h * 0.56, 4)
+            steps(cx + side * radius * 1.50, h * 0.98, radius * 0.17, h * 0.72, 3)
+        pen(0.20)
+        for y in (h * 0.98, h * 0.98 - thin * 4.0):
+            p.drawLine(QPointF(w * 0.50, y), QPointF(cx - radius * 1.06, y))
+            p.drawLine(QPointF(cx + radius * 1.06, y), QPointF(w, y))
+        return
+
+    kind = rng.randrange(4)
+    cx = w * rng.uniform(0.70, 0.80)
+    if kind == 0:
+        fan(cx, h * 1.05, h * rng.uniform(0.92, 1.06), rng.choice((14, 16, 18)))
+    elif kind == 1:
+        # Eckfächer, gespiegelt um die Mittelachse des Motivs
+        radius = h * rng.uniform(0.70, 0.78)
+        fan(w, h, radius, 10, start=180.0, span=90.0, inner=0.28)
+        fan(w - radius * 2.12, h, radius, 10, start=270.0, span=90.0, inner=0.28)
+    elif kind == 2:
+        half = h * rng.uniform(0.70, 0.86)
+        chevrons(cx, h * 1.02, half, h * 0.84, 5)
+        chevrons(cx, -h * 0.02, half, h * 0.34, 3, flip=-1.0)
+        pen(0.20)
+        for k in (-1, 1):
+            for j in range(3):
+                x = cx + k * (half + thin * 6.0 * (j + 1))
+                p.drawLine(QPointF(x, h * (0.30 + 0.16 * j)), QPointF(x, h))
+    else:
+        radius = h * rng.uniform(0.60, 0.70)
+        fan(cx, h * 0.62, radius, 12, inner=0.26)
+        pen(0.26)
+        steps(cx, h * 1.02, radius * 1.06, h * 0.40, 3)
+        pen(0.18)
+        for k in range(1, 4):
+            y = h * 0.62 + (h * 0.40) * k / 4.0
+            p.drawLine(QPointF(cx - radius * 1.5, y), QPointF(cx - radius * 1.12, y))
+            p.drawLine(QPointF(cx + radius * 1.12, y), QPointF(cx + radius * 1.5, y))
+
+
+register_skin(
+    "deko", "Art déco",
+    "Zwanzigerjahre-Luxus: Flaschengrün und Schwarz, Messinggold und Kupfer, feine Strahlenornamente",
+    colors={
+        "bg": "#07120e", "bg_sidebar": "#0a1914", "bg_bar": "#091611",
+        "surface": "#0e211a", "surface_raised": "#152d24", "border": "#4a4b2f",
+        "text": "#f4ecd8", "text_secondary": "#bdb89c", "text_muted": "#868d74",
+        "accent": "#cdab55", "accent_alt": "#b6775c", "on_accent": "#15110a",
+        "danger": "#ef7a6a", "success": "#7fcf9b",
+    },
+    radius=2, border_width=1, heading_weight=400, heading_tracking=4.0, eyebrow_tracking=3.2,
+    sidebar="motif", hero="surface", art=_deko_art, hero_tint=0.06, sidebar_strength=1.8,
+    # Zwei Farbwelten: Gold/Messing/Kupfer und Jade/Patina
+    tile_colors=[
+        ("#cdab55", "#c39d52"), ("#7fb597", "#6fae95"), ("#d3a077", "#c9946a"),
+        ("#e2d2a2", "#cdab55"), ("#6aaea2", "#8cbf9f"), ("#b9a352", "#d7b96a"),
+    ],
+)
+
+
+def _art_bauhaus(painter, w, h, rng, ink):
+    """Bauhaus-Plakat: Kreise, Viertelkreise, Dreiecke und Balken auf einem Quadratraster - deckend in
+    den Grundfarben des Skins (seine festen Kachelfarben: Rot, Blau, Gelb, Schwarz). Wo auf einer Kachel
+    Schrift stehen kann (untere Reihe links), bleibt es bei der dunklen Motivfarbe."""
+    painter.setPen(Qt.PenStyle.NoPen)
+    wide = w > h * 2.2
+    rows = 2
+    unit = h / rows
+    cols = int(math.ceil(w / unit))
+    banner = not wide and w > h * 1.4           # Kopf der Seitenleiste: nur ein Fries oben rechts
+    first = int(cols * 0.46) if wide else 0     # links bleibt Platz für die Schrift
+    if banner:
+        first, rows = cols // 2, 1
+    tones = (0.22, 0.50, 0.85)
+    on_field = ink.kind in ("tile", "cover")
+    primaries = []
+    for entry in THEME.option("tile_colors") or ():
+        for value in ((entry,) if isinstance(entry, str) else entry):
+            if is_hex_color(value) and QColor(value) not in primaries:
+                primaries.append(QColor(value))
+    if not primaries:
+        primaries = [ink(0.85), ink.alt(0.85)]
+    elif on_field:
+        primaries.append(ink.alt(1.0))           # Papierweiß als vierte "Farbe" auf den Farbfeldern
+    previous = [None]
+
+    def tone(x, y, size):
+        """Farbe eines Elements: deckende Grundfarbe, unter möglicher Schrift die dunkle Motivfarbe."""
+        if ink.kind == "tile" and y + size > h * 0.5 + 1.0 and x < w * 0.80:
+            return ink(rng.choice(tones))
+        choices = [color for color in primaries if color != previous[0]] or primaries
+        previous[0] = rng.choice(choices)
+        return previous[0]
+
+    def other(color):
+        choices = [candidate for candidate in primaries if candidate != color]
+        return rng.choice(choices) if choices and color.alpha() == 255 else color
+
+    def quarter(x, y, size, corner, color):
+        # Viertelkreis, dessen Mittelpunkt in einer Ecke der Zelle liegt
+        cx = x + (size if corner in (1, 2) else 0)
+        cy = y + (size if corner in (2, 3) else 0)
+        path = QPainterPath()
+        path.moveTo(cx, cy)
+        path.arcTo(QRectF(cx - size, cy - size, size * 2, size * 2), (270, 180, 90, 0)[corner], 90)
+        path.closeSubpath()
+        painter.setBrush(color)
+        painter.drawPath(path)
+
+    def triangle(x, y, size, corner, color):
+        pts = [QPointF(x, y), QPointF(x + size, y), QPointF(x + size, y + size), QPointF(x, y + size)]
+        del pts[corner]
+        path = QPainterPath()
+        path.moveTo(pts[0])
+        path.lineTo(pts[1])
+        path.lineTo(pts[2])
+        path.closeSubpath()
+        painter.setBrush(color)
+        painter.drawPath(path)
+
+    def bars(x, y, size, upright, color):
+        painter.setBrush(color)
+        count = 4
+        step = size / count
+        for k in range(count):
+            if upright:
+                painter.drawRect(QRectF(x + k * step, y, step * 0.5, size))
+            else:
+                painter.drawRect(QRectF(x, y + k * step, size, step * 0.5))
+
+    def disc(x, y, size, color):
+        painter.setBrush(color)
+        r = size * 0.5
+        painter.drawEllipse(QPointF(x + r, y + r), r, r)
+        painter.setBrush(other(color))
+        painter.drawEllipse(QPointF(x + r, y + r), r * 0.36, r * 0.36)
+
+    # ein großes Element über beide Reihen als Blickfang
+    lead = -9 if banner else rng.randrange(first, max(first + 1, cols - 1))
+    if ink.kind == "tile":
+        lead = max(first, cols - 2)             # rechts außen, wo keine Schrift steht: dort darf er farbig sein
+    lead_kind = rng.choice(("quarter", "disc", "triangle"))
+    for col in range(first, cols):
+        x = col * unit
+        if col == lead:
+            color = tone(x, 0, h)
+            if lead_kind == "quarter":
+                quarter(x, 0, h, rng.randrange(4), color)
+            elif lead_kind == "disc":
+                disc(x, 0, h, color)
+            else:
+                triangle(x, 0, h, rng.randrange(4), color)
+            continue
+        if col == lead + 1:
+            continue                                # vom großen Element belegt
+        for row in range(rows):
+            y = row * unit
+            kind = rng.choice(("quarter", "quarter", "disc", "triangle", "bars", "block", "none"))
+            if kind == "none":
+                continue
+            color = tone(x, y, unit)
+            if kind == "quarter":
+                quarter(x, y, unit, rng.randrange(4), color)
+            elif kind == "disc":
+                disc(x, y, unit, color)
+            elif kind == "triangle":
+                triangle(x, y, unit, rng.randrange(4), color)
+            elif kind == "bars":
+                bars(x, y, unit, rng.random() < 0.5, color)
+            else:
+                painter.setBrush(color)
+                painter.drawRect(QRectF(x, y, unit, unit))
+    # Grundlinie wie der Balken eines Plakats
+    if not banner:
+        painter.setBrush(ink(0.9) if on_field else THEME.qcolor("text"))
+        painter.drawRect(QRectF(first * unit, h - max(2.0, h * 0.045), w, max(2.0, h * 0.045)))
+
+
+register_skin(
+    "bauhaus", "Bauhaus",
+    "Plakat der Moderne: cremeweißer Grund, Schwarz, Signalrot und Blau, kantig und geometrisch",
+    colors={
+        "bg": "#f3efe4", "bg_sidebar": "#e9e4d6", "bg_bar": "#f3efe4",
+        "surface": "#fbf9f2", "surface_raised": "#ffffff", "border": "#26241f",
+        "text": "#111111", "text_secondary": "#3d3a34", "text_muted": "#6a655b",
+        "accent": "#d1261c", "accent_alt": "#1c4aa0", "on_accent": "#ffffff",
+        "danger": "#a50f45", "success": "#1c7a3e",
+    },
+    radius=0, round_controls=False, border_width=2, heading_weight=900, heading_tracking=0.4,
+    eyebrow_tracking=2.6, sidebar="motif", hero="surface", art=_art_bauhaus, hero_tint=0.0, sidebar_strength=1.6,
+    # Flache Farbfelder in Rot, Blau und Schwarz; der Zeichner setzt aus diesen Farben auch die Formen zusammen
+    tile_colors=[
+        ("#d1261c", "#d1261c"), ("#1c4aa0", "#1c4aa0"), ("#111111", "#111111"),
+        ("#111111", "#111111"), ("#d1261c", "#d1261c"), ("#1c4aa0", "#1c4aa0"),
+        ("#f2b707", "#f2b707"),     # Gelb: für Cover und Formen (als Kachelgrund trüge es keine weiße Schrift)
+    ],
+)
+
+
+def _art_mokka(p, w, h, rng, ink):
+    """Mokka-Motiv: verstreute Kaffeebohnen und aufsteigende Dampfschwaden."""
+    unit = min(w, h)
+
+    def bean(cx, cy, size, angle, alpha):
+        # Bohne = Ellipse, aus der die geschwungene Kerbe ausgespart wird
+        a, b = size, size * 0.66
+        body = QPainterPath()
+        body.addEllipse(QPointF(0, 0), a, b)
+        gap = b * 0.13
+        crease = QPainterPath()
+        crease.moveTo(-a * 1.05, 0)
+        crease.cubicTo(-a * 0.45, -b * 0.42 - gap, a * 0.45, b * 0.42 - gap, a * 1.05, 0)
+        crease.cubicTo(a * 0.45, b * 0.42 + gap, -a * 0.45, -b * 0.42 + gap, -a * 1.05, 0)
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(angle)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink(alpha))
+        p.drawPath(body.subtracted(crease))
+        p.restore()
+
+    if unit < 90:
+        # Kleine Cover: eine einzelne, grosse Bohne
+        bean(w * rng.uniform(0.44, 0.56), h * rng.uniform(0.44, 0.56), unit * rng.uniform(0.27, 0.33),
+             rng.uniform(-60, 60), 0.30)
+        return
+
+    # Dampfschwaden: weiche, sich verjüngende Bänder, die rechts aufsteigen und nach oben verblassen
+    fade = QLinearGradient(QPointF(0, h), QPointF(0, 0))
+    fade.setColorAt(0.0, ink(0.20))
+    fade.setColorAt(0.55, ink(0.11))
+    fade.setColorAt(1.0, ink(0.02))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(fade))
+    base_x = w * rng.uniform(0.64, 0.78)
+    steps = 40
+    for k in range(3):
+        x = base_x + (k - 1) * unit * rng.uniform(0.34, 0.46)
+        sway = unit * rng.uniform(0.14, 0.24) * rng.choice((-1, 1))
+        turns = rng.uniform(1.6, 2.2)
+        left, right = [], []
+        for i in range(steps + 1):
+            t = i / steps
+            cx = x + sway * math.sin(t * math.pi * turns + k * 0.7) * (0.35 + 0.65 * t)
+            half = unit * (0.034 - 0.022 * t) * (1.0 + 0.35 * math.sin(t * math.pi * turns * 2 + k))
+            cy = h * (1.08 - 1.16 * t)
+            left.append(QPointF(cx - half, cy))
+            right.append(QPointF(cx + half, cy))
+        ribbon = QPainterPath()
+        ribbon.moveTo(left[0])
+        for point in left[1:]:
+            ribbon.lineTo(point)
+        for point in reversed(right):
+            ribbon.lineTo(point)
+        ribbon.closeSubpath()
+        p.drawPath(ribbon)
+
+    # Verstreute Bohnen in der rechten Bildhälfte (links bleibt Platz für Text)
+    count = 5 if w > h * 4 else 4
+    for k in range(count):
+        cx = w * (0.46 + 0.50 * (k + rng.uniform(0.15, 0.85)) / count)
+        cy = h * rng.uniform(0.12, 0.90)
+        bean(cx, cy, unit * rng.uniform(0.10, 0.17), rng.uniform(0, 180), rng.uniform(0.12, 0.20))
+
+
+register_skin(
+    "mokka", "Mokka",
+    "Gemütliches Kaffeehaus: Espressobraun, Milchschaum-Creme und Karamell mit einem Hauch Altrosa",
+    colors={
+        "bg": "#1b1311", "bg_sidebar": "#211715", "bg_bar": "#241a17",
+        "surface": "#2a1e1b", "surface_raised": "#362722", "border": "#46342d",
+        "text": "#f5e9d8", "text_secondary": "#cfbba7", "text_muted": "#a08a79",
+        "accent": "#d9a066", "accent_alt": "#cc8b84", "on_accent": "#2a1710",
+        "danger": "#e8796c", "success": "#a3c49a",
+    },
+    radius=14, art=_art_mokka, sidebar="motif", hero="surface",
+    heading_weight=600, heading_tracking=0.3, eyebrow_tracking=1.2,
+    # Kacheln und Cover aus der Kaffeekarte: Karamell, Honig, Altrosa, Milchkaffee, Zimt, Milchschaum
+    tile_colors=[
+        ("#d9a066", "#cc8b84"), ("#e2b563", "#d39a5c"), ("#cc8b84", "#b88592"),
+        ("#dcc3a0", "#d9a066"), ("#c6855a", "#cf8f80"), ("#ecdcc4", "#cdb08f"),
+    ],
+)
+
+
+# Mindestkontraste (WCAG 2.1 AA)
+CONTRAST_TEXT = 4.5
+CONTRAST_UI = 3.0
+# Alle Flächen, auf denen normaler oder farbiger Text stehen kann. Abgeleitete
+# Textfarben werden gegen jede davon abgesichert, die Tests prüfen dieselbe Liste.
+TEXT_BACKGROUND_TOKENS = (
+    "bg", "bg_sidebar", "bg_bar", "surface", "surface_raised",
+    "hover", "pressed", "hover_bg", "hover_sidebar", "hover_bar",
+    "accent_soft", "accent_soft_bg", "accent_soft_sidebar", "accent_soft_bar", "selection",
+)
+# Bis zu dieser Deckkraft darf ein Motiv über Text liegen, ohne dass der geprüfte Kontrast leidet
+ART_INK_MAX_ALPHA = 0.35
+# Helligkeitsstufen der Kacheln, wenn der Akzent keinen Farbton hat (Graustufen-Skins)
+TILE_LIGHTNESS_STEPS = (0.0, 0.24, 0.48, 0.12, 0.36, 0.60)
+# Farbton-Verschiebungen (Grad) der sechs Stimmungs-Kacheln
+MIX_TILE_HUES = (0, 22, -26, 48, -52, 84)
+
+
+def _hex_to_rgb(color):
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb_to_hex(rgb):
+    return "#" + "".join(f"{max(0, min(255, int(round(c)))):02x}" for c in rgb)
+
+
+def is_hex_color(value):
+    return isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+
+
+def mix_colors(a, b, t):
+    """Mischt Farbe a mit dem Anteil t (0..1) von Farbe b."""
+    ra, rb = _hex_to_rgb(a), _hex_to_rgb(b)
+    return _rgb_to_hex(ca + (cb - ca) * t for ca, cb in zip(ra, rb, strict=True))
+
+
+def relative_luminance(color):
+    def channel(c):
+        c = c / 255.0
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (channel(c) for c in _hex_to_rgb(color))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(a, b):
+    la, lb = relative_luminance(a), relative_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def shift_hue(color, degrees):
+    r, g, b = (c / 255.0 for c in _hex_to_rgb(color))
+    h, lightness, s = colorsys.rgb_to_hls(r, g, b)
+    r, g, b = colorsys.hls_to_rgb((h + degrees / 360.0) % 1.0, lightness, s)
+    return _rgb_to_hex((r * 255, g * 255, b * 255))
+
+
+def color_saturation(color):
+    r, g, b = (c / 255.0 for c in _hex_to_rgb(color))
+    return colorsys.rgb_to_hls(r, g, b)[2]
+
+
+def cap_saturation(color, limit):
+    """Begrenzt die Farbsättigung (0..1) und lässt Farbton und Helligkeit unverändert."""
+    r, g, b = (c / 255.0 for c in _hex_to_rgb(color))
+    h, lightness, sat = colorsys.rgb_to_hls(r, g, b)
+    if sat <= limit:
+        return color
+    r, g, b = colorsys.hls_to_rgb(h, lightness, max(0.0, limit))
+    return _rgb_to_hex((r * 255, g * 255, b * 255))
+
+
+def _clamp(value, low, high, default):
+    try:
+        return max(low, min(high, float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _opposite_of(color):
+    """Schwarz oder Weiß - je nachdem, was sich von `color` stärker abhebt."""
+    return _WHITE if relative_luminance(color) < 0.5 else _BLACK
+
+
+def ensure_contrast(color, against, ratio, toward):
+    """Schiebt `color` schrittweise Richtung `toward`, bis der Kontrast zu allen
+    Farben in `against` mindestens `ratio` beträgt."""
+    against = [against] if isinstance(against, str) else list(against)
+    for step in range(0, 51):
+        candidate = mix_colors(color, toward, step / 50.0)
+        if all(contrast_ratio(candidate, other) >= ratio for other in against):
+            return candidate
+    return toward
+
+
+def build_palette(skin_id):
+    """Alle Farben und Maße eines Skins: Tokens, Markenfarben und Abgeleitetes."""
+    skin = SKINS.get(skin_id) or SKINS[DEFAULT_SKIN]
+    c = skin["colors"]
+    p: dict[str, Any] = dict(BRAND_COLORS)
+    p.update(c)
+
+    # Flächen-Zustände
+    p["hover"] = mix_colors(c["surface"], c["text"], 0.07)
+    p["pressed"] = mix_colors(c["surface"], c["text"], 0.12)
+    p["hover_bg"] = mix_colors(c["bg"], c["text"], 0.06)
+    p["hover_sidebar"] = mix_colors(c["bg_sidebar"], c["text"], 0.07)
+    p["hover_bar"] = mix_colors(c["bg_bar"], c["text"], 0.08)
+    p["border_strong"] = mix_colors(c["border"], c["text"], 0.22)
+    # Rille der Schieberegler und Scrollbalken-Griff: als Bedienelemente mindestens 3:1 zu ihrem Hintergrund
+    groove = skin["groove"] if is_hex_color(skin["groove"]) else mix_colors(c["bg_bar"], c["text"], 0.16)
+    p["groove"] = ensure_contrast(groove, c["bg_bar"], CONTRAST_UI, c["text"])
+    p["scrollbar"] = ensure_contrast(mix_colors(c["bg"], c["text"], 0.16), [c["bg"], c["bg_sidebar"]], CONTRAST_UI, c["text"])
+    p["scrollbar_hover"] = mix_colors(p["scrollbar"], c["text"], 0.30)
+
+    # Akzent: Zustände und durchscheinende Füllungen (deckend gemischt, damit
+    # sich der Kontrast berechnen lässt)
+    away = _opposite_of(c["on_accent"])
+    p["accent_soft"] = mix_colors(c["surface"], c["accent"], 0.16)
+    p["accent_soft_bg"] = mix_colors(c["bg"], c["accent"], 0.13)
+    p["accent_soft_sidebar"] = mix_colors(c["bg_sidebar"], c["accent"], 0.15)
+    p["accent_soft_bar"] = mix_colors(c["bg_bar"], c["accent"], 0.15)
+    p["selection"] = mix_colors(c["bg"], c["text"], 0.10)
+
+    # Farbige Schrift muss auf jeder Fläche lesbar bleiben
+    text_backgrounds = [p[token] for token in TEXT_BACKGROUND_TOKENS]
+    for name, source in (("accent_text", c["accent"]), ("danger_text", c["danger"]),
+                         ("success_text", c["success"]), ("discord_text", p["discord"])):
+        p[name] = ensure_contrast(source, text_backgrounds, CONTRAST_TEXT, c["text"])
+    p["focus"] = p["accent_text"]
+    # Akzent als Bedienelement (Schieberegler, Wiedergabe-Knopf, Schalter, aktive Rahmen): mindestens
+    # 3:1 zu jeder Fläche (WCAG 1.4.11). Reicht der Akzent schon aus, bleibt er unverändert.
+    accent_ui = ensure_contrast(c["accent"], text_backgrounds, CONTRAST_UI, away)
+    if any(contrast_ratio(accent_ui, bg) < CONTRAST_UI for bg in text_backgrounds):
+        accent_ui = ensure_contrast(c["accent"], text_backgrounds, CONTRAST_UI, c["text"])
+    p["accent_ui"] = accent_ui
+    p["accent_hover"] = mix_colors(accent_ui, away, 0.14)
+    p["accent_pressed"] = ensure_contrast(mix_colors(accent_ui, c["on_accent"], 0.10), c["on_accent"], CONTRAST_TEXT, away)
+    p["icon"] = c["text_secondary"]
+    p["icon_muted"] = c["text_muted"]
+
+    # Marken-Button (Discord): Zustände
+    p["discord_hover"] = mix_colors(p["discord"], _BLACK, 0.14)
+    p["discord_pressed"] = mix_colors(p["discord"], _BLACK, 0.26)
+
+    # Motivfarbe der generierten Grafiken
+    ink_choice = skin["art_ink"]
+    ink = {"light": _WHITE, "dark": _BLACK, "accent": c["accent"], "accent_alt": c["accent_alt"]}.get(ink_choice, away)
+    p["art_ink"] = ink
+    p["art_ink_alt"] = {"accent": c["accent_alt"], "accent_alt": c["accent"]}.get(ink_choice, c["on_accent"])
+
+    # Verläufe der generierten Grafiken: der Text darauf muss lesbar sein - auch dort, wo das Motiv
+    # (bis ART_INK_MAX_ALPHA deckend) darüber liegt. Im Standardfall ("auto") hebt das Motiv den Kontrast nur an.
+    def art(color):
+        for step in range(0, 51):
+            candidate = mix_colors(color, away, step / 50.0)
+            if contrast_ratio(candidate, c["on_accent"]) < CONTRAST_TEXT:
+                continue
+            if ink == away or contrast_ratio(mix_colors(candidate, ink, ART_INK_MAX_ALPHA), c["on_accent"]) >= CONTRAST_TEXT:
+                return candidate
+        return away
+
+    if skin["hero"] == "surface":
+        # Zurückhaltend: getönte Fläche, normaler Text, Motiv in einer Akzentfarbe
+        tint = _clamp(skin["hero_tint"], 0.0, 0.6, 0.20)
+        motif_color = "accent_alt" if skin["hero_motif_color"] == "accent_alt" else "accent"
+        p["hero_text"] = c["text"]
+        p["hero_ink"] = c[motif_color]
+        p["hero_ink_alt"] = c["accent" if motif_color == "accent_alt" else "accent_alt"]
+        p["hero_a"] = ensure_contrast(mix_colors(c["surface"], c["accent"], tint), c["text"], CONTRAST_TEXT, c["surface"])
+        p["hero_b"] = ensure_contrast(mix_colors(c["surface"], c["accent_alt"], tint), c["text"], CONTRAST_TEXT, c["surface"])
+    else:
+        p["hero_text"] = c["on_accent"]
+        p["hero_ink"] = ink
+        p["hero_ink_alt"] = p["art_ink_alt"]
+        p["hero_a"] = art(c["accent"])
+        p["hero_b"] = art(c["accent_alt"])
+    p["logo_a"] = ensure_contrast(c["accent"], c["on_accent"], CONTRAST_TEXT, away)
+    p["logo_b"] = ensure_contrast(c["accent_alt"], c["on_accent"], CONTRAST_TEXT, away)
+
+    # Stimmungs-Kacheln: Farbton-Verschiebung um den Akzent, feste Farben oder - ohne Farbton - Helligkeitsstufen
+    spread = _clamp(skin["tile_hue_spread"], 0.0, 1.0, 1.0)
+    saturation = _clamp(skin["tile_saturation"], 0.0, 1.0, 1.0)
+    fixed = [entry for entry in (skin["tile_colors"] or ()) if entry]
+
+    def tile_variant(color, index):
+        if spread <= 0.0 or color_saturation(color) < 0.08:
+            return mix_colors(color, c["surface_raised"], TILE_LIGHTNESS_STEPS[index % len(TILE_LIGHTNESS_STEPS)])
+        return shift_hue(color, MIX_TILE_HUES[index] * spread)
+
+    for i in range(len(MIX_TILE_HUES)):
+        if fixed:
+            entry = fixed[i % len(fixed)]
+            first, second = (entry, mix_colors(entry, c["accent_alt"], 0.45)) if isinstance(entry, str) else (entry[0], entry[-1])
+        else:
+            first, second = tile_variant(c["accent"], i), tile_variant(c["accent_alt"], i)
+        p[f"mix{i}_a"] = art(cap_saturation(first, saturation))
+        p[f"mix{i}_b"] = art(cap_saturation(second, saturation))
+
+    # Maße und Schrift
+    radius = int(skin["radius"])
+    p["r_sm"] = max(2, round(radius * 0.6))
+    p["r_md"] = radius
+    p["r_lg"] = round(radius * 1.4)
+    # Qt verwirft Radien, die größer als die halbe Höhe sind: für feste Höhen begrenzen
+    # (in Klammern die Höhe des kleinsten Elements, das den Radius benutzt)
+    p["r_nav"] = min(radius, 14)            # Navigation (30)
+    p["r_btn"] = min(radius, 16)            # Buttons (34)
+    p["r_btn_sm"] = min(p["r_sm"], 11)      # Konto-Buttons (24)
+    p["r_tip"] = min(p["r_sm"], 10)         # Tooltips, Menüeinträge, Dialog-Buttons
+    p["r_input"] = min(radius, 20)          # Suchfeld (42)
+    p["r_icon"] = min(radius, 18)           # Symbolfläche der Karten (38)
+    p["r_item"] = min(radius, 26)           # Listenzeilen (56)
+    p["r_card"] = min(p["r_lg"], 24)        # Karten (ab 52)
+    # Runde Bedienelemente werden in kantigen Skins eckig
+    round_controls = skin["round_controls"] if skin["round_controls"] is not None else radius >= 6
+    for size in CONTROL_SIZES:
+        p[f"r_c{size}"] = size // 2 if round_controls else min(radius, size // 2)
+    p["r_handle"] = 6 if round_controls else min(radius, 6)
+    p["bw"] = 2 if int(skin["border_width"]) >= 2 else 1
+    p["heading_weight"] = int(skin["heading_weight"])
+    p["heading_tracking"] = float(skin["heading_tracking"])
+    p["eyebrow_tracking"] = float(skin["eyebrow_tracking"])
+    return p
+
+
+# Größen der runden Bedienelemente (px), für die es einen Radius-Token r_c<Größe> gibt
+CONTROL_SIZES = (22, 28, 32, 36, 46, 64)
+
+
+class Theme:
+    """Der aktive Skin. `generation` ändert sich bei jedem Wechsel und macht
+    zwischengespeicherte Symbole und Grafiken ungültig."""
+
+    def __init__(self):
+        self.generation = 0
+        self.skin_id = DEFAULT_SKIN
+        self.palette = build_palette(DEFAULT_SKIN)
+        self.previewing = False
+
+    @contextlib.contextmanager
+    def preview(self, skin_id, palette=None):
+        """Zeichnet vorübergehend mit einem anderen Skin (Miniaturen der Design-Auswahl). Der aktive
+        Skin, `generation` und die Zwischenspeicher bleiben unberührt; ArtFactory legt währenddessen
+        nichts im Zwischenspeicher ab."""
+        saved = (self.skin_id, self.palette, self.previewing)
+        self.skin_id = skin_id if skin_id in SKINS else DEFAULT_SKIN
+        self.palette = palette if palette is not None else build_palette(self.skin_id)
+        self.previewing = True
+        try:
+            yield self.palette
+        finally:
+            self.skin_id, self.palette, self.previewing = saved
+
+    def set(self, skin_id):
+        if skin_id not in SKINS:
+            skin_id = DEFAULT_SKIN
+        self.skin_id = skin_id
+        self.palette = build_palette(skin_id)
+        self.generation += 1
+        IconFactory.clear_cache()
+        ArtFactory.clear_cache()
+        return skin_id
+
+    def option(self, name):
+        """Form-Angabe des aktiven Skins (siehe SKIN_OPTION_DEFAULTS)."""
+        return SKINS[self.skin_id].get(name, SKIN_OPTION_DEFAULTS.get(name))
+
+    def color(self, name):
+        """Token-Name -> Hex-Farbe. Ein bereits fertiger Hex-Wert bleibt, wie er ist."""
+        if is_hex_color(name):
+            return name
+        value = self.palette.get(name)
+        return value if is_hex_color(value) else self.palette["text"]
+
+    def qcolor(self, name, alpha=1.0):
+        color = QColor(self.color(name))
+        color.setAlphaF(max(0.0, min(1.0, alpha)))
+        return color
+
+    def metric(self, name):
+        value = self.palette.get(name)
+        return value if isinstance(value, (int, float)) else 0
+
+
+THEME = Theme()
+
+
+def sanitize_skin_id(value):
+    """Unbekannte oder falsch typisierte Skin-Angaben fallen auf den Standard zurück."""
+    return value if isinstance(value, str) and value in SKINS else DEFAULT_SKIN
+
+
+def skin_is_dark(skin_id):
+    """Ob ein Skin dunkel ist (Hintergrund des Inhaltsbereichs)."""
+    skin = SKINS.get(skin_id) or SKINS[DEFAULT_SKIN]
+    return relative_luminance(skin["colors"]["bg"]) <= 0.5
+
+
+QSS_TEMPLATE = Template("""
+QMainWindow, #content_area, #home_scroll, #home_container {
+    background-color: $bg;
+}
+QLabel {
+    color: $text;
+    background: transparent;
+}
+QToolTip {
+    background-color: $surface_raised;
+    color: $text;
+    border: 1px solid $border_strong;
+    border-radius: ${r_tip}px;
+    padding: 5px 8px;
+    font-size: 12px;
+}
+
+/* ---------- Dialoge & Menüs ---------- */
+QMessageBox, QDialog {
+    background-color: $surface;
+}
+QMessageBox QLabel {
+    color: $text;
+    font-size: 13px;
+}
+QMessageBox QPushButton {
+    background-color: $surface_raised;
+    color: $text;
+    border: 1px solid $border_strong;
+    border-radius: ${r_tip}px;
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 76px;
+    min-height: 30px;
+    padding: 0px 14px;
+}
+QMessageBox QPushButton:hover {
+    background-color: $hover;
+    border-color: $accent_ui;
+}
+QMessageBox QPushButton:pressed {
+    background-color: $pressed;
+}
+QMessageBox QPushButton:default {
+    background-color: $accent_ui;
+    border-color: $accent_ui;
+    color: $on_accent;
+}
+QMessageBox QPushButton:default:hover {
+    background-color: $accent_hover;
+}
+QMessageBox QPushButton:focus {
+    border: 2px solid $focus;
+}
+QMessageBox QPushButton:default:focus {
+    border: 2px solid $text;
+}
+QMenu {
+    background-color: $surface_raised;
+    border: 1px solid $border_strong;
+    border-radius: ${r_sm}px;
+    padding: 6px;
+}
+QMenu::item {
+    color: $text;
+    padding: 6px 22px 6px 14px;
+    border-radius: ${r_tip}px;
+    font-size: 12px;
+}
+QMenu::item:selected {
+    background-color: $accent_ui;
+    color: $on_accent;
+}
+QMenu::item:disabled {
+    color: $text_muted;
+}
+QMenu::separator {
+    height: 1px;
+    background: $border;
+    margin: 5px 8px;
+}
+
+/* ---------- Scrollbars ---------- */
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: $scrollbar;
+    min-height: 32px;
+    border-radius: 3px;
+}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {
+    background: $scrollbar_hover;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: $scrollbar;
+    min-width: 32px;
+    border-radius: 3px;
+}
+QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {
+    background: $scrollbar_hover;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+QAbstractScrollArea::corner {
+    background: transparent;
+}
+
+/* ---------- Seitenleiste ---------- */
+#sidebar_scroll {
+    background-color: $bg_sidebar;
+    border: none;
+    border-right: 1px solid $border;
+}
+#sidebar {
+    background: transparent;
+}
+#brand_label {
+    font-size: 18px;
+    font-weight: $heading_weight;
+    color: $text;
+}
+#section_eyebrow {
+    font-size: 10px;
+    font-weight: $heading_weight;
+    color: $text_muted;
+}
+#nav_button {
+    text-align: left;
+    padding: 0px 10px;
+    border-radius: ${r_nav}px;
+    background: transparent;
+    color: $text_secondary;
+    font-size: 13px;
+    font-weight: 600;
+    border: 2px solid transparent;
+}
+#nav_button:hover {
+    background-color: $hover_sidebar;
+    color: $text;
+}
+#nav_button:pressed {
+    background-color: $accent_soft_sidebar;
+}
+#nav_button[active="true"] {
+    background-color: $accent_soft_sidebar;
+    color: $accent_text;
+    font-weight: 800;
+}
+#nav_button:disabled {
+    color: $text_muted;
+}
+#nav_button[kbfocus="true"] {
+    border-color: $focus;
+}
+#account_panel {
+    background-color: $surface;
+    border: ${bw}px solid $border;
+    border-radius: ${r_lg}px;
+}
+#google_card, #discord_card {
+    background: transparent;
+    border: none;
+}
+#account_divider {
+    background-color: $border;
+    border: none;
+}
+#avatar {
+    background-color: $surface_raised;
+    border: 1px solid $border;
+    border-radius: 16px;
+}
+#account_name {
+    font-size: 12px;
+    font-weight: 700;
+    color: $text;
+}
+#account_handle {
+    font-size: 11px;
+    color: $text_secondary;
+}
+#google_status, #discord_status {
+    font-size: 10px;
+    font-weight: 800;
+    color: $text_muted;
+}
+#google_status[state="on"], #google_status[state="busy"] {
+    color: $accent_text;
+}
+#discord_status[state="on"] {
+    color: $discord_text;
+}
+#discord_status[state="ready"] {
+    color: $text_secondary;
+}
+#discord_status[state="mismatch"] {
+    color: $danger_text;
+}
+#btn_google_autologin, #btn_discord_toggle {
+    background-color: $surface_raised;
+    border: 1px solid $border_strong;
+    border-radius: ${r_c22}px;
+    color: $text_secondary;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 0px;
+}
+#btn_google_autologin:hover, #btn_discord_toggle:hover {
+    border-color: $accent_ui;
+    color: $text;
+}
+#btn_google_autologin[on="true"] {
+    background-color: $accent_ui;
+    border-color: $accent_ui;
+    color: $on_accent;
+}
+#btn_discord_toggle[on="true"] {
+    background-color: $discord;
+    border-color: $discord;
+    color: $on_brand;
+}
+#btn_google_autologin[kbfocus="true"], #btn_discord_toggle[kbfocus="true"] {
+    border: 2px solid $focus;
+}
+#btn_account_action {
+    background-color: transparent;
+    border: 1px solid $border_strong;
+    border-radius: ${r_btn_sm}px;
+    color: $text;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0px 10px;
+}
+#btn_account_action:hover {
+    background-color: $hover;
+    border-color: $accent_ui;
+}
+#btn_account_action:pressed {
+    background-color: $pressed;
+}
+#btn_account_action[kind="brand"] {
+    background-color: $discord;
+    border-color: $discord;
+    color: $on_brand;
+}
+#btn_account_action[kind="brand"]:hover {
+    background-color: $discord_hover;
+    border-color: $discord_hover;
+}
+#btn_account_action[kind="primary"] {
+    background-color: $accent_ui;
+    border-color: $accent_ui;
+    color: $on_accent;
+}
+#btn_account_action[kind="primary"]:hover {
+    background-color: $accent_hover;
+    border-color: $accent_hover;
+}
+#btn_account_action[kind="danger"] {
+    color: $danger_text;
+}
+#btn_account_action[kind="danger"]:hover {
+    border-color: $danger_text;
+}
+#btn_account_action:disabled {
+    background-color: transparent;
+    border-color: $border;
+    color: $text_muted;
+}
+#btn_account_action[kbfocus="true"] {
+    border: 2px solid $focus;
+    padding: 0px 9px;
+}
+#btn_account_action[kind="brand"][kbfocus="true"], #btn_account_action[kind="primary"][kbfocus="true"] {
+    border: 2px solid $text;
+}
+
+/* ---------- Inhalt ---------- */
+#page_title {
+    font-size: 15px;
+    font-weight: $heading_weight;
+    color: $text;
+}
+#search_input {
+    background-color: $surface;
+    border: ${bw}px solid $border;
+    border-radius: ${r_input}px;
+    padding: 0px 12px;
+    color: $text;
+    font-size: 14px;
+    selection-background-color: $accent_ui;
+    selection-color: $on_accent;
+}
+#search_input:hover {
+    border-color: $border_strong;
+}
+#search_input:focus {
+    border: 2px solid $focus;
+    padding: 0px 11px;
+}
+#btn_primary {
+    background-color: $accent_ui;
+    color: $on_accent;
+    border: 2px solid $accent_ui;
+    border-radius: ${r_btn}px;
+    font-weight: 700;
+    font-size: 12px;
+    padding: 0px 16px;
+}
+#btn_primary:hover {
+    background-color: $accent_hover;
+    border-color: $accent_hover;
+}
+#btn_primary:pressed {
+    background-color: $accent_pressed;
+    border-color: $accent_pressed;
+}
+#btn_primary:disabled {
+    background-color: $surface_raised;
+    border-color: $surface_raised;
+    color: $text_muted;
+}
+#btn_primary[kbfocus="true"] {
+    border-color: $text;
+}
+#btn_secondary {
+    background-color: $surface;
+    color: $text;
+    border: ${bw}px solid $border;
+    border-radius: ${r_btn}px;
+    font-weight: 600;
+    font-size: 12px;
+    padding: 0px 14px;
+}
+#btn_secondary:hover {
+    background-color: $hover;
+    border-color: $border_strong;
+}
+#btn_secondary:pressed {
+    background-color: $pressed;
+}
+#btn_secondary:disabled {
+    color: $text_muted;
+}
+#btn_secondary[kbfocus="true"] {
+    border: 2px solid $focus;
+    padding: 0px 13px;
+}
+#btn_genre {
+    background-color: $surface;
+    color: $text_secondary;
+    border: ${bw}px solid $border;
+    border-radius: ${r_c28}px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0px 14px;
+}
+#btn_genre:hover {
+    background-color: $accent_soft;
+    border-color: $accent_ui;
+    color: $text;
+}
+#btn_genre:pressed {
+    background-color: $pressed;
+}
+#btn_genre[kbfocus="true"] {
+    border: 2px solid $focus;
+    padding: 0px 13px;
+}
+#btn_filter {
+    background-color: transparent;
+    color: $text_secondary;
+    border: 2px solid transparent;
+    border-radius: ${r_c28}px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0px 12px;
+}
+#btn_filter:hover {
+    background-color: $hover_bg;
+    color: $text;
+}
+#btn_filter:pressed {
+    background-color: $selection;
+}
+#btn_filter[active="true"] {
+    background-color: $accent_soft_bg;
+    color: $accent_text;
+    font-weight: 800;
+}
+#btn_filter[kbfocus="true"] {
+    border-color: $focus;
+}
+#skin_name {
+    font-size: 13px;
+    font-weight: 700;
+    color: $text;
+}
+#skin_desc {
+    font-size: 11px;
+    color: $text_secondary;
+}
+#home_card {
+    background-color: $surface;
+    border: ${bw}px solid $border;
+    border-radius: ${r_card}px;
+}
+#home_card:hover {
+    background-color: $hover;
+    border-color: $accent_ui;
+}
+#home_card[kbfocus="true"] {
+    border: 2px solid $focus;
+}
+#card_icon {
+    background-color: $accent_soft;
+    border-radius: ${r_icon}px;
+}
+#card_title {
+    font-size: 13px;
+    font-weight: 700;
+    color: $text;
+}
+#card_desc {
+    font-size: 11px;
+    color: $text_secondary;
+}
+#hero_eyebrow {
+    font-size: 10px;
+    font-weight: 800;
+    color: $hero_text;
+}
+#hero_title {
+    font-size: 30px;
+    font-weight: $heading_weight;
+    color: $hero_text;
+}
+#hero_sub {
+    font-size: 13px;
+    font-weight: 600;
+    color: $hero_text;
+}
+#mix_title {
+    font-size: 14px;
+    font-weight: 800;
+    color: $on_accent;
+}
+#mix_desc {
+    font-size: 11px;
+    font-weight: 600;
+    color: $on_accent;
+}
+#home_empty {
+    background-color: $surface;
+    border: 1px dashed $border_strong;
+    border-radius: ${r_card}px;
+    color: $text_secondary;
+    font-size: 12px;
+    padding: 18px;
+}
+#track_list {
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+#track_list::item {
+    background-color: transparent;
+    border: none;
+    border-radius: ${r_item}px;
+}
+#track_list::item:hover {
+    background-color: $hover_bg;
+}
+#track_list::item:selected {
+    background-color: $selection;
+}
+#track_row {
+    background: transparent;
+    border-radius: ${r_item}px;
+}
+#track_row[playing="true"] {
+    background-color: $accent_soft_bg;
+}
+#row_title {
+    font-size: 13px;
+    font-weight: 600;
+    color: $text;
+}
+#row_title[playing="true"] {
+    color: $accent_text;
+    font-weight: 800;
+}
+#row_artist {
+    font-size: 11px;
+    color: $text_secondary;
+}
+#row_duration {
+    font-size: 11px;
+    color: $text_muted;
+}
+#btn_row_play {
+    background-color: $surface_raised;
+    border: 1px solid $border;
+    border-radius: ${r_c32}px;
+}
+#btn_row_play:hover {
+    background-color: $accent_soft;
+    border-color: $accent_ui;
+}
+#btn_row_play:pressed {
+    background-color: $pressed;
+}
+#btn_row_icon {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: ${r_c32}px;
+}
+#btn_row_icon:hover {
+    background-color: $hover;
+    border-color: $border_strong;
+}
+#btn_row_icon:pressed {
+    background-color: $pressed;
+}
+#btn_row_icon[active="true"] {
+    background-color: $accent_soft;
+    border-color: $accent_ui;
+}
+#btn_row_play[kbfocus="true"], #btn_row_icon[kbfocus="true"] {
+    border: 2px solid $focus;
+}
+
+/* ---------- Wiedergabeleiste ---------- */
+#player_bar {
+    background-color: $bg_bar;
+    border-top: 1px solid $border;
+}
+#np_title {
+    font-size: 14px;
+    font-weight: 700;
+    color: $text;
+}
+#np_artist {
+    font-size: 12px;
+    color: $text_secondary;
+}
+#time_label {
+    font-size: 11px;
+    color: $text_secondary;
+}
+#stream_status {
+    font-size: 10px;
+    font-weight: 800;
+    color: $text_muted;
+}
+#stream_status[state="playing"] {
+    color: $accent_text;
+}
+#stream_status[state="error"] {
+    color: $danger_text;
+}
+#stream_status[state="waiting"] {
+    color: $text;
+}
+#btn_play_main {
+    background-color: $accent_ui;
+    border: 2px solid $accent_ui;
+    border-radius: ${r_c46}px;
+}
+#btn_play_main:hover {
+    background-color: $accent_hover;
+    border-color: $accent_hover;
+}
+#btn_play_main:pressed {
+    background-color: $accent_pressed;
+    border-color: $accent_pressed;
+}
+#btn_play_main[kbfocus="true"] {
+    border-color: $text;
+}
+#btn_ctrl_round {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: ${r_c36}px;
+}
+#btn_ctrl_round:hover {
+    background-color: $hover_bar;
+}
+#btn_ctrl_round:pressed {
+    background-color: $accent_soft_bar;
+}
+#btn_ctrl_round[active="true"] {
+    background-color: $accent_soft_bar;
+    border-color: $accent_ui;
+}
+#btn_ctrl_round[kbfocus="true"] {
+    border: 2px solid $focus;
+}
+QSlider {
+    min-height: 18px;
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    background: $groove;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: $accent_ui;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: $text;
+    width: 12px;
+    margin: -4px 0px;
+    border-radius: ${r_handle}px;
+}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:pressed {
+    background: $accent_text;
+}
+QSlider[kbfocus="true"]::handle:horizontal {
+    background: $accent_text;
+    width: 16px;
+    margin: -6px 0px;
+    border-radius: ${r_handle}px;
+}
+QSlider::sub-page:horizontal:disabled {
+    background: $text_muted;
+}
+
+/* ---------- Discord-Anmeldung ---------- */
+#discord_login_card {
+    background-color: $surface;
+    border: ${bw}px solid $border;
+    border-radius: ${r_lg}px;
+}
+#login_title {
+    font-size: 22px;
+    font-weight: 800;
+    color: $text;
+}
+#login_desc {
+    font-size: 13px;
+    color: $text_secondary;
+}
+#login_feature {
+    font-size: 12px;
+    color: $text;
+}
+#login_status_lbl {
+    font-size: 11px;
+    font-weight: 700;
+    color: $text_secondary;
+}
+#login_status_lbl[state="busy"] {
+    color: $accent_text;
+}
+#login_status_lbl[state="ok"] {
+    color: $success_text;
+}
+#login_status_lbl[state="error"] {
+    color: $danger_text;
+}
+#btn_discord_login_primary {
+    background-color: $discord;
+    color: $on_brand;
+    border: 2px solid $discord;
+    border-radius: ${r_btn}px;
+    font-size: 14px;
+    font-weight: 700;
+    padding: 0px 16px;
+}
+#btn_discord_login_primary:hover {
+    background-color: $discord_hover;
+    border-color: $discord_hover;
+}
+#btn_discord_login_primary:pressed {
+    background-color: $discord_pressed;
+    border-color: $discord_pressed;
+}
+#btn_discord_login_primary:disabled {
+    background-color: $surface_raised;
+    border-color: $surface_raised;
+    color: $text_muted;
+}
+#btn_discord_login_primary[kbfocus="true"] {
+    border-color: $text;
+}
+#btn_login_skip {
+    background: transparent;
+    color: $text_secondary;
+    border: 2px solid transparent;
+    border-radius: ${r_tip}px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0px 10px;
+}
+#btn_login_skip:hover {
+    color: $text;
+    background-color: $hover;
+}
+#btn_login_skip[kbfocus="true"] {
+    border-color: $focus;
+}
+$font_rule
+""")
+
+
+def build_stylesheet(skin_id=None):
+    """Erzeugt das Stylesheet für einen Skin (Standard: der aktive)."""
+    palette = THEME.palette if skin_id is None else build_palette(skin_id)
+    return QSS_TEMPLATE.substitute(palette, font_rule=_font_rule(SKINS.get(skin_id or THEME.skin_id, {}).get("font_families")))
+
+
+FONT_FAMILIES = [
+    "Inter", "Segoe UI Variable Text", "Segoe UI", "Noto Sans", "Cantarell",
+    "Ubuntu", "Roboto", "DejaVu Sans", "Helvetica Neue", "Arial", "sans-serif",
+]
+
+
+def font_family_chain(families=None):
+    """Schriftfamilien eines Skins (bereinigt) gefolgt von der Standard-Ersatzkette."""
+    chain = []
+    for family in list(families or []) + FONT_FAMILIES:
+        if isinstance(family, str):
+            family = re.sub(r"[^A-Za-z0-9 _.-]", "", family).strip()
+            if family and family not in chain:
+                chain.append(family)
+    return chain
+
+
+def _font_rule(families):
+    """Stylesheet-Regel für die Schrift eines Skins. Sobald ein Stylesheet gesetzt ist, erben
+    Kind-Widgets die mit setFont() gesetzte Schrift des Fensters nicht mehr zuverlässig, und Dialoge,
+    Menüs und Tooltips sind ohnehin eigene Fenster - deshalb steht die Familie im Stylesheet.
+    Die Regel hat die geringste Gewichtung: Größen und Stärken der übrigen Regeln gelten weiter."""
+    if not families:
+        return ""
+    names = ", ".join(f'"{family}"' for family in font_family_chain(families))
+    return f"QWidget, QMenu, QToolTip {{ font-family: {names}; }}"
+
+
+def app_font(point_size=10, families=None):
+    """Schrift mit Ersatzkette: sieht unter Windows (Segoe UI) wie auf üblichen
+    Linux-Desktops (Inter, Noto Sans, Cantarell, DejaVu Sans) gewollt aus."""
+    font = QFont()
+    font.setFamilies(font_family_chain(families))
+    font.setPointSize(point_size)
+    return font
+
+
+def _device_pixel_ratio():
+    app = QGuiApplication.instance()
+    screen = app.primaryScreen() if app is not None else None
+    return float(screen.devicePixelRatio()) if screen is not None else 1.0
+
+
+def _new_canvas(width, height):
+    """Transparente Zeichenfläche in Gerätepixeln (scharf auf HiDPI-Bildschirmen)."""
+    dpr = _device_pixel_ratio()
+    pix = QPixmap(max(1, int(math.ceil(width * dpr))), max(1, int(math.ceil(height * dpr))))
+    pix.setDevicePixelRatio(dpr)
+    pix.fill(Qt.GlobalColor.transparent)
+    return pix
+
+
+def set_state(widget, name, value):
+    """Setzt eine dynamische Eigenschaft und lässt das Stylesheet neu auswerten.
+    Zustände (aktiv, an, spielt ...) werden so als Zustand statt als Farbe ausgedrückt."""
+    current = widget.property(name)
+    if current == value or (current is None and value is False):
+        return
+    widget.setProperty(name, value)
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
+# -----------------------------------------------------------------------------
 # Vektor-Icon Factory (Pixelperfekte Vektoren ohne Emojis)
 # -----------------------------------------------------------------------------
 class IconFactory:
+    """Symbole als Vektoren. Farben sind Token-Namen des aktiven Skins
+    (z.B. "icon", "accent", "on_accent") und werden beim Zeichnen aufgelöst."""
+
+    _cache: dict[Any, Any] = {}
+
+    @staticmethod
+    def clear_cache():
+        IconFactory._cache.clear()
+
     @staticmethod
     def create(svg_body, size=24, viewBox="0 0 24 24"):
+        dpr = _device_pixel_ratio()
+        key = (svg_body, size, viewBox, dpr)
+        icon = IconFactory._cache.get(key)
+        if icon is not None:
+            return icon
         full_svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewBox}">{svg_body}</svg>'
         renderer = QSvgRenderer(QByteArray(full_svg.encode("utf-8")))
-        pix = QPixmap(size, size)
-        pix.fill(Qt.GlobalColor.transparent)
+        pix = _new_canvas(size, size)
         painter = QPainter(pix)
-        renderer.render(painter)
+        renderer.render(painter, QRectF(0, 0, size, size))
         painter.end()
-        return QIcon(pix)
+        icon = QIcon(pix)
+        if len(IconFactory._cache) > 512:
+            IconFactory._cache.clear()
+        IconFactory._cache[key] = icon
+        return icon
+
+    @staticmethod
+    def pixmap(icon, size):
+        """Pixmap eines Symbols für QLabel (in Gerätepixeln)."""
+        return icon.pixmap(QSize(size, size), _device_pixel_ratio())
 
     @classmethod
-    def play(cls, color="#090a0f", size=24):
+    def play(cls, color="on_accent", size=24):
+        color = THEME.color(color)
         return cls.create(f'<polygon points="7,4 20,12 7,20 7,4" fill="{color}"/>', size)
 
     @classmethod
-    def pause(cls, color="#090a0f", size=24):
+    def pause(cls, color="on_accent", size=24):
+        color = THEME.color(color)
         return cls.create(f'<rect x="6" y="4" width="4" height="16" rx="1.5" fill="{color}"/><rect x="14" y="4" width="4" height="16" rx="1.5" fill="{color}"/>', size)
 
     @classmethod
-    def prev(cls, color="#94a3b8", size=24):
+    def equalizer(cls, color="accent_text", size=24):
+        color = THEME.color(color)
+        return cls.create(
+            f'<rect x="4" y="10" width="3.5" height="10" rx="1.2" fill="{color}"/>'
+            f'<rect x="10.25" y="4" width="3.5" height="16" rx="1.2" fill="{color}"/>'
+            f'<rect x="16.5" y="13" width="3.5" height="7" rx="1.2" fill="{color}"/>', size
+        )
+
+    @classmethod
+    def prev(cls, color="icon", size=24):
+        color = THEME.color(color)
         return cls.create(f'<polygon points="19,20 9,12 19,4 19,20" fill="{color}"/><line x1="5" y1="19" x2="5" y2="5" stroke="{color}" stroke-width="2.5" stroke-linecap="round"/>', size)
 
     @classmethod
-    def next(cls, color="#94a3b8", size=24):
+    def next(cls, color="icon", size=24):
+        color = THEME.color(color)
         return cls.create(f'<polygon points="5,4 15,12 5,20 5,4" fill="{color}"/><line x1="19" y1="5" x2="19" y2="19" stroke="{color}" stroke-width="2.5" stroke-linecap="round"/>', size)
 
     @classmethod
-    def shuffle(cls, color="#94a3b8", size=24):
+    def shuffle(cls, color="icon", size=24):
+        color = THEME.color(color)
         return cls.create(
             f'<polyline points="16 3 21 3 21 8" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
             f'<line x1="4" y1="20" x2="21" y2="3" stroke="{color}" stroke-width="2" stroke-linecap="round"/>'
@@ -2551,7 +5431,8 @@ class IconFactory:
         )
 
     @classmethod
-    def repeat(cls, color="#94a3b8", size=24, one=False):
+    def repeat(cls, color="icon", size=24, one=False):
+        color = THEME.color(color)
         badge = f'<text x="12" y="15" font-size="8" font-weight="bold" fill="{color}" text-anchor="middle">1</text>' if one else ""
         return cls.create(
             f'<polyline points="17 1 21 5 17 9" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
@@ -2562,45 +5443,54 @@ class IconFactory:
         )
 
     @classmethod
-    def heart(cls, filled=False, color="#94a3b8", size=24):
+    def heart(cls, filled=False, color="icon", size=24):
+        color = THEME.color(color)
         if filled:
             return cls.create(f'<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" fill="{color}" stroke="{color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>', size)
         return cls.create(f'<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>', size)
 
     @classmethod
-    def volume(cls, muted=False, color="#94a3b8", size=24):
+    def volume(cls, muted=False, color="icon", size=24):
+        color = THEME.color(color)
         if muted:
-            return cls.create(f'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="{color}" stroke="{color}" stroke-width="1.5"/><line x1="23" y1="9" x2="17" y2="15" stroke="#ef4444" stroke-width="2" stroke-linecap="round"/><line x1="17" y1="9" x2="23" y2="15" stroke="#ef4444" stroke-width="2" stroke-linecap="round"/>', size)
+            cross = THEME.color("danger_text")
+            return cls.create(f'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="{color}" stroke="{color}" stroke-width="1.5"/><line x1="23" y1="9" x2="17" y2="15" stroke="{cross}" stroke-width="2" stroke-linecap="round"/><line x1="17" y1="9" x2="23" y2="15" stroke="{cross}" stroke-width="2" stroke-linecap="round"/>', size)
         return cls.create(f'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="{color}" stroke="{color}" stroke-width="1.5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>', size)
 
     @classmethod
-    def plus(cls, color="#94a3b8", size=20):
+    def plus(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(f'<line x1="12" y1="5" x2="12" y2="19" stroke="{color}" stroke-width="2.5" stroke-linecap="round"/><line x1="5" y1="12" x2="19" y2="12" stroke="{color}" stroke-width="2.5" stroke-linecap="round"/>', size)
 
     @classmethod
-    def trash(cls, color="#94a3b8", size=20):
+    def trash(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(f'<polyline points="3 6 5 6 21 6" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>', size)
 
     @classmethod
-    def arrow_left(cls, color="#94a3b8", size=20):
+    def arrow_left(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(f'<line x1="19" y1="12" x2="5" y2="12" stroke="{color}" stroke-width="2" stroke-linecap="round"/><polyline points="12 19 5 12 12 5" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>', size)
 
     @classmethod
-    def home(cls, color="#94a3b8", size=20):
+    def home(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<path d="M3 9.5L12 3l9 6.5v11a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 20.5v-11z" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
             f'<path d="M9 22V12h6v10" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>', size
         )
 
     @classmethod
-    def search(cls, color="#94a3b8", size=20):
+    def search(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<circle cx="11" cy="11" r="7" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round"/>'
             f'<line x1="21" y1="21" x2="16.5" y2="16.5" stroke="{color}" stroke-width="2" stroke-linecap="round"/>', size
         )
 
     @classmethod
-    def playlist(cls, color="#94a3b8", size=20):
+    def playlist(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<line x1="8" y1="6" x2="21" y2="6" stroke="{color}" stroke-width="2" stroke-linecap="round"/>'
             f'<line x1="8" y1="12" x2="21" y2="12" stroke="{color}" stroke-width="2" stroke-linecap="round"/>'
@@ -2611,14 +5501,16 @@ class IconFactory:
         )
 
     @classmethod
-    def disc(cls, color="#94a3b8", size=20):
+    def disc(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<circle cx="12" cy="12" r="9" stroke="{color}" stroke-width="2" fill="none"/>'
             f'<circle cx="12" cy="12" r="3" stroke="{color}" stroke-width="2" fill="none"/>', size
         )
 
     @classmethod
-    def queue(cls, color="#94a3b8", size=20):
+    def queue(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<line x1="4" y1="6" x2="14" y2="6" stroke="{color}" stroke-width="2" stroke-linecap="round"/>'
             f'<line x1="4" y1="12" x2="11" y2="12" stroke="{color}" stroke-width="2" stroke-linecap="round"/>'
@@ -2627,36 +5519,102 @@ class IconFactory:
         )
 
     @classmethod
-    def history(cls, color="#94a3b8", size=20):
+    def history(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<circle cx="12" cy="12" r="9" stroke="{color}" stroke-width="2" fill="none"/>'
             f'<polyline points="12 7 12 12 15 14" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>', size
         )
 
     @classmethod
-    def check(cls, color="#38bdf8", size=16):
+    def note(cls, color="icon", size=20):
+        color = THEME.color(color)
+        return cls.create(
+            f'<path d="M9 18V5l11-2v13" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<circle cx="6" cy="18" r="3" fill="{color}"/>'
+            f'<circle cx="17" cy="16" r="3" fill="{color}"/>', size
+        )
+
+    @classmethod
+    def help(cls, color="accent_text", size=24):
+        color = THEME.color(color)
+        return cls.create(
+            f'<circle cx="12" cy="12" r="9.5" stroke="{color}" stroke-width="2" fill="none"/>'
+            f'<path d="M9.2 9.3a2.9 2.9 0 0 1 5.6 1c0 1.9-2.8 2.4-2.8 4.1" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<circle cx="12" cy="17.3" r="1.2" fill="{color}"/>', size
+        )
+
+    @classmethod
+    def info(cls, color="accent_text", size=24):
+        color = THEME.color(color)
+        return cls.create(
+            f'<circle cx="12" cy="12" r="9.5" stroke="{color}" stroke-width="2" fill="none"/>'
+            f'<line x1="12" y1="11" x2="12" y2="17" stroke="{color}" stroke-width="2.2" stroke-linecap="round"/>'
+            f'<circle cx="12" cy="7.4" r="1.3" fill="{color}"/>', size
+        )
+
+    @classmethod
+    def alert(cls, color="danger_text", size=24):
+        color = THEME.color(color)
+        return cls.create(
+            f'<path d="M12 3.2 22 20.5H2L12 3.2z" stroke="{color}" stroke-width="2" fill="none" stroke-linejoin="round"/>'
+            f'<line x1="12" y1="9.5" x2="12" y2="14.5" stroke="{color}" stroke-width="2.2" stroke-linecap="round"/>'
+            f'<circle cx="12" cy="17.4" r="1.2" fill="{color}"/>', size
+        )
+
+    @classmethod
+    def check(cls, color="accent_text", size=16):
+        color = THEME.color(color)
         return cls.create(
             f'<polyline points="20 6 9 17 4 12" stroke="{color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>', size
         )
 
     @classmethod
-    def discord(cls, color="#5865f2", size=20):
+    def discord(cls, color="discord", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<path fill="{color}" d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.929 1.793 8.18 1.793 12.061 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.894.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/>', size
         )
 
     @classmethod
     def google(cls, size=20):
+        blue, green, yellow, red = (THEME.color(f"google_{name}") for name in ("blue", "green", "yellow", "red"))
         return cls.create(
-            '<path d="M21.35 11.1h-9.17v2.98h5.27c-.23 1.22-.92 2.26-1.95 2.96v2.46h3.15c1.85-1.7 2.91-4.22 2.91-7.22 0-.41-.04-.81-.1-1.18z" fill="#4285F4"/>'
-            '<path d="M12.18 21c2.65 0 4.88-.88 6.51-2.4l-3.15-2.46c-.88.59-2.01.94-3.36.94-2.58 0-4.77-1.74-5.55-4.08H3.37v2.54C5.01 18.78 8.35 21 12.18 21z" fill="#34A853"/>'
-            '<path d="M6.63 13c-.2-.59-.31-1.22-.31-1.87s.11-1.28.31-1.87V6.72H3.37C2.7 8.05 2.32 9.54 2.32 11.13s.38 3.08 1.05 4.41l3.26-2.54z" fill="#FBBC05"/>'
-            '<path d="M12.18 5.18c1.44 0 2.74.5 3.76 1.47l2.82-2.82C17.05 2.24 14.82 1.25 12.18 1.25 8.35 1.25 5.01 3.47 3.37 6.72l3.26 2.54c.78-2.34 2.97-4.08 5.55-4.08z" fill="#EA4335"/>',
+            f'<path d="M21.35 11.1h-9.17v2.98h5.27c-.23 1.22-.92 2.26-1.95 2.96v2.46h3.15c1.85-1.7 2.91-4.22 2.91-7.22 0-.41-.04-.81-.1-1.18z" fill="{blue}"/>'
+            f'<path d="M12.18 21c2.65 0 4.88-.88 6.51-2.4l-3.15-2.46c-.88.59-2.01.94-3.36.94-2.58 0-4.77-1.74-5.55-4.08H3.37v2.54C5.01 18.78 8.35 21 12.18 21z" fill="{green}"/>'
+            f'<path d="M6.63 13c-.2-.59-.31-1.22-.31-1.87s.11-1.28.31-1.87V6.72H3.37C2.7 8.05 2.32 9.54 2.32 11.13s.38 3.08 1.05 4.41l3.26-2.54z" fill="{yellow}"/>'
+            f'<path d="M12.18 5.18c1.44 0 2.74.5 3.76 1.47l2.82-2.82C17.05 2.24 14.82 1.25 12.18 1.25 8.35 1.25 5.01 3.47 3.37 6.72l3.26 2.54c.78-2.34 2.97-4.08 5.55-4.08z" fill="{red}"/>',
             size
         )
 
     @classmethod
-    def user(cls, color="#94a3b8", size=20):
+    def palette(cls, color="icon", size=20):
+        color = THEME.color(color)
+        return cls.create(
+            f'<path d="M12 3a9 9 0 1 0 0 18c1.2 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.2 0-1.1.9-2 2-2h1.8A4.2 4.2 0 0 0 21 10.4C21 6.3 17 3 12 3z"'
+            f' stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<circle cx="7.4" cy="11.6" r="1.35" fill="{color}"/>'
+            f'<circle cx="10.3" cy="7.6" r="1.35" fill="{color}"/>'
+            f'<circle cx="15" cy="7.8" r="1.35" fill="{color}"/>', size
+        )
+
+    @classmethod
+    def sun(cls, color="icon", size=16):
+        color = THEME.color(color)
+        rays = "".join(
+            f'<line x1="{12 + 7.6 * math.cos(a):.2f}" y1="{12 + 7.6 * math.sin(a):.2f}" x2="{12 + 10 * math.cos(a):.2f}"'
+            f' y2="{12 + 10 * math.sin(a):.2f}" stroke="{color}" stroke-width="2" stroke-linecap="round"/>'
+            for a in (i * math.pi / 4 for i in range(8)))
+        return cls.create(f'<circle cx="12" cy="12" r="4.2" fill="{color}"/>{rays}', size)
+
+    @classmethod
+    def moon(cls, color="icon", size=16):
+        color = THEME.color(color)
+        return cls.create(f'<path d="M20.5 14.2A8.6 8.6 0 0 1 9.8 3.5a8.6 8.6 0 1 0 10.7 10.7z" fill="{color}"/>', size)
+
+    @classmethod
+    def user(cls, color="icon", size=20):
+        color = THEME.color(color)
         return cls.create(
             f'<path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z" fill="{color}"/>',
             size
@@ -2664,15 +5622,846 @@ class IconFactory:
 
 
 # -----------------------------------------------------------------------------
-# Klickbare Karte (für Home-Dashboard)
+# Generierte Grafiken (Hero-Fläche, Stimmungs-Kacheln, Platzhalter-Cover, Logo)
 # -----------------------------------------------------------------------------
-class ClickableCard(QFrame):
+class ArtInk:
+    """Motivfarbe für einen Motiv-Zeichner: ink(alpha) liefert die Hauptfarbe, ink.alt(alpha)
+    eine zweite. ink.kind nennt den Ort ("hero", "tile", "cover", "sidebar"), ink.is_dark sagt,
+    ob die Hauptfarbe dunkel ist. Die zweite Farbe kann den Textkontrast senken - sparsam und
+    abseits der Schrift (unten links) einsetzen."""
+
+    _ALT_TOKENS = {"art_ink": "art_ink_alt", "hero_ink": "hero_ink_alt", "accent": "accent_alt", "accent_alt": "accent"}
+
+    def __init__(self, token, kind):
+        self.token = token
+        self.alt_token = self._ALT_TOKENS.get(token, token)
+        self.kind = kind
+
+    def __call__(self, alpha):
+        return THEME.qcolor(self.token, alpha)
+
+    def alt(self, alpha):
+        return THEME.qcolor(self.alt_token, alpha)
+
+    @property
+    def is_dark(self):
+        return relative_luminance(THEME.color(self.token)) < 0.5
+
+
+class ArtFactory:
+    """Zeichnet alle Bilder der Oberfläche mit QPainter aus den Farben des aktiven
+    Skins - es werden keine Bilddateien mitgeliefert. Jeder Skin hat ein eigenes
+    Motiv; Ergebnisse werden zwischengespeichert und beim Skin-Wechsel verworfen."""
+
+    _cache: dict[Any, Any] = {}
+    CACHE_MAX = 600
+
+    @classmethod
+    def clear_cache(cls):
+        cls._cache.clear()
+
+    @classmethod
+    def _cached(cls, key, build):
+        if THEME.previewing:
+            # Grafiken eines fremden Skins (Design-Auswahl) gehören nicht in den Speicher des aktiven
+            return build()
+        key = (THEME.generation, _device_pixel_ratio()) + key
+        pix = cls._cache.get(key)
+        if pix is None:
+            if len(cls._cache) >= cls.CACHE_MAX:
+                cls._cache.clear()
+            pix = cls._cache[key] = build()
+        return pix
+
+    @staticmethod
+    def _seed(value):
+        return zlib.crc32(str(value).encode("utf-8", "replace"))
+
+    @staticmethod
+    def _rounded_path(w, h, radius):
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, w, h), radius, radius)
+        return path
+
+    # -- Motive ---------------------------------------------------------------
+    _current_ink = None
+
+    @classmethod
+    def _ink(cls, alpha):
+        ink = cls._current_ink or ArtInk("art_ink", "tile")
+        return ink(alpha)
+
+    @classmethod
+    def _motif_orbs(cls, p, w, h, rng):
+        p.setPen(Qt.PenStyle.NoPen)
+        for _ in range(5):
+            radius = h * rng.uniform(0.45, 1.05)
+            cx, cy = w * rng.uniform(0.35, 1.0), h * rng.uniform(-0.1, 1.1)
+            grad = QRadialGradient(QPointF(cx, cy), radius)
+            grad.setColorAt(0.0, cls._ink(0.26))
+            grad.setColorAt(1.0, cls._ink(0.0))
+            p.setBrush(QBrush(grad))
+            p.drawEllipse(QPointF(cx, cy), radius, radius)
+
+    @classmethod
+    def _motif_sun(cls, p, w, h, rng):
+        p.setPen(Qt.PenStyle.NoPen)
+        cx, cy = w * rng.uniform(0.68, 0.84), h * 1.08
+        radius = max(h * 1.05, w * 0.16)
+        for k in range(5):
+            p.setBrush(cls._ink(0.085))
+            r = radius * (1.0 - k * 0.19)
+            p.drawEllipse(QPointF(cx, cy), r, r)
+        pen = QPen(cls._ink(0.16), max(1.0, h / 90.0))
+        p.setPen(pen)
+        for k in range(4):
+            y = h * (0.62 + k * 0.11)
+            p.drawLine(QPointF(w * 0.30, y), QPointF(w, y))
+
+    @classmethod
+    def _motif_hills(cls, p, w, h, rng):
+        p.setPen(Qt.PenStyle.NoPen)
+        for layer in range(4):
+            base = h * (0.42 + layer * 0.17)
+            amp = h * rng.uniform(0.10, 0.20)
+            freq = rng.uniform(1.2, 2.6) * math.pi / max(1.0, w)
+            phase = rng.uniform(0, math.tau)
+            path = QPainterPath()
+            path.moveTo(0, h)
+            steps = 48
+            for i in range(steps + 1):
+                x = w * i / steps
+                path.lineTo(x, base + amp * math.sin(x * freq + phase))
+            path.lineTo(w, h)
+            path.closeSubpath()
+            p.setBrush(cls._ink(0.07 + layer * 0.025))
+            p.drawPath(path)
+        p.setBrush(cls._ink(0.22))
+        r = h * 0.11
+        p.drawEllipse(QPointF(w * rng.uniform(0.70, 0.88), h * 0.26), r, r)
+
+    @classmethod
+    def _motif_grid(cls, p, w, h, rng):
+        horizon = h * 0.56
+        vx = w * rng.uniform(0.62, 0.80)
+        # Sonne aus waagerechten Streifen
+        radius = min(h * 0.42, w * 0.22)
+        sun = QPainterPath()
+        sun.addEllipse(QPointF(vx, horizon), radius, radius)
+        p.save()
+        p.setClipPath(sun, Qt.ClipOperation.IntersectClip)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(cls._ink(0.30))
+        bands = 7
+        for k in range(bands):
+            top = horizon - radius + k * radius / bands
+            p.drawRect(QRectF(vx - radius, top, radius * 2, radius / bands * (0.9 - k * 0.08)))
+        p.restore()
+        # Perspektivisches Gitter
+        p.setPen(QPen(cls._ink(0.34), max(1.0, h / 110.0)))
+        p.drawLine(QPointF(0, horizon), QPointF(w, horizon))
+        for k in range(-12, 13):
+            p.drawLine(QPointF(vx, horizon), QPointF(vx + k * w * 0.11, h))
+        depth = h - horizon
+        for k in range(1, 7):
+            y = horizon + depth * (k / 6.0) ** 2
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+
+    @classmethod
+    def _motif_lines(cls, p, w, h, rng):
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(cls._ink(0.20), max(1.0, h / 80.0)))
+        phase = rng.uniform(0, math.tau)
+        freq = rng.uniform(1.4, 2.4) * math.pi / max(1.0, w)
+        for line in range(11):
+            path = QPainterPath()
+            base = h * (line / 10.0)
+            amp = h * (0.05 + 0.012 * line)
+            steps = 40
+            for i in range(steps + 1):
+                x = w * 0.32 + (w * 0.68) * i / steps
+                y = base + amp * math.sin(x * freq + phase + line * 0.35)
+                if i == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            p.drawPath(path)
+        # Stempel-Kreis wie auf einem Plattenetikett
+        p.setPen(QPen(cls._ink(0.30), max(1.2, h / 60.0)))
+        r = h * 0.24
+        center = QPointF(w * rng.uniform(0.74, 0.88), h * rng.uniform(0.38, 0.62))
+        p.drawEllipse(center, r, r)
+        p.drawEllipse(center, r * 0.42, r * 0.42)
+
+    @classmethod
+    def _motif_blocks(cls, p, w, h, rng):
+        p.setPen(Qt.PenStyle.NoPen)
+        for k in range(5):
+            p.save()
+            p.translate(w * (0.42 + k * 0.14 + rng.uniform(-0.03, 0.03)), h * rng.uniform(0.2, 0.8))
+            p.rotate(rng.choice((-24, -24, 18)))
+            bw, bh = w * rng.uniform(0.10, 0.20), h * rng.uniform(1.2, 2.0)
+            p.setBrush(cls._ink(0.09 + 0.02 * (k % 3)))
+            p.drawRoundedRect(QRectF(-bw / 2, -bh / 2, bw, bh), bw * 0.18, bw * 0.18)
+            p.restore()
+
+    @classmethod
+    def _motif_rings(cls, p, w, h, rng):
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        center = QPointF(w * rng.uniform(0.70, 0.90), h * rng.uniform(0.30, 0.70))
+        step = max(h, w * 0.2) * 0.13
+        for k in range(1, 10):
+            p.setPen(QPen(cls._ink(0.30 - k * 0.02), max(1.0, h / 100.0)))
+            p.drawEllipse(center, step * k, step * k)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(cls._ink(0.35))
+        p.drawEllipse(center, step * 0.35, step * 0.35)
+
+    MOTIFS = ("orbs", "sun", "hills", "grid", "lines", "blocks", "rings")
+
+    _failed_painters: set[str] = set()      # Skins, deren Motiv-Zeichner schon einmal gescheitert ist
+
+    @classmethod
+    def _report_painter_failure(cls, exc, what="Motiv"):
+        """Ein Fehler im Zeichner eines Skins wird je Skin nur einmal protokolliert."""
+        key = f"{THEME.skin_id}:{what}"
+        if key in cls._failed_painters:
+            return
+        cls._failed_painters.add(key)
+        log.warning("Design %s: %s konnte nicht gezeichnet werden (%s) - die Fläche bleibt schlicht",
+                    THEME.skin_id, what, log_exc(exc))
+        log.debug("Fehler im Zeichner des Designs %s", THEME.skin_id, exc_info=exc)
+
+    @classmethod
+    def _paint_motif(cls, p, w, h, seed, ink="art_ink", kind="tile"):
+        """Zeichnet das Motiv des aktiven Skins: einen eigenen Zeichner ("art") oder ein eingebautes Motiv.
+
+        Liefert False, wenn der Zeichner eine Ausnahme geworfen hat. Die Fläche kann dann halb
+        bemalt und der Zustand des Painters verstellt sein: der Aufrufer verwirft sie und zeichnet
+        schlicht neu. Ein fehlerhaftes Motiv darf die Oberfläche nie zum Absturz bringen."""
+        previous, cls._current_ink = cls._current_ink, ArtInk(ink, kind)
+        try:
+            rng = random.Random(seed)
+            custom = THEME.option("art")
+            if callable(custom):
+                p.save()
+                try:
+                    custom(p, w, h, rng, cls._current_ink)
+                finally:
+                    p.restore()
+            else:
+                getattr(cls, f"_motif_{THEME.option('motif')}", cls._motif_orbs)(p, w, h, rng)
+            return True
+        except Exception as exc:
+            cls._report_painter_failure(exc)
+            return False
+        finally:
+            cls._current_ink = previous
+
+    @classmethod
+    def _paint_art(cls, w, h, radius, color_a, color_b, seed, angle=0.0, ink="art_ink", text_side_clear=False,
+                   kind="tile", motif=True):
+        pix = _new_canvas(w, h)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setClipPath(cls._rounded_path(w, h, radius))
+        grad = QLinearGradient(QPointF(0, h * angle), QPointF(w, h * (1.0 - angle)))
+        grad.setColorAt(0.0, QColor(color_a))
+        grad.setColorAt(1.0, QColor(color_b))
+        p.fillRect(QRectF(0, 0, w, h), QBrush(grad))
+        if not motif:
+            pass    # schlichte Fläche (Ersatz nach einem Fehler im Motiv-Zeichner)
+        elif text_side_clear:
+            # Motiv auf eigener Ebene, zur Textseite (links) hin ausgeblendet
+            layer = _new_canvas(w, h)
+            lp = QPainter(layer)
+            lp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if not cls._paint_motif(lp, w, h, seed, ink, kind):
+                lp.end()
+                p.end()
+                return cls._paint_art(w, h, radius, color_a, color_b, seed, angle, ink, text_side_clear, kind, motif=False)
+            lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            fade = QLinearGradient(QPointF(0, 0), QPointF(w, 0))
+            fade.setColorAt(0.0, QColor(0, 0, 0, 0))
+            fade.setColorAt(0.30, QColor(0, 0, 0, 0))
+            fade.setColorAt(0.62, QColor(0, 0, 0, 255))
+            fade.setColorAt(1.0, QColor(0, 0, 0, 255))
+            lp.fillRect(QRectF(0, 0, w, h), QBrush(fade))
+            lp.end()
+            p.drawPixmap(0, 0, layer)
+        elif not cls._paint_motif(p, w, h, seed, ink, kind):
+            p.end()
+            return cls._paint_art(w, h, radius, color_a, color_b, seed, angle, ink, text_side_clear, kind, motif=False)
+        p.end()
+        return pix
+
+    # -- Öffentliche Grafiken -------------------------------------------------
+    @classmethod
+    def hero(cls, w, h):
+        """Begrüßungsfläche der Startseite: Verlauf in den Akzentfarben mit Skin-Motiv."""
+        radius = THEME.metric("r_lg") + 4
+        return cls._cached(("hero", w, h), lambda: cls._paint_art(
+            w, h, radius, THEME.color("hero_a"), THEME.color("hero_b"), 7, ink="hero_ink", text_side_clear=True, kind="hero"))
+
+    @classmethod
+    def mix_tile(cls, index, w, h):
+        """Kachel einer Stimmung: jede hat ihren eigenen Farbton und ihre eigene Zeichnung."""
+        index = index % len(MIX_TILE_HUES)
+        return cls._cached(("mix", index, w, h), lambda: cls._paint_art(
+            w, h, THEME.metric("r_lg"), THEME.color(f"mix{index}_a"), THEME.color(f"mix{index}_b"),
+            101 + index * 17, angle=1.0 if index % 2 else 0.0))
+
+    @classmethod
+    def cover(cls, seed, w, h, radius):
+        """Platzhalter-Cover: aus der Titel-ID abgeleitet, damit Listen ohne
+        Vorschaubild nicht eintönig aussehen."""
+        def build():
+            rng = random.Random(cls._seed(seed))
+            base = THEME.color("surface_raised")
+            spread = 70.0 * _clamp(THEME.option("tile_hue_spread"), 0.0, 1.0, 1.0)
+            saturation = _clamp(THEME.option("tile_saturation"), 0.0, 1.0, 1.0)
+            hue_a, hue_b = rng.uniform(-spread, spread), rng.uniform(-spread, spread)
+            mix_a, mix_b = rng.uniform(0.05, 0.45), rng.uniform(0.25, 0.65)
+            motif_seed, angle = rng.randrange(1 << 30), rng.random()
+            fixed = [entry for entry in (THEME.option("tile_colors") or ()) if entry]
+            if fixed:
+                # Feste Kachelfarben gelten auch für die Platzhalter-Cover
+                entry = fixed[motif_seed % len(fixed)]
+                first, second = (entry, THEME.color("accent_alt")) if isinstance(entry, str) else (entry[0], entry[-1])
+            else:
+                first, second = shift_hue(THEME.color("accent"), hue_a), shift_hue(THEME.color("accent_alt"), hue_b)
+            color_a = mix_colors(cap_saturation(first, saturation), base, mix_a)
+            color_b = mix_colors(cap_saturation(second, saturation), base, mix_b)
+            return cls._paint_art(w, h, radius, color_a, color_b, motif_seed, angle=angle, kind="cover")
+
+        return cls._cached(("cover", str(seed), w, h, radius), build)
+
+    @classmethod
+    def empty_cover(cls, w, h, radius):
+        """Cover-Fläche, solange kein Titel gewählt ist."""
+        def build():
+            pix = _new_canvas(w, h)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QPen(THEME.qcolor("border"), 1))
+            p.setBrush(THEME.qcolor("surface_raised"))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), radius, radius)
+            size = int(min(w, h) * 0.42)
+            icon = IconFactory.pixmap(IconFactory.note("text_muted", size), size)
+            p.drawPixmap(QPointF((w - size) / 2.0, (h - size) / 2.0), icon)
+            p.end()
+            return pix
+
+        return cls._cached(("empty", w, h, radius), build)
+
+    @classmethod
+    def rounded(cls, pixmap, w, h, radius):
+        """Schneidet ein Vorschaubild mittig auf w x h zu und rundet die Ecken."""
+        dpr = _device_pixel_ratio()
+        out = _new_canvas(w, h)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setClipPath(cls._rounded_path(w, h, radius))
+        scaled = pixmap.scaled(
+            int(math.ceil(w * dpr)), int(math.ceil(h * dpr)),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+        scaled.setDevicePixelRatio(dpr)
+        sw, sh = scaled.width() / dpr, scaled.height() / dpr
+        p.drawPixmap(QPointF((w - sw) / 2.0, (h - sh) / 2.0), scaled)
+        p.end()
+        return out
+
+    @classmethod
+    def logo(cls, size):
+        """Programmzeichen der Seitenleiste: Akzent-Verlauf mit Wiedergabe-Dreieck."""
+        def build():
+            radius = min(size / 2.0, max(2.0, THEME.metric("r_md") * 0.8))
+            pix = _new_canvas(size, size)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            grad = QLinearGradient(QPointF(0, 0), QPointF(size, size))
+            grad.setColorAt(0.0, THEME.qcolor("logo_a"))
+            grad.setColorAt(1.0, THEME.qcolor("logo_b"))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(grad))
+            p.drawRoundedRect(QRectF(0, 0, size, size), radius, radius)
+            p.setBrush(THEME.qcolor("on_accent"))
+            tri = QPainterPath()
+            tri.moveTo(size * 0.38, size * 0.27)
+            tri.lineTo(size * 0.74, size * 0.50)
+            tri.lineTo(size * 0.38, size * 0.73)
+            tri.closeSubpath()
+            p.drawPath(tri)
+            p.end()
+            return pix
+
+        return cls._cached(("logo", size), build)
+
+    @classmethod
+    def brand_badge(cls, size):
+        """Discord-Zeichen auf Markenfarbe (Anmeldeseite)."""
+        def build():
+            pix = _new_canvas(size, size)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(THEME.qcolor("discord"))
+            radius = THEME.metric("r_c64")
+            p.drawRoundedRect(QRectF(0, 0, size, size), radius, radius)
+            glyph = int(size * 0.56)
+            p.drawPixmap(QPointF((size - glyph) / 2.0, (size - glyph) / 2.0),
+                         IconFactory.pixmap(IconFactory.discord("on_brand", glyph), glyph))
+            p.end()
+            return pix
+
+        return cls._cached(("badge", size), build)
+
+    @classmethod
+    def sidebar(cls, w, h):
+        """Kopf der Seitenleiste je nach Skin: flach, Akzentschimmer oder Schimmer mit Motiv.
+        Die Tönung bleibt unter der von accent_soft_sidebar, für die der Textkontrast geprüft ist."""
+        style = THEME.option("sidebar")
+        strength = _clamp(THEME.option("sidebar_strength"), 0.0, 2.0, 1.0)
+
+        def build(motif=style == "motif"):
+            pix = _new_canvas(w, h)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if motif:
+                if not cls._paint_motif(p, w, h, 3, ink="accent", kind="sidebar"):
+                    p.end()
+                    return build(motif=False)    # nur der Akzentschimmer
+                # Motiv nach unten ausblenden
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                fade = QLinearGradient(QPointF(0, 0), QPointF(0, h))
+                fade.setColorAt(0.0, QColor(0, 0, 0, min(255, int(150 * strength))))
+                fade.setColorAt(0.45, QColor(0, 0, 0, min(255, int(60 * strength))))
+                fade.setColorAt(1.0, QColor(0, 0, 0, 0))
+                p.fillRect(QRectF(0, 0, w, h), QBrush(fade))
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOver)
+            grad = QLinearGradient(QPointF(0, 0), QPointF(0, h))
+            grad.setColorAt(0.0, THEME.qcolor("accent", min(0.3, 0.10 * strength)))
+            grad.setColorAt(1.0, THEME.qcolor("accent", 0.0))
+            p.fillRect(QRectF(0, 0, w, h), QBrush(grad))
+            p.end()
+            return pix
+
+        return cls._cached(("sidebar", style, w, h), build)
+
+
+# -----------------------------------------------------------------------------
+# Bausteine der Oberfläche
+# -----------------------------------------------------------------------------
+class QMessageBox(QtMessageBox):
+    """Dialoge von YPlayer: deutsche Schaltflächen, Vektor-Symbol in den Farben des aktiven
+    Skins und reiner Text (Meldungen können Fremdtexte enthalten).
+
+    Gebaut wird ausschließlich über build(); aufgerufen werden die Dialoge über
+    message_information / message_warning / message_question (siehe "Meldungsdialoge").
+    Die statischen Qt-Funktionen information/warning/question gibt es hier bewusst nicht."""
+
+    BUTTON_LABELS = (
+        (QtMessageBox.StandardButton.Yes, "Ja"),
+        (QtMessageBox.StandardButton.No, "Nein"),
+        (QtMessageBox.StandardButton.Ok, "OK"),
+        (QtMessageBox.StandardButton.Cancel, "Abbrechen"),
+    )
+    # Art des Dialogs -> (Symbol der IconFactory, entsprechender Qt-Wert)
+    KINDS = {
+        "information": ("info", QtMessageBox.Icon.Information),
+        "question": ("help", QtMessageBox.Icon.Question),
+        "warning": ("alert", QtMessageBox.Icon.Warning),
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._kind_icon = QtMessageBox.Icon.NoIcon
+
+    def icon(self):
+        """Die Art des Dialogs. Qt selbst meldet NoIcon, sobald ein eigenes Symbolbild gesetzt ist."""
+        return self._kind_icon
+
+    @classmethod
+    def build(cls, kind, parent, title, text,
+              buttons=QtMessageBox.StandardButton.Ok, default_button=QtMessageBox.StandardButton.NoButton):
+        box = cls(parent)
+        box.setWindowTitle(clean_text(title, 100))
+        # Reihenfolge ist wichtig: erst das Format festlegen, dann den Text setzen
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(dialog_text(text))
+        box.setStandardButtons(buttons)
+        for standard, label in cls.BUTTON_LABELS:
+            button = box.button(standard)
+            if button is not None:
+                button.setText(label)
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+        if default_button != QtMessageBox.StandardButton.NoButton:
+            box.setDefaultButton(default_button)
+        icon_name, box._kind_icon = cls.KINDS.get(kind, cls.KINDS["information"])
+        icon = getattr(IconFactory, icon_name)(size=36)
+        box.setIconPixmap(IconFactory.pixmap(icon, 36))
+        return box
+
+
+_KEYBOARD_FOCUS_REASONS = (
+    Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason,
+)
+
+
+class _KeyboardFocusMixin:
+    """Zeigt den Fokusrahmen nur, wenn der Fokus per Tastatur kam (Eigenschaft
+    "kbfocus"), und lässt Enter das Element auslösen."""
+
+    def focusInEvent(self, event):
+        if event.reason() in _KEYBOARD_FOCUS_REASONS:
+            set_state(self, "kbfocus", True)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        if self.property("kbfocus"):
+            set_state(self, "kbfocus", False)
+        super().focusOutEvent(event)
+
+
+class YButton(_KeyboardFocusMixin, QPushButton):
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.isAutoRepeat():
+            self.click()
+            return
+        super().keyPressEvent(event)
+
+
+class YSlider(_KeyboardFocusMixin, QSlider):
+    pass
+
+
+class SeekSlider(YSlider):
+    """Regler, der bei einem Klick in die Leiste genau an die angeklickte Stelle springt
+    (Qt blättert dort sonst nur um einen Seitenschritt weiter). Der Klick verhält sich wie
+    ein Griff am Regler: sliderPressed, sliderMoved und - beim Loslassen - sliderReleased;
+    mit gehaltener Taste lässt sich von dort aus weiterziehen. Tastatur und Mausrad bleiben
+    unverändert."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._jump_drag = False
+
+    def _value_at(self, pos):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        if style is None:
+            return self.sliderPosition()
+        groove = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, self)
+        handle = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self)
+        if self.orientation() == Qt.Orientation.Horizontal:
+            length, start, span, at = handle.width(), groove.x(), groove.width(), pos.x()
+        else:
+            length, start, span, at = handle.height(), groove.y(), groove.height(), pos.y()
+        # Die Mitte des Griffs soll unter dem Zeiger landen
+        return QStyle.sliderValueFromPosition(
+            self.minimum(), self.maximum(), int(at - start - length / 2), max(1, span - length), option.upsideDown)
+
+    def _on_handle(self, pos):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        if style is None:
+            return True     # ohne Stil keine Geometrie: Qt entscheidet selbst
+        hit = style.hitTestComplexControl(QStyle.ComplexControl.CC_Slider, option, pos, self)
+        return hit == QStyle.SubControl.SC_SliderHandle
+
+    def mousePressEvent(self, event):
+        if (event.button() != Qt.MouseButton.LeftButton or not self.isEnabled()
+                or self.maximum() <= self.minimum() or self._on_handle(event.position().toPoint())):
+            super().mousePressEvent(event)
+            return
+        event.accept()
+        self._jump_drag = True
+        self.setSliderDown(True)
+        self._jump_to(event.position().toPoint())
+
+    def _jump_to(self, pos):
+        value = self._value_at(pos)
+        unchanged = value == self.sliderPosition()
+        self.setSliderPosition(value)      # meldet sliderMoved nur bei geänderter Stelle
+        if unchanged:
+            # Auch ein Klick genau auf die aktuelle Stelle ist ein Griff am Regler
+            self.sliderMoved.emit(value)
+
+    def mouseMoveEvent(self, event):
+        if not self._jump_drag:
+            super().mouseMoveEvent(event)
+            return
+        event.accept()
+        value = self._value_at(event.position().toPoint())
+        if value != self.sliderPosition():
+            self.setSliderPosition(value)
+
+    def mouseReleaseEvent(self, event):
+        if not self._jump_drag or event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        event.accept()
+        self._jump_drag = False
+        self.setSliderDown(False)          # meldet sliderReleased
+
+
+class ElidedLabel(QLabel):
+    """Einzeiliges Label für Texte unbekannter Länge: kürzt mit "…" statt
+    abzuschneiden. text() liefert weiterhin den vollständigen Text; dargestellt
+    wird immer reiner Text (niemals HTML)."""
+
+    def __init__(self, text="", parent=None, tracking=0.0, shrink=0):
+        super().__init__(parent)
+        self._tracking = tracking      # px oder Name eines Maß-Tokens (z.B. "heading_tracking")
+        self._shrink = shrink          # um so viele Pixel darf die Schrift schrumpfen, bevor gekürzt wird
+        self._elide_tooltip = True
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        if text:
+            self.setText(text)
+
+    def _paint_font(self):
+        font = QFont(self.font())
+        tracking = THEME.metric(self._tracking) if isinstance(self._tracking, str) else self._tracking
+        if tracking:
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
+        return font
+
+    def _single_line(self):
+        return " ".join(self.text().split())
+
+    def sizeHint(self):
+        metrics = QFontMetrics(self._paint_font())
+        margins = self.contentsMargins()
+        return QSize(metrics.horizontalAdvance(self._single_line()) + margins.left() + margins.right() + 2,
+                     metrics.height() + margins.top() + margins.bottom())
+
+    def minimumSizeHint(self):
+        return QSize(16, self.sizeHint().height())
+
+    def _fitted_font(self, font, text, width):
+        """Kurze Zustandstexte (shrink > 0) sollen ganz zu lesen sein: passt der Text knapp nicht,
+        fällt erst die Laufweite weg, dann schrumpft die Schrift um höchstens `shrink` Pixel."""
+        if not self._shrink or QFontMetrics(font).horizontalAdvance(text) <= width:
+            return font
+        font = QFont(font)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.0)
+        for _ in range(int(self._shrink)):
+            if QFontMetrics(font).horizontalAdvance(text) <= width:
+                break
+            if font.pixelSize() > 1:
+                font.setPixelSize(font.pixelSize() - 1)
+            elif font.pointSizeF() > 1.0:
+                font.setPointSizeF(font.pointSizeF() - 0.75)
+        return font
+
+    def _sync_elide_tooltip(self, full, truncated):
+        if self._elide_tooltip:
+            # Gekürzte Texte per Tooltip vollständig zeigen. Fremdtexte werden maskiert,
+            # weil QToolTip HTML-artige Texte sonst als Rich-Text darstellen würde.
+            tip = f"<qt>{html.escape(full)}</qt>" if truncated else ""
+            if tip != self.toolTip():
+                self.setToolTip(tip)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        full = self._single_line()
+        font = self._fitted_font(self._paint_font(), full, rect.width())
+        painter.setFont(font)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        shown = QFontMetrics(font).elidedText(full, Qt.TextElideMode.ElideRight, rect.width())
+        painter.drawText(rect, self.alignment().value | Qt.TextFlag.TextSingleLine.value, shown)
+        painter.end()
+        self._sync_elide_tooltip(full, shown != full)
+
+
+class StatusLabel(ElidedLabel):
+    """Statuszeile der Wiedergabeleiste. Der Zustand (Fehler, wartet, spielt) ergibt sich
+    aus dem Text, damit die Wiedergabelogik keine Farben kennen muss."""
+
+    # Textanfang -> Zustand im Stylesheet (#stream_status[state="..."])
+    STATE_PREFIXES = (
+        ("FEHLER", "error"),
+        ("ANGEHALTEN", "error"),        # Wiedergabe kann nicht fortgesetzt werden
+        ("WARTET", "waiting"),          # wartet auf die Verbindung
+        ("NEUER VERSUCH", "waiting"),   # derselbe Titel wird gleich noch einmal geladen
+        ("SPIELT", "playing"),          # auch "SPIELT (NEU GESTARTET)"
+    )
+
+    @classmethod
+    def state_for(cls, text):
+        text = text if isinstance(text, str) else ""
+        for prefix, state in cls.STATE_PREFIXES:
+            if text.startswith(prefix):
+                return state
+        return "idle"
+
+    def setText(self, text):
+        super().setText(text)
+        set_state(self, "state", self.state_for(text))
+
+    MAX_LINES = 3       # längere Meldungen ("WARTET: ...", "ANGEHALTEN: ...") brechen um, statt früh zu enden
+
+    def _wrapped_lines(self, text, font, width, max_lines):
+        """Zeilen des umbrochenen Texts; die letzte erlaubte Zeile wird mit "…" gekürzt.
+        Liefert (Zeilen, gekürzt)."""
+        layout = QTextLayout(text, font)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        starts: list[int] = []
+        layout.beginLayout()
+        while len(starts) < max_lines + 1:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max(1, width))
+            starts.append(line.textStart())
+        layout.endLayout()
+        if not starts:
+            return [], False
+        shown = starts[:max_lines]
+        lines = [text[a:b].strip() for a, b in zip(shown, shown[1:], strict=False)]
+        rest = text[shown[-1]:].strip()
+        last = QFontMetrics(font).elidedText(rest, Qt.TextElideMode.ElideRight, max(1, width))
+        return lines + [last], last != rest
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        full = self._single_line()
+        font = self._paint_font()
+        metrics = QFontMetrics(font)
+        if (metrics.horizontalAdvance(full) <= rect.width() or rect.width() < 24
+                or rect.height() < 2 * metrics.lineSpacing()):
+            super().paintEvent(event)       # passt in eine Zeile (oder es gibt keinen Platz für mehr)
+            return
+        allowed = max(1, min(self.MAX_LINES, rect.height() // metrics.lineSpacing()))
+        lines, truncated = self._wrapped_lines(full, font, rect.width(), allowed)
+        painter = QPainter(self)
+        painter.setFont(font)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        horizontal = self.alignment().value & Qt.AlignmentFlag.AlignHorizontal_Mask.value
+        top = rect.top() + (rect.height() - len(lines) * metrics.lineSpacing()) / 2.0
+        for i, line in enumerate(lines):
+            line_rect = QRectF(rect.left(), top + i * metrics.lineSpacing(), rect.width(), metrics.lineSpacing())
+            painter.drawText(line_rect, horizontal | Qt.AlignmentFlag.AlignVCenter.value | Qt.TextFlag.TextSingleLine.value, line)
+        painter.end()
+        self._sync_elide_tooltip(full, truncated)
+
+
+class CoverLabel(QLabel):
+    """Cover mit abgerundeten Ecken. Ohne Bild erscheint eine generierte Grafik;
+    pixmap() bleibt dabei leer, es wird also nichts vorgetäuscht."""
+
+    def __init__(self, width, height, radius_token="r_sm", parent=None):
+        super().__init__(parent)
+        self._radius_token = radius_token
+        self._seed = None
+        self._rendered = None
+        self._rendered_key = None
+        self.setFixedSize(width, height)
+
+    def set_seed(self, seed):
+        seed = seed if isinstance(seed, str) and seed else None
+        if seed != self._seed:
+            self._seed = seed
+            self.update()
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        radius = min(THEME.metric(self._radius_token), min(w, h) // 2)
+        pix = self.pixmap()
+        painter = QPainter(self)
+        if pix is not None and not pix.isNull():
+            key = (pix.cacheKey(), w, h, radius, _device_pixel_ratio())
+            if key != self._rendered_key:
+                self._rendered = ArtFactory.rounded(pix, w, h, radius)
+                self._rendered_key = key
+            painter.drawPixmap(0, 0, self._rendered)
+        elif self._seed is not None:
+            painter.drawPixmap(0, 0, ArtFactory.cover(self._seed, w, h, radius))
+        else:
+            painter.drawPixmap(0, 0, ArtFactory.empty_cover(w, h, radius))
+        painter.end()
+
+
+class TrackListWidget(QListWidget):
+    """Liste mit erklärendem Leerzustand (Symbol, Überschrift, Hinweis)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("track_list")
+        self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(18)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self._empty_icon = None
+        self._empty_title = ""
+        self._empty_hint = ""
+
+    def set_empty_state(self, icon_name, title, hint=""):
+        self._empty_icon = icon_name
+        self._empty_title = title
+        self._empty_hint = hint
+        self.viewport().update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.count() or not self._empty_title:
+            return
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = self.viewport().rect()
+        width = min(rect.width() - 32, 440)
+        if width < 80 or rect.height() < 60:
+            painter.end()
+            return
+        title_font = QFont(self.font())
+        title_font.setPixelSize(15)
+        title_font.setWeight(QFont.Weight.Bold)
+        hint_font = QFont(self.font())
+        hint_font.setPixelSize(12)
+        flags = Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value | Qt.TextFlag.TextWordWrap.value
+        title_h = QFontMetrics(title_font).boundingRect(0, 0, width, 1000, flags, self._empty_title).height()
+        hint_h = QFontMetrics(hint_font).boundingRect(0, 0, width, 1000, flags, self._empty_hint).height() if self._empty_hint else 0
+        icon_box = 64 if rect.height() >= 220 else 0
+        total = icon_box + (14 if icon_box else 0) + title_h + (6 + hint_h if hint_h else 0)
+        x = rect.left() + (rect.width() - width) // 2
+        y = rect.top() + max(8, int((rect.height() - total) * 0.42))
+        if icon_box:
+            cx = rect.left() + rect.width() / 2.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(THEME.qcolor("accent_soft_bg"))
+            radius = icon_box / 2.0 if THEME.metric("r_md") >= 6 else THEME.metric("r_md")
+            painter.drawRoundedRect(QRectF(cx - icon_box / 2.0, y, icon_box, icon_box), radius, radius)
+            maker = getattr(IconFactory, self._empty_icon or "note", IconFactory.note)
+            painter.drawPixmap(QPointF(cx - 14, y + icon_box / 2.0 - 14), IconFactory.pixmap(maker("accent_text", 28), 28))
+            y += icon_box + 14
+        painter.setFont(title_font)
+        painter.setPen(THEME.qcolor("text"))
+        painter.drawText(QRect(x, y, width, title_h), flags, self._empty_title)
+        if hint_h:
+            painter.setFont(hint_font)
+            painter.setPen(THEME.qcolor("text_secondary"))
+            painter.drawText(QRect(x, y + title_h + 6, width, hint_h), flags, self._empty_hint)
+        painter.end()
+
+
+# -----------------------------------------------------------------------------
+# Klickbare Karten (Home-Dashboard)
+# -----------------------------------------------------------------------------
+class ClickableCard(_KeyboardFocusMixin, QFrame):
     clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("home_card")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._pressed = False
 
     def mousePressEvent(self, event):
@@ -2686,6 +6475,686 @@ class ClickableCard(QFrame):
             if self.rect().contains(event.position().toPoint()):
                 self.clicked.emit()
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.isAutoRepeat():
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class ArtCard(ClickableCard):
+    """Stimmungs-Kachel: der Hintergrund ist eine generierte Grafik."""
+
+    def __init__(self, index, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mix_card")
+        self._index = index
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        radius = THEME.metric("r_lg")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.drawPixmap(0, 0, ArtFactory.mix_tile(self._index, w, h))
+        focused = bool(self.property("kbfocus"))
+        if self.underMouse() or focused:
+            # Hervorhebung in der Motivfarbe: hellt dunkle Schrift auf bzw. dunkelt helle ab,
+            # der Textkontrast wird dadurch nie schlechter.
+            painter.setPen(QPen(THEME.qcolor("on_accent", 0.9 if focused else 0.55), 2))
+            painter.setBrush(THEME.qcolor("art_ink", 0.10))
+            painter.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), radius, radius)
+        painter.end()
+
+
+class SidebarFrame(QFrame):
+    """Seitenleiste; der Kopfbereich bekommt je nach Skin einen Akzentschimmer oder ein Motiv."""
+
+    HEAD_HEIGHT = 150
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), THEME.qcolor("bg_sidebar"))
+        if THEME.option("sidebar") != "plain":
+            painter.drawPixmap(0, 0, ArtFactory.sidebar(self.width(), self.HEAD_HEIGHT))
+        painter.end()
+
+
+class HomeContainer(QWidget):
+    """Inhalt der Startseite; meldet, ob Platz für drei oder nur zwei Kartenspalten ist."""
+
+    width_changed = pyqtSignal(int)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.width_changed.emit(3 if self.width() >= 780 else 2)
+
+
+class HeroBanner(QFrame):
+    """Begrüßungsfläche der Startseite mit generierter Grafik."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, ArtFactory.hero(self.width(), self.height()))
+        painter.end()
+
+
+# -----------------------------------------------------------------------------
+# Design-Auswahl: Miniaturen und Karten
+# -----------------------------------------------------------------------------
+class ClampLabel(QLabel):
+    """Mehrzeiliges Label mit fester Zeilenzahl: bricht um und kürzt die letzte Zeile mit "…".
+    Dargestellt wird immer reiner Text."""
+
+    def __init__(self, text="", lines=2, parent=None):
+        super().__init__(parent)
+        self._lines = max(1, int(lines))
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        if text:
+            self.setText(text)
+
+    def _single_line(self):
+        return " ".join(self.text().split())
+
+    def _line_starts(self, text, width):
+        """Anfänge der umbrochenen Zeilen (höchstens eine mehr als erlaubt)."""
+        layout = QTextLayout(text, self.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WordWrap)
+        layout.setTextOption(option)
+        starts: list[int] = []
+        layout.beginLayout()
+        while len(starts) < self._lines + 1:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max(1, width))
+            starts.append(line.textStart())
+        layout.endLayout()
+        return starts
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        margins = self.contentsMargins()
+        inner = width - margins.left() - margins.right()
+        lines = min(self._lines, max(1, len(self._line_starts(self._single_line(), inner))))
+        return QFontMetrics(self.font()).lineSpacing() * lines + margins.top() + margins.bottom()
+
+    def sizeHint(self):
+        return QSize(120, QFontMetrics(self.font()).lineSpacing() * self._lines)
+
+    def minimumSizeHint(self):
+        return QSize(16, QFontMetrics(self.font()).lineSpacing())
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.FontChange:
+            self.updateGeometry()
+        super().changeEvent(event)
+
+    def paintEvent(self, event):
+        text = self._single_line()
+        rect = self.contentsRect()
+        if not text or rect.width() < 8:
+            return
+        font = self.font()
+        metrics = QFontMetrics(font)
+        starts = self._line_starts(text, rect.width())
+        painter = QPainter(self)
+        painter.setFont(font)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        flags = Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignTop.value | Qt.TextFlag.TextSingleLine.value
+        for i, start in enumerate(starts[:self._lines]):
+            last = i == self._lines - 1 or i == len(starts) - 1
+            piece = text[start:] if last else text[start:starts[i + 1]].rstrip()
+            if last:
+                piece = metrics.elidedText(piece, Qt.TextElideMode.ElideRight, rect.width())
+            painter.drawText(QRect(rect.left(), rect.top() + i * metrics.lineSpacing(), rect.width(), metrics.lineSpacing()),
+                             flags, piece)
+        painter.end()
+
+
+class SkinPreview:
+    """Miniatur der Oberfläche in den Farben und Formen eines beliebigen Skins: Seitenleiste,
+    Begrüßungsfläche mit dem Motiv des Skins, Karten, Kacheln, Listenzeilen und Wiedergabeleiste.
+    Gezeichnet wird allein aus der Palette und den Angaben des jeweiligen Skins - die Miniaturen
+    hängen nicht vom aktiven Skin ab und überleben deshalb jeden Wechsel im Zwischenspeicher."""
+
+    WIDTH, HEIGHT = 640, 400    # Zeichenfläche in eigenen Einheiten (etwa die halbe Oberfläche)
+    SHAPE_SCALE = 0.55          # Radien der Oberfläche, auf die Miniatur umgerechnet
+    CACHE_MAX = 160
+    _cache: dict[Any, Any] = {}
+
+    @classmethod
+    def clear_cache(cls):
+        cls._cache.clear()
+
+    @staticmethod
+    def aspect_height(width):
+        return max(1, round(width * SkinPreview.HEIGHT / SkinPreview.WIDTH))
+
+    @classmethod
+    def _key(cls, skin_id, w, h):
+        # repr() erfasst Farben und Form-Angaben: ein neu angemeldeter Skin gleichen Namens zeichnet neu
+        return (skin_id, hash(repr(SKINS.get(skin_id))), int(w), int(h), _device_pixel_ratio())
+
+    @classmethod
+    def cached(cls, skin_id, w, h):
+        """Fertige Miniatur aus dem Zwischenspeicher oder None."""
+        return cls._cache.get(cls._key(skin_id, w, h))
+
+    @classmethod
+    def pixmap(cls, skin_id, w, h):
+        key = cls._key(skin_id, w, h)
+        pix = cls._cache.get(key)
+        if pix is None:
+            if len(cls._cache) >= cls.CACHE_MAX:
+                cls._cache.clear()
+            pix = cls._cache[key] = cls.render(skin_id, w, h)
+        return pix
+
+    @classmethod
+    def _palette(cls, skin_id):
+        palette = build_palette(skin_id)
+        for name, value in palette.items():
+            # Die Rundung der Bedienelemente (r_c*, r_handle) bleibt: sie wird anteilig umgerechnet
+            if name.startswith("r_") and not name.startswith(("r_c", "r_handle")) and value:
+                palette[name] = max(1, round(value * cls.SHAPE_SCALE))
+        return palette
+
+    @classmethod
+    def render(cls, skin_id, w, h):
+        """Zeichnet in doppelter Auflösung und rechnet herunter: glatte Kanten auch bei feinen Motiven."""
+        dpr = _device_pixel_ratio()
+        dw, dh = max(1, int(math.ceil(w * dpr))), max(1, int(math.ceil(h * dpr)))
+        image = QImage(dw * 2, dh * 2, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        skin_id = skin_id if skin_id in SKINS else DEFAULT_SKIN
+        with THEME.preview(skin_id, cls._palette(skin_id)):
+            painter = QPainter(image)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.scale(dw * 2.0 / cls.WIDTH, dh * 2.0 / cls.HEIGHT)
+                cls._paint(painter, cls.WIDTH / float(max(1, w)))
+            except Exception as exc:
+                # Eine Miniatur ist Beiwerk: schlichte Fläche in der Grundfarbe des Skins statt Absturz
+                ArtFactory._report_painter_failure(exc, "Miniatur")
+                painter.end()
+                image.fill(THEME.qcolor("bg"))
+            finally:
+                if painter.isActive():
+                    painter.end()
+        pix = QPixmap.fromImage(image.scaled(
+            dw, dh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        pix.setDevicePixelRatio(dpr)
+        return pix
+
+    @classmethod
+    def _paint(cls, p, unit):
+        """Die Miniatur. `unit` ist ein Bildschirmpixel in Einheiten der Zeichenfläche: Rahmen
+        behalten so ihre Stärke (1 oder 2 px), egal wie groß die Karte gerade ist."""
+        W, H = cls.WIDTH, cls.HEIGHT
+        color, metric = THEME.qcolor, THEME.metric
+        no_pen = Qt.PenStyle.NoPen
+        border_width = metric("bw") * unit
+        roundness = metric("r_c46") / 23.0          # 1.0: runde Bedienelemente
+        soft = min(3.0, metric("r_sm"))             # Rundung der Textbalken
+
+        def box(x, y, w, h, radius, fill, border=None):
+            inset = border_width / 2.0 if border else 0.0
+            p.setPen(QPen(color(border), border_width) if border else no_pen)
+            p.setBrush(color(fill))
+            radius = max(0.0, min(radius, min(w, h) / 2.0) - inset)
+            p.drawRoundedRect(QRectF(x + inset, y + inset, w - 2 * inset, h - 2 * inset), radius, radius)
+
+        def bar(x, y, w, token, h=6.0, alpha=1.0):
+            p.setPen(no_pen)
+            p.setBrush(color(token, alpha))
+            p.drawRoundedRect(QRectF(x, y, w, h), min(soft, h / 2.0), min(soft, h / 2.0))
+
+        def control(cx, cy, size, token):
+            p.setPen(no_pen)
+            p.setBrush(color(token))
+            radius = size / 2.0 * roundness
+            p.drawRoundedRect(QRectF(cx - size / 2.0, cy - size / 2.0, size, size), radius, radius)
+
+        def triangle(cx, cy, size, token, direction=1):
+            path = QPainterPath()
+            path.moveTo(cx - direction * size * 0.42, cy - size * 0.5)
+            path.lineTo(cx + direction * size * 0.5, cy)
+            path.lineTo(cx - direction * size * 0.42, cy + size * 0.5)
+            path.closeSubpath()
+            p.setPen(no_pen)
+            p.setBrush(color(token))
+            p.drawPath(path)
+
+        def text(rect, value, pixel_size, token, tracking=0.0):
+            font = app_font(families=THEME.option("font_families"))
+            font.setPixelSize(pixel_size)
+            font.setWeight(QFont.Weight(max(100, min(900, int(metric("heading_weight"))))))
+            if tracking:
+                font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, tracking)
+            p.setFont(font)
+            p.setPen(color(token))
+            p.drawText(rect, Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value
+                       | Qt.TextFlag.TextSingleLine.value, value)
+
+        side, bar_h = 150, 56
+        body_h = H - bar_h
+
+        # Flächen
+        p.fillRect(QRectF(0, 0, W, H), color("bg"))
+        p.fillRect(QRectF(0, 0, side, body_h), color("bg_sidebar"))
+        if THEME.option("sidebar") != "plain":
+            p.drawPixmap(QPointF(0, 0), ArtFactory.sidebar(side, 86))
+        p.fillRect(QRectF(side - unit, 0, unit, body_h), color("border"))
+
+        # Seitenleiste: Zeichen, Navigation, Konto
+        p.drawPixmap(QPointF(16, 15), ArtFactory.logo(24))
+        text(QRectF(48, 15, side - 54, 24), "YPlayer", 15, "text")
+        bar(19, 56, 42, "text_muted", h=4)
+        for i, width in enumerate((44, 78, 66, 52, 72)):
+            top = 68 + i * 26
+            if i == 0:
+                box(10, top, side - 20, 22, metric("r_nav"), "accent_soft_sidebar")
+            control(24, top + 11, 9, "accent_text" if i == 0 else "icon")
+            bar(37, top + 8, width, "accent_text" if i == 0 else "text_secondary")
+        box(10, body_h - 52, side - 20, 42, metric("r_md"), "surface", "border")
+        p.setPen(no_pen)
+        p.setBrush(color("accent_soft"))
+        p.drawEllipse(QRectF(19, body_h - 42, 22, 22))
+        bar(48, body_h - 38, 46, "text")
+        bar(48, body_h - 27, 34, "text_secondary", h=4)
+        p.setBrush(color("accent_ui"))
+        p.drawRoundedRect(QRectF(side - 42, body_h - 37, 22, 12), 6 * roundness, 6 * roundness)
+        control(side - 26, body_h - 31, 8, "on_accent")
+
+        # Inhalt: Begrüßung mit Motiv
+        x0, content_w, gap = side + 19, W - side - 38, 10
+        hero_h = 96
+        p.drawPixmap(QPointF(x0, 18), ArtFactory.hero(content_w, hero_h))
+        bar(x0 + 22, 39, 66, "hero_text", h=4, alpha=0.7)
+        text(QRectF(x0 + 21, 46, content_w - 42, 34), "Guten Abend", 24, "hero_text", metric("heading_tracking") * 0.5)
+        bar(x0 + 22, 86, 124, "hero_text", h=5, alpha=0.75)
+
+        # Schnellzugriff-Karten und Stimmungs-Kacheln
+        column = (content_w - 2 * gap) // 3
+        bar(x0, 126, 72, "text_muted", h=4)
+        for i in range(3):
+            x = x0 + i * (column + gap)
+            box(x, 138, column, 40, metric("r_card"), "surface", "border")
+            box(x + 9, 147, 22, 22, metric("r_icon"), "accent_soft")
+            control(x + 20, 158, 8, "accent_text")
+            bar(x + 40, 151, (58, 46, 64)[i], "text")
+            bar(x + 40, 162, (40, 52, 36)[i], "text_secondary", h=4)
+            p.drawPixmap(QPointF(x, 190), ArtFactory.mix_tile(i, column, 62))
+            bar(x + 12, 228, (62, 54, 70)[i], "on_accent")
+            bar(x + 12, 239, (44, 50, 38)[i], "on_accent", h=4, alpha=0.8)
+
+        # Listenzeilen: die erste spielt gerade
+        bar(x0, 264, 56, "text_muted", h=4)
+        for i in range(2):
+            top = 276 + i * 31
+            if i == 0:
+                box(x0, top, content_w, 28, metric("r_item"), "accent_soft_bg")
+            p.drawPixmap(QPointF(x0 + 6, top + 4), ArtFactory.cover(f"design-{i}", 20, 20, min(metric("r_sm"), 10)))
+            bar(x0 + 36, top + 7, (150, 118)[i], "accent_text" if i == 0 else "text")
+            bar(x0 + 36, top + 17, (92, 104)[i], "text_secondary", h=4)
+            bar(x0 + content_w - 40, top + 11, 26, "text_muted", h=5)
+
+        # Wiedergabeleiste
+        p.fillRect(QRectF(0, body_h, W, bar_h), color("bg_bar"))
+        p.fillRect(QRectF(0, body_h, W, unit), color("border"))
+        p.drawPixmap(QPointF(12, body_h + 10), ArtFactory.cover("design-bar", 36, 36, min(metric("r_md"), 18)))
+        bar(58, body_h + 18, 86, "text")
+        bar(58, body_h + 30, 60, "text_secondary", h=4)
+        cx, cy = W / 2.0, body_h + 21.0
+        control(cx, cy, 30, "accent_ui")
+        triangle(cx + 1, cy, 11, "on_accent")
+        for direction in (-1, 1):
+            triangle(cx + direction * 36, cy, 9, "text", direction)
+            bar(cx + direction * 41 - (0 if direction > 0 else 2), cy - 4.5, 2, "text", h=9)
+            control(cx + direction * 64, cy, 7, "icon")
+        handle = 5.0 * (metric("r_handle") / 6.0)
+        for x, y, width, filled in ((cx - 110, body_h + 43, 220, 84), (W - 100, cy - 2, 80, 52)):
+            bar(x, y, width, "groove", h=4)
+            bar(x, y, filled, "accent_ui", h=4)
+            p.setBrush(color("accent_ui"))
+            p.drawRoundedRect(QRectF(x + filled - 5, y - 3, 10, 10), handle, handle)
+
+
+class SkinPreviewWidget(QWidget):
+    """Zeigt die Miniatur eines Skins. Die Miniatur entsteht erst, wenn die Karte wirklich
+    gezeichnet wird; während das Fenster gezogen wird, hilft die vorige, gestreckte Fassung aus."""
+
+    def __init__(self, skin_id, parent=None):
+        super().__init__(parent)
+        self.skin_id = skin_id
+        self._active = False
+        self._last = None
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.setInterval(90)
+        self._settle.timeout.connect(self.update)
+
+    def set_active(self, active):
+        if bool(active) != self._active:
+            self._active = bool(active)
+            self.update()
+
+    def is_rendered(self):
+        return SkinPreview.cached(self.skin_id, self.width(), self.height()) is not None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._last is not None and self.isVisible():
+            self._settle.start()
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        if w < 8 or h < 8:
+            return
+        pix = SkinPreview.cached(self.skin_id, w, h)
+        if pix is None and (self._last is None or not self._settle.isActive()):
+            pix = SkinPreview.pixmap(self.skin_id, w, h)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        radius = min(THEME.metric("r_md"), 12)
+        frame = QRectF(0.5, 0.5, w - 1, h - 1)
+        clip = QPainterPath()
+        clip.addRoundedRect(frame, radius, radius)
+        painter.setClipPath(clip)
+        if pix is not None:
+            self._last = pix
+            painter.drawPixmap(0, 0, pix)
+        else:
+            painter.drawPixmap(QRectF(0, 0, w, h), self._last, QRectF(self._last.rect()))
+        painter.setClipping(False)
+        painter.setPen(QPen(THEME.qcolor("border_strong"), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(frame, radius, radius)
+        if self._active:
+            # Haken auf Akzentfläche; der Ring in der Kartenfarbe hebt ihn von jeder Miniatur ab
+            size = 24
+            x, y = w - size - 8, 8
+            badge = THEME.metric("r_c22") / 11.0 * (size / 2.0)
+            painter.setPen(QPen(THEME.qcolor("accent_soft"), 2))
+            painter.setBrush(THEME.qcolor("accent_ui"))
+            painter.drawRoundedRect(QRectF(x, y, size, size), badge, badge)
+            painter.drawPixmap(QPointF(x + 5, y + 5), IconFactory.pixmap(IconFactory.check("on_accent", 14), 14))
+        painter.end()
+
+
+class SkinModeBadge(QWidget):
+    """Kleine Marke "HELL" / "DUNKEL" mit Sonne bzw. Mond."""
+
+    ICON = 12
+
+    def __init__(self, dark, parent=None):
+        super().__init__(parent)
+        self.dark = bool(dark)
+        self.label = "DUNKEL" if self.dark else "HELL"
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def _font(self):
+        font = QFont(self.font())
+        font.setPixelSize(9)
+        font.setWeight(QFont.Weight.ExtraBold)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.8)
+        return font
+
+    def sizeHint(self):
+        return QSize(self.ICON + 5 + QFontMetrics(self._font()).horizontalAdvance(self.label) + 2, 16)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        maker = IconFactory.moon if self.dark else IconFactory.sun
+        painter.drawPixmap(QPointF(0, (self.height() - self.ICON) / 2.0),
+                           IconFactory.pixmap(maker("text_secondary", self.ICON), self.ICON))
+        painter.setFont(self._font())
+        painter.setPen(THEME.qcolor("text_secondary"))
+        painter.drawText(QRect(self.ICON + 5, 0, self.width() - self.ICON - 5, self.height()),
+                         Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, self.label)
+        painter.end()
+
+
+class SkinCard(ClickableCard):
+    """Karte der Design-Auswahl: Miniatur, Name, Hell/Dunkel-Marke und Beschreibung eines Skins.
+    Der Rahmen wird selbst gezeichnet, damit sich beim Markieren nichts verschiebt."""
+
+    navigate = pyqtSignal(int, int)     # Pfeiltasten: (Spalten, Zeilen)
+    PADDING = 10
+    TEXT_HEIGHT = 20 + 4 + 30           # Namenszeile, Abstand, zwei Zeilen Beschreibung
+
+    _ARROWS = {
+        Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0), Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1),
+    }
+
+    def __init__(self, skin_id, parent=None):
+        super().__init__(parent)
+        skin = SKINS.get(skin_id) or SKINS[DEFAULT_SKIN]
+        self.skin_id = skin_id
+        self.dark = skin_is_dark(skin_id)
+        self._active = False
+        self.setObjectName("skin_card")
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        name, description = str(skin.get("name") or skin_id), str(skin.get("description") or "")
+        self.setAccessibleName(f"Design {name}")
+        self.setAccessibleDescription(description)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(self.PADDING, self.PADDING, self.PADDING, self.PADDING + 2)
+        layout.setSpacing(0)
+        self.preview = SkinPreviewWidget(skin_id)
+        layout.addWidget(self.preview)
+        layout.addSpacing(10)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(2, 0, 2, 0)
+        title_row.setSpacing(8)
+        self.name_lbl = ElidedLabel(name)
+        self.name_lbl.setObjectName("skin_name")
+        self.name_lbl.setFixedHeight(20)
+        self.name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        title_row.addWidget(self.name_lbl, 1)
+        self.mode_badge = SkinModeBadge(self.dark)
+        title_row.addWidget(self.mode_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(title_row)
+        layout.addSpacing(4)
+
+        self.desc_lbl = ClampLabel(description, lines=2)
+        self.desc_lbl.setObjectName("skin_desc")
+        self.desc_lbl.setFixedHeight(30)
+        self.desc_lbl.setContentsMargins(2, 0, 2, 0)
+        self.desc_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.desc_lbl)
+        layout.addStretch()
+
+    @classmethod
+    def height_for_width(cls, width):
+        return cls.PADDING * 2 + 2 + SkinPreview.aspect_height(width - 2 * cls.PADDING) + 10 + cls.TEXT_HEIGHT
+
+    def is_active(self):
+        return self._active
+
+    def set_active(self, active):
+        active = bool(active)
+        self.preview.set_active(active)
+        if active != self._active:
+            self._active = active
+            set_state(self, "active", active)
+            self.update()
+
+    def refresh_theme(self):
+        """Nach einem Skin-Wechsel: Rahmen, Marke und Haken in den neuen Farben."""
+        self.update()
+        self.preview.update()
+        self.mode_badge.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.preview.setFixedHeight(SkinPreview.aspect_height(self.width() - 2 * self.PADDING))
+
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
+
+    def event(self, event):
+        # Pfeiltasten und Leertaste gehören hier der Karte, nicht den Shortcuts des Fensters (Spulen, Pause)
+        if event.type() == QEvent.Type.ShortcutOverride and (
+                event.key() in self._ARROWS or event.key() == Qt.Key.Key_Space):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in self._ARROWS:
+            self.navigate.emit(*self._ARROWS[event.key()])
+            return
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        focused = bool(self.property("kbfocus"))
+        if self._active:
+            fill = "accent_soft"
+        elif self.underMouse():
+            fill = "hover"
+        else:
+            fill = "surface"
+        if focused:
+            # Wie bei den Akzent-Buttons: auf der markierten Karte ist der Fokusrahmen in Textfarbe
+            width, border = 2.0, "text" if self._active else "focus"
+        elif self._active:
+            width, border = 2.0, "accent_ui"
+        else:
+            width, border = float(THEME.metric("bw")), "border_strong" if self.underMouse() else "border"
+        radius = max(0.0, THEME.metric("r_card") - width / 2.0)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(THEME.qcolor(border), width))
+        painter.setBrush(THEME.qcolor(fill))
+        painter.drawRoundedRect(QRectF(width / 2.0, width / 2.0, w - width, h - width), radius, radius)
+        painter.end()
+
+
+class SkinGrid(QWidget):
+    """Raster der Design-Karten: so viele Spalten, wie in die Breite passen; die Höhe folgt daraus."""
+
+    focus_moved = pyqtSignal(QWidget)   # Pfeiltasten haben den Fokus auf diese Karte gesetzt
+    MIN_CARD_WIDTH = 236
+    GAP = 14
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cards = []
+        self._filter = None
+        self._columns = 1
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(self.MIN_CARD_WIDTH)
+
+    def add_card(self, card):
+        card.setParent(self)
+        card.navigate.connect(self._on_card_navigate)
+        self.cards.append(card)
+
+    def _on_card_navigate(self, dx, dy):
+        self.move_focus(self.sender(), dx, dy)
+
+    def visible_cards(self):
+        return [card for card in self.cards if self._filter is None or self._filter(card)]
+
+    def set_filter(self, predicate):
+        """Zeigt nur Karten, für die predicate(card) wahr ist (None: alle)."""
+        self._filter = predicate
+        self.relayout()
+
+    def columns(self):
+        return self._columns
+
+    def columns_for(self, width):
+        return max(1, (width + self.GAP) // (self.MIN_CARD_WIDTH + self.GAP))
+
+    def _metrics(self, width):
+        columns = self.columns_for(width)
+        card_w = (width - (columns - 1) * self.GAP) // columns
+        return columns, card_w, SkinCard.height_for_width(card_w)
+
+    def height_for(self, width, count=None):
+        columns, _, card_h = self._metrics(width)
+        count = len(self.visible_cards()) if count is None else count
+        rows = (count + columns - 1) // columns
+        return max(1, rows * card_h + max(0, rows - 1) * self.GAP)
+
+    def relayout(self):
+        width = max(self.width(), self.MIN_CARD_WIDTH)
+        columns, card_w, card_h = self._metrics(width)
+        self._columns = columns
+        shown = self.visible_cards()
+        for card in self.cards:
+            if card not in shown:
+                card.hide()
+        previous = None
+        for i, card in enumerate(shown):
+            card.setGeometry((i % columns) * (card_w + self.GAP), (i // columns) * (card_h + self.GAP), card_w, card_h)
+            card.show()
+            # Tab-Reihenfolge = sichtbare Reihenfolge
+            if previous is not None:
+                QWidget.setTabOrder(previous, card)
+            previous = card
+        height = self.height_for(width, len(shown))
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.relayout()
+
+    def move_focus(self, card, dx, dy):
+        """Pfeiltasten: zur Nachbarkarte; am Rand bleibt der Fokus stehen."""
+        shown = self.visible_cards()
+        if card not in shown:
+            return None
+        index = shown.index(card)
+        column = index % self._columns
+        if dx and not 0 <= column + dx < self._columns:
+            return None
+        target = index + dx + dy * self._columns
+        if dy > 0 and target >= len(shown) and index // self._columns < (len(shown) - 1) // self._columns:
+            target = len(shown) - 1     # letzte, kürzere Zeile
+        if not 0 <= target < len(shown):
+            return None
+        shown[target].setFocus(Qt.FocusReason.TabFocusReason)
+        self.focus_moved.emit(shown[target])
+        return shown[target]
 
 
 # -----------------------------------------------------------------------------
@@ -4762,17 +9231,17 @@ def dialog_text(text, limit=DIALOG_TEXT_MAX):
     return result
 
 
+_MESSAGE_KINDS = {
+    QMessageBox.Icon.Information: "information",
+    QMessageBox.Icon.Warning: "warning",
+    QMessageBox.Icon.Question: "question",
+}
+
+
 def _build_message_box(icon, parent, title, text, buttons, default):
-    box = QMessageBox(parent)
-    box.setIcon(icon)
-    box.setWindowTitle(clean_text(title, 100))
-    # Reihenfolge ist wichtig: erst das Format festlegen, dann den Text setzen
-    box.setTextFormat(Qt.TextFormat.PlainText)
-    box.setText(dialog_text(text))
-    box.setStandardButtons(buttons)
-    if default != QMessageBox.StandardButton.NoButton:
-        box.setDefaultButton(default)
-    return box
+    """Die eine Stelle, an der Dialoge entstehen: gestaltet (Skin, deutsche Schaltflächen)
+    und zugleich entschärft (reiner Text, keine Steuerzeichen, begrenzte Länge)."""
+    return QMessageBox.build(_MESSAGE_KINDS.get(icon, "information"), parent, title, text, buttons, default)
 
 
 def _message_box(icon, parent, title, text, buttons=QMessageBox.StandardButton.Ok,
@@ -7004,81 +11473,86 @@ class TrackRowWidget(QWidget):
             return default
         return value if isinstance(value, str) else str(value)
 
-    def init_ui(self):
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 6, 12, 6)
-        layout.setSpacing(14)
+    def _icon_button(self, object_name, tooltip):
+        btn = YButton()
+        btn.setObjectName(object_name)
+        btn.setFixedSize(32, 32)
+        btn.setIconSize(QSize(14, 14))
+        btn.setToolTip(tooltip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        return btn
 
-        self.thumb_label = QLabel()
-        self.thumb_label.setFixedSize(58, 36)
-        self.thumb_label.setStyleSheet("background-color: #141720; border: 1px solid #1f232f; border-radius: 6px;")
-        self.thumb_label.setScaledContents(True)
+    def init_ui(self):
+        self.setObjectName("track_row")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setProperty("playing", bool(self.is_playing))
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 0, 10, 0)
+        layout.setSpacing(12)
+
+        self.thumb_label = CoverLabel(40, 40)
+        t_id = self.track.get("id")
+        self.thumb_label.set_seed(t_id if isinstance(t_id, str) and t_id else "yplayer")
         layout.addWidget(self.thumb_label)
 
         info_layout = QVBoxLayout()
-        info_layout.setSpacing(2)
+        info_layout.setSpacing(1)
+        info_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        title_color = "#38bdf8" if self.is_playing else "#f8fafc"
-        self.title_lbl = QLabel()
-        # Fremdtexte niemals als Rich-Text/HTML interpretieren
-        self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        # Fremdtexte niemals als Rich-Text/HTML interpretieren (ElidedLabel zeichnet reinen Text)
+        self.title_lbl = ElidedLabel()
+        self.title_lbl.setObjectName("row_title")
+        self.title_lbl.setProperty("playing", bool(self.is_playing))
         self.title_lbl.setText(self._text("title"))
-        self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {title_color};")
-        self.title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.title_lbl.setWordWrap(False)
 
-        self.artist_lbl = QLabel()
-        self.artist_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.artist_lbl = ElidedLabel()
+        self.artist_lbl.setObjectName("row_artist")
         self.artist_lbl.setText(self._text("uploader"))
-        self.artist_lbl.setStyleSheet("font-size: 11px; color: #8e99ac;")
 
         info_layout.addWidget(self.title_lbl)
         info_layout.addWidget(self.artist_lbl)
         layout.addLayout(info_layout, 1)
 
         dur_lbl = QLabel()
+        dur_lbl.setObjectName("row_duration")
         dur_lbl.setTextFormat(Qt.TextFormat.PlainText)
         dur_lbl.setText(self._text("duration", "--:--"))
-        dur_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-family: monospace;")
-        dur_lbl.setFixedWidth(52)
+        dur_lbl.setMinimumWidth(44)
         dur_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(dur_lbl)
 
-        self.play_btn = QPushButton()
-        self.play_btn.setObjectName("btn_row_play")
-        self.play_btn.setFixedSize(32, 32)
-        self.play_btn.setIcon(IconFactory.play("#f8fafc", 16))
-        self.play_btn.setIconSize(QSize(14, 14))
-        self.play_btn.setToolTip("Abspielen")
+        self.play_btn = self._icon_button("btn_row_play", "Abspielen")
         self.play_btn.clicked.connect(lambda: self.play_requested.emit(self.track))
         layout.addWidget(self.play_btn)
 
         if not self.is_queue:
-            self.queue_btn = QPushButton()
-            self.queue_btn.setObjectName("btn_row_icon")
-            self.queue_btn.setFixedSize(32, 32)
-            self.queue_btn.setIcon(IconFactory.plus("#8e99ac", 16))
-            self.queue_btn.setIconSize(QSize(14, 14))
-            self.queue_btn.setToolTip("Zur Warteschlange hinzufügen")
+            self.queue_btn = self._icon_button("btn_row_icon", "Zur Warteschlange hinzufügen")
             self.queue_btn.clicked.connect(lambda: self.queue_requested.emit(self.track))
             layout.addWidget(self.queue_btn)
 
-            self.fav_btn = QPushButton()
-            self.fav_btn.setObjectName("btn_row_icon")
-            self.fav_btn.setFixedSize(32, 32)
-            self.update_fav_icon(self.is_fav)
-            self.fav_btn.setToolTip("Favorit")
+            self.fav_btn = self._icon_button("btn_row_icon", "Favorit")
             self.fav_btn.clicked.connect(lambda: self.fav_requested.emit(self.track))
             layout.addWidget(self.fav_btn)
         else:
-            self.del_btn = QPushButton()
-            self.del_btn.setObjectName("btn_row_icon")
-            self.del_btn.setFixedSize(32, 32)
-            self.del_btn.setIcon(IconFactory.trash("#8e99ac", 16))
-            self.del_btn.setIconSize(QSize(14, 14))
-            self.del_btn.setToolTip("Aus Warteschlange entfernen")
+            self.del_btn = self._icon_button("btn_row_icon", "Aus Warteschlange entfernen")
             self.del_btn.clicked.connect(lambda: self.remove_requested.emit(self.track))
             layout.addWidget(self.del_btn)
+
+        self.refresh_icons()
+
+    def refresh_icons(self):
+        """Setzt alle Symbole der Zeile in den Farben des aktiven Skins."""
+        if self.is_playing:
+            self.play_btn.setIcon(IconFactory.equalizer("accent_text", 16))
+        else:
+            self.play_btn.setIcon(IconFactory.play("text", 16))
+        if hasattr(self, "queue_btn"):
+            self.queue_btn.setIcon(IconFactory.plus("icon", 16))
+        if hasattr(self, "del_btn"):
+            self.del_btn.setIcon(IconFactory.trash("icon", 16))
+        self.update_fav_icon(self.is_fav)
+        self.thumb_label.update()
 
     def update_fav_icon(self, is_fav):
         self.is_fav = is_fav
@@ -7086,11 +11560,10 @@ class TrackRowWidget(QWidget):
             # Warteschlangen-Zeilen besitzen keinen Favoriten-Button
             return
         if self.is_fav:
-            self.fav_btn.setIcon(IconFactory.heart(filled=True, color="#38bdf8", size=16))
-            self.fav_btn.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);")
+            self.fav_btn.setIcon(IconFactory.heart(filled=True, color="accent_text", size=16))
         else:
-            self.fav_btn.setIcon(IconFactory.heart(filled=False, color="#8e99ac", size=16))
-            self.fav_btn.setStyleSheet("")
+            self.fav_btn.setIcon(IconFactory.heart(filled=False, color="icon", size=16))
+        set_state(self.fav_btn, "active", bool(self.is_fav))
 
     def set_thumbnail(self, pixmap):
         if pixmap is None or pixmap.isNull():
@@ -7146,6 +11619,8 @@ class YPlayerWindow(QMainWindow):
 
         # Einstellungen (Dateien können beschädigt/manipuliert sein -> validieren)
         self.settings = self._sanitize_settings(load_json(SETTINGS_FILE, None))
+        # Skin vor dem Aufbau der Oberfläche aktivieren: Symbole und Grafiken lesen ihre Farben daraus
+        THEME.set(self.settings["skin"])
         self.google_account_info = self._sanitize_google_account(load_json(GOOGLE_ACCOUNT_FILE, None))
 
         # Google / YTMusic Instanz (Auto-Login standardmäßig AUS)
@@ -7253,7 +11728,7 @@ class YPlayerWindow(QMainWindow):
         """Stellt sicher, dass die Einstellungen ein Dict mit gültigen Typen sind."""
         defaults = {"discord_rpc": True, "google_auto_login": False}
         if not isinstance(data, dict):
-            return dict(defaults)
+            return dict(defaults, skin=DEFAULT_SKIN)
         settings = dict(data)
         for key, default in defaults.items():
             if not isinstance(settings.get(key), bool):
@@ -7264,9 +11739,143 @@ class YPlayerWindow(QMainWindow):
                 settings[key] = sanitize_google_browser(settings[key])
         if "google_browser_profile" in settings:
             settings["google_browser_profile"] = sanitize_google_browser_profile(settings["google_browser_profile"])
+        # Unbekannter oder falsch typisierter Skin -> Standard
+        settings["skin"] = sanitize_skin_id(settings.get("skin"))
         return settings
 
+    # -------------------------------------------------------------------------
+    # Bausteine für den Aufbau der Oberfläche
+    # -------------------------------------------------------------------------
+    def _themed(self, apply):
+        """Merkt sich eine Funktion, die skinabhängige Symbole/Grafiken setzt, und
+        führt sie sofort aus. refresh_icons() ruft alle erneut auf."""
+        self._icon_jobs.append(apply)
+        apply()
+
+    def _eyebrow(self, text):
+        lbl = ElidedLabel(text, tracking="eyebrow_tracking")
+        lbl.setObjectName("section_eyebrow")
+        return lbl
+
+    def _button(self, text, object_name, on_click, height=34, icon=None):
+        btn = YButton(text)
+        btn.setObjectName(object_name)
+        btn.setFixedHeight(height)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(on_click)
+        if icon is not None:
+            btn.setIconSize(QSize(14, 14))
+            self._themed(lambda: btn.setIcon(icon()))
+        return btn
+
+    def _page_title(self, text):
+        lbl = ElidedLabel(text, tracking="heading_tracking")
+        lbl.setObjectName("page_title")
+        return lbl
+
+    def _track_list(self, empty_icon, empty_title, empty_hint, on_double_click=None, on_click=None):
+        lw = TrackListWidget()
+        lw.set_empty_state(empty_icon, empty_title, empty_hint)
+        self._empty_states[lw] = (empty_icon, empty_title, empty_hint)
+        if on_double_click is not None:
+            lw.itemDoubleClicked.connect(on_double_click)
+        if on_click is not None:
+            lw.itemClicked.connect(on_click)
+        return lw
+
+    def _set_list_message(self, list_widget, title=None, hint=""):
+        """Leerzustand einer Liste: eigene Meldung (Laden, Fehler) oder - ohne Titel - der Standardtext."""
+        icon, default_title, default_hint = self._empty_states.get(list_widget, ("note", "", ""))
+        if title is None:
+            list_widget.set_empty_state(icon, default_title, default_hint)
+        else:
+            list_widget.set_empty_state(icon, title, hint)
+
+    def _list_page(self, title_label, list_widget, buttons=(), back_page=None):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(32, 24, 32, 12)
+        layout.setSpacing(14)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        if back_page is not None:
+            btn_back = self._button(" Zurück", "btn_secondary", lambda: self.switch_view(back_page),
+                                    icon=lambda: IconFactory.arrow_left("text", 16))
+            header.addWidget(btn_back)
+        header.addWidget(title_label, 1)
+        for btn in buttons:
+            header.addWidget(btn)
+        layout.addLayout(header)
+        layout.addWidget(list_widget, 1)
+        self._title_lists[title_label] = list_widget
+        return page
+
+    def _nav_button(self, text, icon_maker, on_click):
+        btn = YButton(text)
+        btn.setObjectName("nav_button")
+        btn.setIconSize(QSize(18, 18))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(on_click)
+        self._nav_icon_makers[btn] = icon_maker
+        return btn
+
+    def _account_section(self, object_name, status_name, toggle_name, toggle_tip, on_toggle, on_auth):
+        """Eine Konto-Zeile der Seitenleiste: Avatar, Name, Schalter, Status, Aktion."""
+        card = QFrame()
+        card.setObjectName(object_name)
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        avatar = QLabel()
+        avatar.setObjectName("avatar")
+        avatar.setFixedSize(32, 32)
+        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(avatar)
+
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        username = ElidedLabel()
+        username.setObjectName("account_name")
+        handle = ElidedLabel()
+        handle.setObjectName("account_handle")
+        names.addWidget(username)
+        names.addWidget(handle)
+        top.addLayout(names, 1)
+
+        toggle = YButton()
+        toggle.setObjectName(toggle_name)
+        toggle.setFixedSize(38, 22)
+        toggle.setToolTip(toggle_tip)
+        toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        toggle.clicked.connect(on_toggle)
+        top.addWidget(toggle)
+        outer.addLayout(top)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        status = ElidedLabel(tracking=0.6, shrink=1)
+        status.setObjectName(status_name)
+        bottom.addWidget(status, 1)
+        auth = YButton()
+        auth.setObjectName("btn_account_action")
+        auth.setFixedHeight(24)
+        auth.setCursor(Qt.CursorShape.PointingHandCursor)
+        auth.clicked.connect(on_auth)
+        bottom.addWidget(auth)
+        outer.addLayout(bottom)
+        return card, avatar, username, handle, toggle, status, auth
+
     def init_ui(self):
+        self._icon_jobs = []            # Funktionen, die skinabhängige Symbole setzen
+        self._nav_icon_makers = {}      # Navigations-Button -> Symbol-Funktion(Farbe)
+        self._empty_states = {}         # Liste -> Standard-Leerzustand
+        self._title_lists = {}          # Titel-Label -> zugehörige Liste
+
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
@@ -7277,199 +11886,67 @@ class YPlayerWindow(QMainWindow):
         split_layout.setSpacing(0)
 
         # =====================================================================
-        # 1. Sidebar (Minimalistisches Studio-Design)
+        # 1. Seitenleiste: Marke, Navigation, Konten
         # =====================================================================
-        sidebar = QFrame()
+        sidebar = SidebarFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(240)
         sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(18, 22, 18, 18)
-        sb_layout.setSpacing(8)
+        sb_layout.setContentsMargins(12, 14, 12, 12)
+        sb_layout.setSpacing(2)
 
         logo_box = QHBoxLayout()
-        logo_box.setSpacing(6)
-        brand_lbl = QLabel("YPLAYER")
+        logo_box.setContentsMargins(8, 0, 0, 0)
+        logo_box.setSpacing(10)
+        logo_lbl = QLabel()
+        logo_lbl.setFixedSize(30, 30)
+        self._themed(lambda: logo_lbl.setPixmap(ArtFactory.logo(30)))
+        brand_lbl = QLabel("YPlayer")
         brand_lbl.setObjectName("brand_label")
-        dot_lbl = QLabel("●")
-        dot_lbl.setStyleSheet("color: #38bdf8; font-size: 14px;")
+        logo_box.addWidget(logo_lbl)
         logo_box.addWidget(brand_lbl)
-        logo_box.addWidget(dot_lbl)
         logo_box.addStretch()
         sb_layout.addLayout(logo_box)
-        sb_layout.addSpacing(10)
 
-        # Google Account & Status-Karte
-        self.google_card = QFrame()
-        self.google_card.setObjectName("google_card")
-        gc_layout = QVBoxLayout(self.google_card)
-        gc_layout.setContentsMargins(12, 10, 12, 10)
-        gc_layout.setSpacing(6)
+        # Abstände, die in niedrigen Fenstern schrumpfen (siehe _update_density)
+        def gap(height):
+            item = QSpacerItem(0, height, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            sb_layout.addItem(item)
+            return item
 
-        gc_top = QHBoxLayout()
-        gc_top.setSpacing(8)
+        self._sidebar_layout = sb_layout
+        self._sidebar_gaps = [gap(14)]
 
-        self.google_avatar_lbl = QLabel()
-        self.google_avatar_lbl.setFixedSize(32, 32)
-        self.google_avatar_lbl.setStyleSheet("background-color: #1a1e2b; border: 1px solid #282e40; border-radius: 16px;")
-        self.google_avatar_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        gc_top.addWidget(self.google_avatar_lbl)
-
-        gc_names = QVBoxLayout()
-        gc_names.setSpacing(1)
-
-        self.lbl_google_username = QLabel("GOOGLE KONTO")
-        self.lbl_google_username.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_google_username.setStyleSheet("font-size: 11px; font-weight: 700; color: #f8fafc;")
-
-        self.lbl_google_handle = QLabel("Nicht angemeldet")
-        self.lbl_google_handle.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_google_handle.setStyleSheet("font-size: 10px; color: #8e99ac;")
-
-        gc_names.addWidget(self.lbl_google_username)
-        gc_names.addWidget(self.lbl_google_handle)
-        gc_top.addLayout(gc_names, 1)
-
-        self.btn_google_autologin = QPushButton("AUS")
-        self.btn_google_autologin.setObjectName("btn_google_autologin")
-        self.btn_google_autologin.setFixedSize(36, 22)
-        self.btn_google_autologin.setToolTip("Automatische Anmeldung beim Programmstart ein-/ausschalten")
-        self.btn_google_autologin.clicked.connect(self.toggle_google_auto_login)
-        gc_top.addWidget(self.btn_google_autologin)
-
-        gc_layout.addLayout(gc_top)
-
-        self.lbl_google_status = QLabel("GOOGLE: NICHT ANGEMELDET")
-        self.lbl_google_status.setObjectName("status_indicator")
-        self.lbl_google_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
-        gc_layout.addWidget(self.lbl_google_status)
-
-        self.btn_google_auth = QPushButton("MIT GOOGLE ANMELDEN")
-        self.btn_google_auth.setObjectName("btn_account_action")
-        self.btn_google_auth.clicked.connect(self.handle_google_auth)
-        gc_layout.addWidget(self.btn_google_auth)
-
-        sb_layout.addWidget(self.google_card)
-
-        # Discord Account & Rich Presence Status-Karte
-        self.discord_card = QFrame()
-        self.discord_card.setObjectName("discord_card")
-        dc_layout = QVBoxLayout(self.discord_card)
-        dc_layout.setContentsMargins(12, 10, 12, 10)
-        dc_layout.setSpacing(6)
-
-        dc_top = QHBoxLayout()
-        dc_top.setSpacing(8)
-
-        self.discord_avatar_lbl = QLabel()
-        self.discord_avatar_lbl.setFixedSize(32, 32)
-        self.discord_avatar_lbl.setStyleSheet("background-color: #1a1e2b; border: 1px solid #282e40; border-radius: 16px;")
-        self.discord_avatar_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        dc_top.addWidget(self.discord_avatar_lbl)
-
-        dc_names = QVBoxLayout()
-        dc_names.setSpacing(1)
-
-        self.lbl_discord_username = QLabel("DISCORD KONTO")
-        self.lbl_discord_username.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_discord_username.setStyleSheet("font-size: 11px; font-weight: 700; color: #f8fafc;")
-
-        self.lbl_discord_handle = QLabel("Nicht angemeldet")
-        self.lbl_discord_handle.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_discord_handle.setStyleSheet("font-size: 10px; color: #8e99ac;")
-
-        dc_names.addWidget(self.lbl_discord_username)
-        dc_names.addWidget(self.lbl_discord_handle)
-        dc_top.addLayout(dc_names, 1)
-
-        self.btn_discord_toggle = QPushButton("AN")
-        self.btn_discord_toggle.setObjectName("btn_discord_toggle")
-        self.btn_discord_toggle.setFixedSize(34, 22)
-        self.btn_discord_toggle.setToolTip("Rich Presence aktivieren / stummschalten")
-        self.btn_discord_toggle.clicked.connect(self.toggle_discord_rpc)
-        dc_top.addWidget(self.btn_discord_toggle)
-
-        dc_layout.addLayout(dc_top)
-
-        self.lbl_discord_status = QLabel("DISCORD: BEREIT")
-        self.lbl_discord_status.setObjectName("discord_status_indicator")
-        self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #8e99ac; letter-spacing: 0.5px;")
-        dc_layout.addWidget(self.lbl_discord_status)
-
-        self.btn_discord_auth = QPushButton("MIT DISCORD ANMELDEN")
-        self.btn_discord_auth.setObjectName("btn_account_action")
-        self.btn_discord_auth.clicked.connect(self.handle_discord_auth_click)
-        dc_layout.addWidget(self.btn_discord_auth)
-
-        sb_layout.addWidget(self.discord_card)
-
-        sb_layout.addSpacing(14)
-
-        # Navigation
-        lbl_nav = QLabel("M E D I A T H E K")
-        lbl_nav.setObjectName("section_eyebrow")
+        lbl_nav = self._eyebrow("MEDIATHEK")
+        lbl_nav.setContentsMargins(10, 0, 0, 4)
         sb_layout.addWidget(lbl_nav)
 
-        self.btn_nav_home = QPushButton("  Home")
-        self.btn_nav_home.setIcon(IconFactory.home("#38bdf8", 18))
-        self.btn_nav_home.setIconSize(QSize(18, 18))
-        self.btn_nav_home.setObjectName("nav_button")
-        self.btn_nav_home.clicked.connect(lambda: self.switch_view(PAGE_HOME))
-        sb_layout.addWidget(self.btn_nav_home)
+        self.btn_nav_home = self._nav_button(
+            "  Home", lambda c: IconFactory.home(c, 18), lambda: self.switch_view(PAGE_HOME))
+        self.btn_nav_search = self._nav_button(
+            "  Suche && Entdecken", lambda c: IconFactory.search(c, 18), lambda: self.switch_view(PAGE_SEARCH))
+        self.btn_nav_playlists = self._nav_button(
+            "  Meine Playlists", lambda c: IconFactory.playlist(c, 18), self.open_playlists_view)
+        self.btn_nav_albums = self._nav_button(
+            "  Meine Alben", lambda c: IconFactory.disc(c, 18), self.open_albums_view)
+        self.btn_nav_liked = self._nav_button(
+            "  Lieblingslieder", lambda c: IconFactory.heart(filled=True, color=c, size=18), self.open_liked_songs_view)
+        for btn in (self.btn_nav_home, self.btn_nav_search, self.btn_nav_playlists, self.btn_nav_albums, self.btn_nav_liked):
+            sb_layout.addWidget(btn)
 
-        self.btn_nav_search = QPushButton("  Suche && Entdecken")
-        self.btn_nav_search.setIcon(IconFactory.search("#8e99ac", 18))
-        self.btn_nav_search.setIconSize(QSize(18, 18))
-        self.btn_nav_search.setObjectName("nav_button")
-        self.btn_nav_search.clicked.connect(lambda: self.switch_view(PAGE_SEARCH))
-        sb_layout.addWidget(self.btn_nav_search)
-
-        self.btn_nav_playlists = QPushButton("  Meine Playlists")
-        self.btn_nav_playlists.setIcon(IconFactory.playlist("#8e99ac", 18))
-        self.btn_nav_playlists.setIconSize(QSize(18, 18))
-        self.btn_nav_playlists.setObjectName("nav_button")
-        self.btn_nav_playlists.clicked.connect(self.open_playlists_view)
-        sb_layout.addWidget(self.btn_nav_playlists)
-
-        self.btn_nav_albums = QPushButton("  Meine Alben")
-        self.btn_nav_albums.setIcon(IconFactory.disc("#8e99ac", 18))
-        self.btn_nav_albums.setIconSize(QSize(18, 18))
-        self.btn_nav_albums.setObjectName("nav_button")
-        self.btn_nav_albums.clicked.connect(self.open_albums_view)
-        sb_layout.addWidget(self.btn_nav_albums)
-
-        self.btn_nav_liked = QPushButton("  Lieblingslieder")
-        self.btn_nav_liked.setIcon(IconFactory.heart(filled=True, color="#38bdf8", size=18))
-        self.btn_nav_liked.setIconSize(QSize(18, 18))
-        self.btn_nav_liked.setObjectName("nav_button")
-        self.btn_nav_liked.clicked.connect(self.open_liked_songs_view)
-        sb_layout.addWidget(self.btn_nav_liked)
-
-        sb_layout.addSpacing(14)
-
-        lbl_local = QLabel("L O K A L")
-        lbl_local.setObjectName("section_eyebrow")
+        self._sidebar_gaps.append(gap(10))
+        lbl_local = self._eyebrow("LOKAL")
+        lbl_local.setContentsMargins(10, 0, 0, 4)
         sb_layout.addWidget(lbl_local)
 
-        self.btn_nav_queue = QPushButton(f"  Warteschlange ({len(self.queue)})")
-        self.btn_nav_queue.setIcon(IconFactory.queue("#8e99ac", 18))
-        self.btn_nav_queue.setIconSize(QSize(18, 18))
-        self.btn_nav_queue.setObjectName("nav_button")
-        self.btn_nav_queue.clicked.connect(lambda: self.switch_view(PAGE_QUEUE))
-        sb_layout.addWidget(self.btn_nav_queue)
-
-        self.btn_nav_favs = QPushButton(f"  Favoriten ({len(self.favorites)})")
-        self.btn_nav_favs.setIcon(IconFactory.heart(filled=False, color="#8e99ac", size=18))
-        self.btn_nav_favs.setIconSize(QSize(18, 18))
-        self.btn_nav_favs.setObjectName("nav_button")
-        self.btn_nav_favs.clicked.connect(lambda: self.switch_view(PAGE_FAVORITES))
-        sb_layout.addWidget(self.btn_nav_favs)
-
-        self.btn_nav_hist = QPushButton("  Verlauf")
-        self.btn_nav_hist.setIcon(IconFactory.history("#8e99ac", 18))
-        self.btn_nav_hist.setIconSize(QSize(18, 18))
-        self.btn_nav_hist.setObjectName("nav_button")
-        self.btn_nav_hist.clicked.connect(lambda: self.switch_view(PAGE_HISTORY))
-        sb_layout.addWidget(self.btn_nav_hist)
+        self.btn_nav_queue = self._nav_button(
+            f"  Warteschlange ({len(self.queue)})", lambda c: IconFactory.queue(c, 18), lambda: self.switch_view(PAGE_QUEUE))
+        self.btn_nav_favs = self._nav_button(
+            f"  Favoriten ({len(self.favorites)})", lambda c: IconFactory.heart(filled=False, color=c, size=18),
+            lambda: self.switch_view(PAGE_FAVORITES))
+        self.btn_nav_hist = self._nav_button(
+            "  Verlauf", lambda c: IconFactory.history(c, 18), lambda: self.switch_view(PAGE_HISTORY))
+        for btn in (self.btn_nav_queue, self.btn_nav_favs, self.btn_nav_hist):
+            sb_layout.addWidget(btn)
 
         self.nav_buttons = {
             PAGE_HOME: self.btn_nav_home,
@@ -7484,26 +11961,46 @@ class YPlayerWindow(QMainWindow):
 
         sb_layout.addStretch()
 
-        lbl_quick = QLabel("E N T D E C K E N")
-        lbl_quick.setObjectName("section_eyebrow")
-        sb_layout.addWidget(lbl_quick)
+        # Design-Auswahl: eigener Eintrag über den Konten
+        self.btn_nav_design = self._nav_button(
+            "  Design", lambda c: IconFactory.palette(c, 18), self.open_design_view)
+        self.btn_nav_design.setToolTip("Design wählen (D)")
+        self.nav_buttons[PAGE_DESIGN] = self.btn_nav_design
+        sb_layout.addWidget(self.btn_nav_design)
+        self._sidebar_gaps.append(gap(8))
 
-        genres = [
-            ("Charts", "Top Charts 2026"),
-            ("Lofi Beats", "Lofi Hip Hop chill beats"),
-            ("Rock Classics", "Rock Classics"),
-            ("Synthwave", "Synthwave Retrowave"),
-            ("Gaming EDM", "Gaming Music EDM")
-        ]
-        for name, query in genres:
-            chip = QPushButton(name)
-            chip.setObjectName("btn_genre")
-            chip.clicked.connect(lambda checked, q=query: self.trigger_quick_search(q))
-            sb_layout.addWidget(chip)
+        # Konten: Google (YouTube Music) und Discord (Rich Presence) in einer Karte
+        account_panel = QFrame()
+        account_panel.setObjectName("account_panel")
+        ap_layout = QVBoxLayout(account_panel)
+        ap_layout.setContentsMargins(10, 9, 10, 9)
+        ap_layout.setSpacing(7)
+        self._account_layout = ap_layout
+
+        (self.google_card, self.google_avatar_lbl, self.lbl_google_username, self.lbl_google_handle,
+         self.btn_google_autologin, self.lbl_google_status, self.btn_google_auth) = self._account_section(
+            "google_card", "google_status", "btn_google_autologin",
+            "Automatische Anmeldung beim Programmstart ein-/ausschalten",
+            self.toggle_google_auto_login, self.handle_google_auth)
+        ap_layout.addWidget(self.google_card)
+
+        divider = QFrame()
+        divider.setObjectName("account_divider")
+        divider.setFixedHeight(1)
+        ap_layout.addWidget(divider)
+
+        (self.discord_card, self.discord_avatar_lbl, self.lbl_discord_username, self.lbl_discord_handle,
+         self.btn_discord_toggle, self.lbl_discord_status, self.btn_discord_auth) = self._account_section(
+            "discord_card", "discord_status", "btn_discord_toggle",
+            "Rich Presence aktivieren / stummschalten",
+            self.toggle_discord_rpc, self.handle_discord_auth_click)
+        ap_layout.addWidget(self.discord_card)
+
+        sb_layout.addWidget(account_panel)
 
         sidebar_scroll = QScrollArea()
         sidebar_scroll.setObjectName("sidebar_scroll")
-        sidebar_scroll.setFixedWidth(240)
+        sidebar_scroll.setFixedWidth(248)
         sidebar_scroll.setWidgetResizable(True)
         sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sidebar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -7513,373 +12010,231 @@ class YPlayerWindow(QMainWindow):
         split_layout.addWidget(sidebar_scroll)
 
         # =====================================================================
-        # 2. Main Content Stack
+        # 2. Inhaltsbereich (Seitenstapel)
         # =====================================================================
         self.content_stack = QStackedWidget()
         self.content_stack.setObjectName("content_area")
 
-        # Page 0: HOME-Bildschirm (Statischer robuster Aufbau)
+        # Page 0: HOME-Bildschirm
         self.setup_home_view()
         self.content_stack.addWidget(self.view_home)
 
         # Page 1: Suche & Entdecken
-        view_search = QWidget()
-        vs_layout = QVBoxLayout(view_search)
-        vs_layout.setContentsMargins(32, 24, 32, 20)
-        vs_layout.setSpacing(16)
+        self.lbl_search_header = self._page_title("SUCHERGEBNISSE")
+        self.list_search = self._track_list(
+            "search", "Finde deine Musik",
+            "Gib oben einen Titel, Interpreten, ein Album oder eine YouTube-URL ein und drücke Enter.",
+            on_double_click=self.on_search_item_double_clicked)
+        btn_play_all = self._button("Alle abspielen", "btn_secondary", self.play_all_search_results)
+        view_search = self._list_page(self.lbl_search_header, self.list_search, [btn_play_all])
+        vs_layout = view_search.layout()
 
         search_bar = QHBoxLayout()
         search_bar.setSpacing(10)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Titel, Interpret, Album oder YouTube-URL suchen...")
+        self.search_input.setPlaceholderText("Titel, Interpret, Album oder YouTube-URL suchen …")
         self.search_input.setObjectName("search_input")
+        self.search_input.setFixedHeight(42)
         self.search_input.returnPressed.connect(self.start_search)
-        search_bar.addWidget(self.search_input)
+        self._search_icon_action = self.search_input.addAction(
+            IconFactory.search("icon_muted", 18), QLineEdit.ActionPosition.LeadingPosition)
+        self._themed(lambda: self._search_icon_action.setIcon(IconFactory.search("icon_muted", 18)))
+        search_bar.addWidget(self.search_input, 1)
 
-        btn_search = QPushButton("Suchen")
-        btn_search.setObjectName("btn_primary")
-        btn_search.setFixedWidth(90)
-        btn_search.clicked.connect(self.start_search)
+        btn_search = self._button("Suchen", "btn_primary", self.start_search, height=42)
+        btn_search.setMinimumWidth(96)
         search_bar.addWidget(btn_search)
-        vs_layout.addLayout(search_bar)
+        vs_layout.insertLayout(0, search_bar)
 
-        s_header = QHBoxLayout()
-        self.lbl_search_header = QLabel("SUCHERGEBNISSE")
-        self.lbl_search_header.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_search_header.setObjectName("section_title")
-        s_header.addWidget(self.lbl_search_header)
-        s_header.addStretch()
-
-        btn_play_all = QPushButton("Alle abspielen")
-        btn_play_all.setObjectName("btn_secondary")
-        btn_play_all.clicked.connect(self.play_all_search_results)
-        s_header.addWidget(btn_play_all)
-        vs_layout.addLayout(s_header)
-
-        self.list_search = QListWidget()
-        self.list_search.setObjectName("track_list")
-        self.list_search.itemDoubleClicked.connect(self.on_search_item_double_clicked)
-        vs_layout.addWidget(self.list_search)
+        # Schnellsuche nach Genres
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(8)
+        genres = [
+            ("Charts", "Top Charts 2026"),
+            ("Lofi Beats", "Lofi Hip Hop chill beats"),
+            ("Rock Classics", "Rock Classics"),
+            ("Synthwave", "Synthwave Retrowave"),
+            ("Gaming EDM", "Gaming Music EDM")
+        ]
+        for name, query in genres:
+            chip = self._button(name, "btn_genre", lambda checked=False, q=query: self.trigger_quick_search(q), height=28)
+            chip_row.addWidget(chip)
+        chip_row.addStretch()
+        vs_layout.insertLayout(1, chip_row)
+        vs_layout.insertSpacing(2, 6)
         self.content_stack.addWidget(view_search)
 
         # Page 2: Google Playlists Übersicht
-        view_playlists = QWidget()
-        vp_layout = QVBoxLayout(view_playlists)
-        vp_layout.setContentsMargins(32, 24, 32, 20)
-        vp_layout.setSpacing(16)
-
-        p_header = QHBoxLayout()
-        self.lbl_playlists_title = QLabel("MEINE GOOGLE PLAYLISTS")
-        self.lbl_playlists_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_playlists_title.setObjectName("section_title")
-        p_header.addWidget(self.lbl_playlists_title)
-        p_header.addStretch()
-
-        btn_refresh_p = QPushButton("Aktualisieren")
-        btn_refresh_p.setObjectName("btn_secondary")
-        btn_refresh_p.clicked.connect(self.open_playlists_view)
-        p_header.addWidget(btn_refresh_p)
-        vp_layout.addLayout(p_header)
-
-        self.list_playlists = QListWidget()
-        self.list_playlists.setObjectName("track_list")
-        self.list_playlists.itemClicked.connect(self.on_playlist_item_clicked)
-        vp_layout.addWidget(self.list_playlists)
-        self.content_stack.addWidget(view_playlists)
+        self.lbl_playlists_title = self._page_title("MEINE GOOGLE PLAYLISTS")
+        self.list_playlists = self._track_list(
+            "playlist", "Keine Playlists",
+            "In deiner YouTube-Music-Mediathek wurden keine Playlists gefunden.",
+            on_click=self.on_playlist_item_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_playlists_title, self.list_playlists,
+            [self._button("Aktualisieren", "btn_secondary", self.open_playlists_view)]))
 
         # Page 3: Playlist Detail
-        view_pdetail = QWidget()
-        vpd_layout = QVBoxLayout(view_pdetail)
-        vpd_layout.setContentsMargins(32, 24, 32, 20)
-        vpd_layout.setSpacing(16)
-
-        pd_header = QHBoxLayout()
-        btn_back_p = QPushButton(" Zurück")
-        btn_back_p.setObjectName("btn_secondary")
-        btn_back_p.setIcon(IconFactory.arrow_left("#94a3b8", 16))
-        btn_back_p.setIconSize(QSize(14, 14))
-        btn_back_p.clicked.connect(lambda: self.switch_view(PAGE_PLAYLISTS))
-        pd_header.addWidget(btn_back_p)
-
-        self.lbl_pdetail_title = QLabel("PLAYLIST INHALT")
-        self.lbl_pdetail_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_pdetail_title.setObjectName("section_title")
-        pd_header.addWidget(self.lbl_pdetail_title)
-        pd_header.addStretch()
-
-        btn_play_all_p = QPushButton("Alle abspielen")
-        btn_play_all_p.setObjectName("btn_primary")
-        btn_play_all_p.clicked.connect(self.play_all_playlist_tracks)
-        pd_header.addWidget(btn_play_all_p)
-        vpd_layout.addLayout(pd_header)
-
-        self.list_pdetail = QListWidget()
-        self.list_pdetail.setObjectName("track_list")
-        self.list_pdetail.itemDoubleClicked.connect(self.on_pdetail_item_double_clicked)
-        vpd_layout.addWidget(self.list_pdetail)
-        self.content_stack.addWidget(view_pdetail)
+        self.lbl_pdetail_title = self._page_title("PLAYLIST INHALT")
+        self.list_pdetail = self._track_list(
+            "note", "Keine Titel", "Diese Playlist enthält keine abspielbaren Titel.",
+            on_double_click=self.on_pdetail_item_double_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_pdetail_title, self.list_pdetail,
+            [self._button("Alle abspielen", "btn_primary", self.play_all_playlist_tracks)], back_page=PAGE_PLAYLISTS))
 
         # Page 4: Google Alben Übersicht
-        view_albums = QWidget()
-        va_layout = QVBoxLayout(view_albums)
-        va_layout.setContentsMargins(32, 24, 32, 20)
-        va_layout.setSpacing(16)
-
-        a_header = QHBoxLayout()
-        self.lbl_albums_title = QLabel("MEINE GOOGLE ALBEN")
-        self.lbl_albums_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_albums_title.setObjectName("section_title")
-        a_header.addWidget(self.lbl_albums_title)
-        a_header.addStretch()
-
-        btn_refresh_a = QPushButton("Aktualisieren")
-        btn_refresh_a.setObjectName("btn_secondary")
-        btn_refresh_a.clicked.connect(self.open_albums_view)
-        a_header.addWidget(btn_refresh_a)
-        va_layout.addLayout(a_header)
-
-        self.list_albums = QListWidget()
-        self.list_albums.setObjectName("track_list")
-        self.list_albums.itemClicked.connect(self.on_album_item_clicked)
-        va_layout.addWidget(self.list_albums)
-        self.content_stack.addWidget(view_albums)
+        self.lbl_albums_title = self._page_title("MEINE GOOGLE ALBEN")
+        self.list_albums = self._track_list(
+            "disc", "Keine Alben", "Gespeicherte Alben aus YouTube Music erscheinen hier.",
+            on_click=self.on_album_item_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_albums_title, self.list_albums,
+            [self._button("Aktualisieren", "btn_secondary", self.open_albums_view)]))
 
         # Page 5: Album Detail
-        view_adetail = QWidget()
-        vad_layout = QVBoxLayout(view_adetail)
-        vad_layout.setContentsMargins(32, 24, 32, 20)
-        vad_layout.setSpacing(16)
-
-        ad_header = QHBoxLayout()
-        btn_back_a = QPushButton(" Zurück")
-        btn_back_a.setObjectName("btn_secondary")
-        btn_back_a.setIcon(IconFactory.arrow_left("#94a3b8", 16))
-        btn_back_a.setIconSize(QSize(14, 14))
-        btn_back_a.clicked.connect(lambda: self.switch_view(PAGE_ALBUMS))
-        ad_header.addWidget(btn_back_a)
-
-        self.lbl_adetail_title = QLabel("ALBUM TITEL")
-        self.lbl_adetail_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_adetail_title.setObjectName("section_title")
-        ad_header.addWidget(self.lbl_adetail_title)
-        ad_header.addStretch()
-
-        btn_play_all_a = QPushButton("Alle abspielen")
-        btn_play_all_a.setObjectName("btn_primary")
-        btn_play_all_a.clicked.connect(self.play_all_album_tracks)
-        ad_header.addWidget(btn_play_all_a)
-        vad_layout.addLayout(ad_header)
-
-        self.list_adetail = QListWidget()
-        self.list_adetail.setObjectName("track_list")
-        self.list_adetail.itemDoubleClicked.connect(self.on_adetail_item_double_clicked)
-        vad_layout.addWidget(self.list_adetail)
-        self.content_stack.addWidget(view_adetail)
+        self.lbl_adetail_title = self._page_title("ALBUM TITEL")
+        self.list_adetail = self._track_list(
+            "note", "Keine Titel", "Dieses Album enthält keine abspielbaren Titel.",
+            on_double_click=self.on_adetail_item_double_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_adetail_title, self.list_adetail,
+            [self._button("Alle abspielen", "btn_primary", self.play_all_album_tracks)], back_page=PAGE_ALBUMS))
 
         # Page 6: Lieblingslieder
-        view_liked = QWidget()
-        vl_layout = QVBoxLayout(view_liked)
-        vl_layout.setContentsMargins(32, 24, 32, 20)
-        vl_layout.setSpacing(16)
-
-        l_header = QHBoxLayout()
-        self.lbl_liked_title = QLabel("LIEBLINGSLIEDER")
-        self.lbl_liked_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_liked_title.setObjectName("section_title")
-        l_header.addWidget(self.lbl_liked_title)
-        l_header.addStretch()
-
-        btn_play_all_l = QPushButton("Alle abspielen")
-        btn_play_all_l.setObjectName("btn_primary")
-        btn_play_all_l.clicked.connect(self.play_all_liked_tracks)
-        l_header.addWidget(btn_play_all_l)
-        vl_layout.addLayout(l_header)
-
-        self.list_liked = QListWidget()
-        self.list_liked.setObjectName("track_list")
-        self.list_liked.itemDoubleClicked.connect(self.on_liked_item_double_clicked)
-        vl_layout.addWidget(self.list_liked)
-        self.content_stack.addWidget(view_liked)
+        self.lbl_liked_title = self._page_title("LIEBLINGSLIEDER")
+        self.list_liked = self._track_list(
+            "heart", "Keine Lieblingslieder",
+            "Titel, die du in YouTube Music mit „Mag ich“ markierst, erscheinen hier.",
+            on_double_click=self.on_liked_item_double_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_liked_title, self.list_liked,
+            [self._button("Alle abspielen", "btn_primary", self.play_all_liked_tracks)]))
 
         # Page 7: Warteschlange
-        view_queue = QWidget()
-        vq_layout = QVBoxLayout(view_queue)
-        vq_layout.setContentsMargins(32, 24, 32, 20)
-        vq_layout.setSpacing(16)
-
-        q_header = QHBoxLayout()
-        self.lbl_queue_title = QLabel("WARTESCHLANGE")
-        self.lbl_queue_title.setObjectName("section_title")
-        q_header.addWidget(self.lbl_queue_title)
-        q_header.addStretch()
-
-        btn_clear_q = QPushButton("Leeren")
-        btn_clear_q.setObjectName("btn_secondary")
-        btn_clear_q.clicked.connect(self.clear_queue)
-        q_header.addWidget(btn_clear_q)
-        vq_layout.addLayout(q_header)
-
-        self.list_queue = QListWidget()
-        self.list_queue.setObjectName("track_list")
-        self.list_queue.itemDoubleClicked.connect(self.on_queue_item_double_clicked)
-        vq_layout.addWidget(self.list_queue)
-        self.content_stack.addWidget(view_queue)
+        self.lbl_queue_title = self._page_title("WARTESCHLANGE")
+        self.list_queue = self._track_list(
+            "queue", "Die Warteschlange ist leer",
+            "Füge Titel über das Plus-Symbol hinzu oder starte eine Liste mit „Alle abspielen“.",
+            on_double_click=self.on_queue_item_double_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_queue_title, self.list_queue,
+            [self._button("Leeren", "btn_secondary", self.clear_queue)]))
 
         # Page 8: Lokale Favoriten
-        view_favs = QWidget()
-        vf_layout = QVBoxLayout(view_favs)
-        vf_layout.setContentsMargins(32, 24, 32, 20)
-        vf_layout.setSpacing(16)
-
-        f_header = QHBoxLayout()
-        self.lbl_favs_title = QLabel("LOKALE FAVORITEN")
-        self.lbl_favs_title.setObjectName("section_title")
-        f_header.addWidget(self.lbl_favs_title)
-        f_header.addStretch()
-
-        btn_play_all_f = QPushButton("Alle abspielen")
-        btn_play_all_f.setObjectName("btn_primary")
-        btn_play_all_f.clicked.connect(self.play_all_favorites)
-        f_header.addWidget(btn_play_all_f)
-        vf_layout.addLayout(f_header)
-
-        self.list_favs = QListWidget()
-        self.list_favs.setObjectName("track_list")
-        self.list_favs.itemDoubleClicked.connect(self.on_fav_item_double_clicked)
-        vf_layout.addWidget(self.list_favs)
-        self.content_stack.addWidget(view_favs)
+        self.lbl_favs_title = self._page_title("LOKALE FAVORITEN")
+        self.list_favs = self._track_list(
+            "heart", "Noch keine Favoriten",
+            "Markiere Titel mit dem Herz-Symbol oder der Taste F, um sie hier zu sammeln.",
+            on_double_click=self.on_fav_item_double_clicked)
+        self.content_stack.addWidget(self._list_page(
+            self.lbl_favs_title, self.list_favs,
+            [self._button("Alle abspielen", "btn_primary", self.play_all_favorites)]))
 
         # Page 9: Verlauf
-        view_hist = QWidget()
-        vh_layout = QVBoxLayout(view_hist)
-        vh_layout.setContentsMargins(32, 24, 32, 20)
-        vh_layout.setSpacing(16)
-
-        h_header = QHBoxLayout()
-        lbl_h_title = QLabel("WIEDERGABEVERLAUF")
-        lbl_h_title.setObjectName("section_title")
-        h_header.addWidget(lbl_h_title)
-        h_header.addStretch()
-
-        btn_clear_h = QPushButton("Leeren")
-        btn_clear_h.setObjectName("btn_secondary")
-        btn_clear_h.clicked.connect(self.clear_history)
-        h_header.addWidget(btn_clear_h)
-        vh_layout.addLayout(h_header)
-
-        self.list_hist = QListWidget()
-        self.list_hist.setObjectName("track_list")
-        self.list_hist.itemDoubleClicked.connect(self.on_hist_item_double_clicked)
-        vh_layout.addWidget(self.list_hist)
-        self.content_stack.addWidget(view_hist)
+        lbl_h_title = self._page_title("WIEDERGABEVERLAUF")
+        self.list_hist = self._track_list(
+            "history", "Noch nichts gehört", "Abgespielte Titel erscheinen hier automatisch.",
+            on_double_click=self.on_hist_item_double_clicked)
+        self.content_stack.addWidget(self._list_page(
+            lbl_h_title, self.list_hist,
+            [self._button("Leeren", "btn_secondary", self.clear_history)]))
 
         # Page 10: Discord Login View
         self.setup_discord_login_view()
         self.content_stack.addWidget(self.view_discord_login)
 
+        # Page 11: Design-Auswahl
+        self.setup_design_view()
+        self.content_stack.addWidget(self.view_design)
+
         split_layout.addWidget(self.content_stack, 1)
         main_layout.addLayout(split_layout, 1)
 
         # =====================================================================
-        # 3. Bottom Player Bar
+        # 3. Wiedergabeleiste
         # =====================================================================
         player_bar = QFrame()
         player_bar.setObjectName("player_bar")
-        player_bar.setFixedHeight(94)
+        player_bar.setFixedHeight(92)
         pb_layout = QHBoxLayout(player_bar)
-        pb_layout.setContentsMargins(24, 12, 24, 12)
-        pb_layout.setSpacing(20)
+        pb_layout.setContentsMargins(14, 0, 16, 0)
+        pb_layout.setSpacing(16)
 
-        left_box = QHBoxLayout()
-        left_box.setSpacing(14)
+        def zone(min_width):
+            box = QWidget()
+            box.setMinimumWidth(min_width)
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            return box
 
-        self.current_thumb = QLabel()
-        self.current_thumb.setFixedSize(58, 58)
-        self.current_thumb.setStyleSheet("background-color: #141720; border: 1px solid #232733; border-radius: 6px;")
-        self.current_thumb.setScaledContents(True)
+        # Links: Cover, Titel, Favorit
+        left_zone = zone(290)
+        left_box = QHBoxLayout(left_zone)
+        left_box.setContentsMargins(0, 0, 0, 0)
+        left_box.setSpacing(10)
+
+        self.current_thumb = CoverLabel(64, 64, "r_md")
         left_box.addWidget(self.current_thumb)
 
         meta_box = QVBoxLayout()
-        meta_box.setSpacing(3)
+        meta_box.setSpacing(2)
         meta_box.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        self.current_title_lbl = QLabel("Kein Titel ausgewählt")
-        self.current_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.current_title_lbl.setStyleSheet("font-weight: 700; font-size: 14px; color: #f8fafc;")
-        self.current_title_lbl.setFixedWidth(230)
-        self.current_title_lbl.setWordWrap(False)
-
-        self.current_artist_lbl = QLabel("Bereit zum Abspielen")
-        self.current_artist_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.current_artist_lbl.setStyleSheet("font-size: 12px; color: #8e99ac;")
-        self.current_artist_lbl.setFixedWidth(230)
-
+        self.current_title_lbl = ElidedLabel("Kein Titel ausgewählt")
+        self.current_title_lbl.setObjectName("np_title")
+        self.current_artist_lbl = ElidedLabel("Bereit zum Abspielen")
+        self.current_artist_lbl.setObjectName("np_artist")
         meta_box.addWidget(self.current_title_lbl)
         meta_box.addWidget(self.current_artist_lbl)
         left_box.addLayout(meta_box)
 
-        self.btn_fav_current = QPushButton()
-        self.btn_fav_current.setObjectName("btn_ctrl_round")
-        self.btn_fav_current.setFixedSize(36, 36)
-        self.btn_fav_current.setIcon(IconFactory.heart(filled=False, color="#8e99ac", size=18))
-        self.btn_fav_current.setIconSize(QSize(18, 18))
-        self.btn_fav_current.setToolTip("Zu Favoriten hinzufügen (F)")
-        self.btn_fav_current.clicked.connect(self.toggle_current_favorite)
+        def round_button(tooltip, on_click, size=36):
+            btn = YButton()
+            btn.setObjectName("btn_ctrl_round")
+            btn.setFixedSize(size, size)
+            btn.setIconSize(QSize(18, 18))
+            btn.setToolTip(tooltip)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(on_click)
+            return btn
+
+        self.btn_fav_current = round_button("Zu Favoriten hinzufügen (F)", self.toggle_current_favorite)
         left_box.addWidget(self.btn_fav_current)
+        left_box.addStretch(1)
+        pb_layout.addWidget(left_zone, 4)
 
-        pb_layout.addLayout(left_box)
-
-        center_box = QVBoxLayout()
-        center_box.setSpacing(6)
-        center_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Mitte: Steuerung und Fortschritt
+        center_zone = zone(290)
+        center_box = QVBoxLayout(center_zone)
+        center_box.setContentsMargins(0, 0, 0, 0)
+        center_box.setSpacing(2)
+        center_box.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(14)
+        ctrl_row.setSpacing(12)
         ctrl_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.btn_shuffle = QPushButton()
-        self.btn_shuffle.setObjectName("btn_ctrl_round")
-        self.btn_shuffle.setFixedSize(36, 36)
-        self.btn_shuffle.setIcon(IconFactory.shuffle("#8e99ac", 18))
-        self.btn_shuffle.setIconSize(QSize(18, 18))
-        self.btn_shuffle.setToolTip("Zufallswiedergabe")
-        self.btn_shuffle.clicked.connect(self.toggle_shuffle)
+        self.btn_shuffle = round_button("Zufallswiedergabe", self.toggle_shuffle)
         ctrl_row.addWidget(self.btn_shuffle)
 
-        self.btn_prev = QPushButton()
-        self.btn_prev.setObjectName("btn_ctrl_round")
-        self.btn_prev.setFixedSize(38, 38)
-        self.btn_prev.setIcon(IconFactory.prev("#cbd5e1", 20))
-        self.btn_prev.setIconSize(QSize(18, 18))
-        self.btn_prev.setToolTip("Vorheriger Titel (P)")
-        self.btn_prev.clicked.connect(self.play_prev)
+        self.btn_prev = round_button("Vorheriger Titel (P)", self.play_prev)
+        self._themed(lambda: self.btn_prev.setIcon(IconFactory.prev("text", 20)))
         ctrl_row.addWidget(self.btn_prev)
 
-        self.btn_play_pause = QPushButton()
+        self.btn_play_pause = YButton()
         self.btn_play_pause.setObjectName("btn_play_main")
-        self.btn_play_pause.setFixedSize(50, 50)
-        self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
+        self.btn_play_pause.setFixedSize(46, 46)
         self.btn_play_pause.setIconSize(QSize(20, 20))
         self.btn_play_pause.setToolTip("Wiedergabe / Pause (Leertaste)")
+        self.btn_play_pause.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play_pause.clicked.connect(self.toggle_play_pause)
         ctrl_row.addWidget(self.btn_play_pause)
 
-        self.btn_next = QPushButton()
-        self.btn_next.setObjectName("btn_ctrl_round")
-        self.btn_next.setFixedSize(38, 38)
-        self.btn_next.setIcon(IconFactory.next("#cbd5e1", 20))
-        self.btn_next.setIconSize(QSize(18, 18))
-        self.btn_next.setToolTip("Nächster Titel (N)")
-        self.btn_next.clicked.connect(self.play_next)
+        self.btn_next = round_button("Nächster Titel (N)", self.play_next)
+        self._themed(lambda: self.btn_next.setIcon(IconFactory.next("text", 20)))
         ctrl_row.addWidget(self.btn_next)
 
-        self.btn_repeat = QPushButton()
-        self.btn_repeat.setObjectName("btn_ctrl_round")
-        self.btn_repeat.setFixedSize(36, 36)
-        self.btn_repeat.setIcon(IconFactory.repeat("#8e99ac", 18, one=False))
-        self.btn_repeat.setIconSize(QSize(18, 18))
-        self.btn_repeat.setToolTip("Wiederholungsmodus")
-        self.btn_repeat.clicked.connect(self.toggle_repeat)
+        self.btn_repeat = round_button("Wiederholungsmodus", self.toggle_repeat)
         ctrl_row.addWidget(self.btn_repeat)
 
         center_box.addLayout(ctrl_row)
@@ -7888,51 +12243,94 @@ class YPlayerWindow(QMainWindow):
         time_row.setSpacing(10)
 
         self.lbl_elapsed = QLabel("0:00")
-        self.lbl_elapsed.setStyleSheet("font-size: 11px; color: #64748b; font-family: monospace;")
+        self.lbl_elapsed.setObjectName("time_label")
+        self.lbl_elapsed.setMinimumWidth(40)
+        self.lbl_elapsed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         time_row.addWidget(self.lbl_elapsed)
 
-        self.slider_progress = QSlider(Qt.Orientation.Horizontal)
+        self.slider_progress = SeekSlider(Qt.Orientation.Horizontal)
         self.slider_progress.setObjectName("progress_slider")
         self.slider_progress.setRange(0, 1000)
+        self.slider_progress.setCursor(Qt.CursorShape.PointingHandCursor)
         self.slider_progress.sliderMoved.connect(self.on_seek_moved)
         self.slider_progress.sliderReleased.connect(self.on_seek_released)
         self.slider_progress.actionTriggered.connect(self.on_seek_action)
-        time_row.addWidget(self.slider_progress)
+        time_row.addWidget(self.slider_progress, 1)
 
         self.lbl_total = QLabel("0:00")
-        self.lbl_total.setStyleSheet("font-size: 11px; color: #64748b; font-family: monospace;")
+        self.lbl_total.setObjectName("time_label")
+        self.lbl_total.setMinimumWidth(40)
+        self.lbl_total.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         time_row.addWidget(self.lbl_total)
 
         center_box.addLayout(time_row)
-        pb_layout.addLayout(center_box, 1)
+        pb_layout.addWidget(center_zone, 5)
 
-        right_box = QHBoxLayout()
-        right_box.setSpacing(12)
+        # Rechts: Status und Lautstärke
+        right_zone = zone(290)
+        right_box = QHBoxLayout(right_zone)
+        right_box.setContentsMargins(0, 0, 0, 0)
+        right_box.setSpacing(8)
 
-        self.lbl_stream_status = QLabel("BEREIT")
-        self.lbl_stream_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_stream_status.setStyleSheet("font-size: 11px; color: #64748b; font-weight: 700; letter-spacing: 0.5px;")
-        right_box.addWidget(self.lbl_stream_status)
+        self.lbl_stream_status = StatusLabel(tracking=0.8)
+        self.lbl_stream_status.setObjectName("stream_status")
+        self.lbl_stream_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_stream_status.setText("BEREIT")
+        right_box.addWidget(self.lbl_stream_status, 1)
 
-        self.btn_mute = QPushButton()
-        self.btn_mute.setObjectName("btn_ctrl_round")
-        self.btn_mute.setFixedSize(36, 36)
-        self.btn_mute.setIcon(IconFactory.volume(muted=False, color="#8e99ac", size=18))
-        self.btn_mute.setIconSize(QSize(18, 18))
-        self.btn_mute.setToolTip("Stummschalten (M)")
-        self.btn_mute.clicked.connect(self.toggle_mute)
+        self.btn_mute = round_button("Stummschalten (M)", self.toggle_mute)
         right_box.addWidget(self.btn_mute)
 
-        self.slider_vol = QSlider(Qt.Orientation.Horizontal)
+        self.slider_vol = YSlider(Qt.Orientation.Horizontal)
         self.slider_vol.setObjectName("vol_slider")
-        self.slider_vol.setFixedWidth(86)
+        self.slider_vol.setFixedWidth(96)
         self.slider_vol.setRange(0, 100)
         self.slider_vol.setValue(80)
+        self.slider_vol.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slider_vol.setToolTip("Lautstärke")
         self.slider_vol.valueChanged.connect(self.on_volume_changed)
         right_box.addWidget(self.slider_vol)
 
-        pb_layout.addLayout(right_box)
+        pb_layout.addWidget(right_zone, 4)
         main_layout.addWidget(player_bar)
+
+        self._sync_playback_icons()
+        self._update_density()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_density()
+
+    # Höhe der Navigations-Einträge, Abstände (unter dem Logo, zwischen den Gruppen, über den Konten),
+    # Rand und Abstand der Konten-Karte - von luftig bis dicht
+    SIDEBAR_DENSITIES = (
+        (34, (14, 10, 8), 9, 7),
+        (30, (14, 10, 8), 9, 7),
+        (28, (10, 8, 6), 7, 6),
+    )
+
+    def _update_density(self):
+        """Niedrige Fenster: Navigation und Abstände enger, damit die Seitenleiste ohne Scrollen passt."""
+        if not hasattr(self, "nav_buttons"):
+            return
+        if self.height() >= 712:
+            density = self.SIDEBAR_DENSITIES[0]
+        elif self.height() >= 676:
+            density = self.SIDEBAR_DENSITIES[1]
+        else:
+            density = self.SIDEBAR_DENSITIES[2]
+        if getattr(self, "_density", None) == density:
+            return
+        self._density = density
+        nav_height, gaps, account_margin, account_spacing = density
+        self._nav_height = nav_height
+        for btn in self.nav_buttons.values():
+            btn.setFixedHeight(nav_height)
+        for item, height in zip(self._sidebar_gaps, gaps, strict=True):
+            item.changeSize(0, height, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self._account_layout.setContentsMargins(10, account_margin, 10, account_margin)
+        self._account_layout.setSpacing(account_spacing)
+        self._sidebar_layout.invalidate()
 
     # -------------------------------------------------------------------------
     # Home-Bildschirm (Stabiler Aufbau & Live-Aktualisierung)
@@ -7942,103 +12340,85 @@ class YPlayerWindow(QMainWindow):
         self.view_home.setObjectName("home_scroll")
         self.view_home.setWidgetResizable(True)
         self.view_home.setFrameShape(QFrame.Shape.NoFrame)
+        self.view_home.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        home_container = QWidget()
+        home_container = HomeContainer()
         home_container.setObjectName("home_container")
+        home_container.width_changed.connect(self._relayout_home)
         self.home_layout = QVBoxLayout(home_container)
-        self.home_layout.setContentsMargins(36, 28, 36, 28)
-        self.home_layout.setSpacing(22)
+        self.home_layout.setContentsMargins(32, 24, 32, 24)
+        self.home_layout.setSpacing(12)
 
-        # 1. Begrüßungs-Header
-        header_box = QVBoxLayout()
-        header_box.setSpacing(4)
+        # 1. Begrüßung auf generierter Grafik
+        hero = HeroBanner()
+        hero.setFixedHeight(148)
+        hero_l = QVBoxLayout(hero)
+        hero_l.setContentsMargins(28, 0, 28, 0)
+        hero_l.setSpacing(2)
+        hero_l.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_home_date = ElidedLabel(tracking="eyebrow_tracking")
+        self.lbl_home_date.setObjectName("hero_eyebrow")
         self.lbl_home_greeting = QLabel("Guten Tag")
-        self.lbl_home_greeting.setStyleSheet("font-size: 26px; font-weight: 800; color: #f8fafc; letter-spacing: -0.5px;")
+        self.lbl_home_greeting.setObjectName("hero_title")
         self.lbl_home_sub = QLabel("Bereit für deine Musik")
-        self.lbl_home_sub.setStyleSheet("font-size: 13px; color: #7e8b9f;")
-        header_box.addWidget(self.lbl_home_greeting)
-        header_box.addWidget(self.lbl_home_sub)
-        self.home_layout.addLayout(header_box)
+        self.lbl_home_sub.setObjectName("hero_sub")
+        hero_l.addWidget(self.lbl_home_date)
+        hero_l.addWidget(self.lbl_home_greeting)
+        hero_l.addWidget(self.lbl_home_sub)
+        self.home_layout.addWidget(hero)
+        self.home_layout.addSpacing(8)
 
-        # 2. Schnellzugriff-Karten (3 Spalten x 2 Zeilen)
-        lbl_sec_quick = QLabel("SCHNELLZUGRIFF")
-        lbl_sec_quick.setObjectName("section_eyebrow")
-        self.home_layout.addWidget(lbl_sec_quick)
+        # 2. Schnellzugriff-Karten
+        self.home_layout.addWidget(self._eyebrow("SCHNELLZUGRIFF"))
 
-        grid_cards = QGridLayout()
-        grid_cards.setSpacing(12)
+        self._quick_grid = QGridLayout()
+        self._quick_grid.setSpacing(10)
 
         c_liked, self.lbl_card_liked_sub = self.create_quick_card(
-            IconFactory.heart, filled=True, icon_color="#38bdf8",
+            IconFactory.heart, filled=True,
             title="Lieblingslieder",
             desc="Aus YouTube Music",
             on_click=self.open_liked_songs_view
         )
-        grid_cards.addWidget(c_liked, 0, 0)
-
         c_pl, self.lbl_card_playlists_sub = self.create_quick_card(
-            IconFactory.playlist, filled=False, icon_color="#38bdf8",
+            IconFactory.playlist,
             title="Meine Playlists",
             desc="Persönliche Listen",
             on_click=self.open_playlists_view
         )
-        grid_cards.addWidget(c_pl, 0, 1)
-
         c_alb, self.lbl_card_albums_sub = self.create_quick_card(
-            IconFactory.disc, filled=False, icon_color="#38bdf8",
+            IconFactory.disc,
             title="Meine Alben",
             desc="Gespeicherte Alben",
             on_click=self.open_albums_view
         )
-        grid_cards.addWidget(c_alb, 0, 2)
-
         c_queue, self.lbl_card_queue_sub = self.create_quick_card(
-            IconFactory.queue, filled=False, icon_color="#38bdf8",
+            IconFactory.queue,
             title="Warteschlange",
             desc=f"{len(self.queue)} Titel",
             on_click=lambda: self.switch_view(PAGE_QUEUE)
         )
-        grid_cards.addWidget(c_queue, 1, 0)
-
         c_favs, self.lbl_card_favs_sub = self.create_quick_card(
-            IconFactory.heart, filled=False, icon_color="#38bdf8",
+            IconFactory.heart,
             title="Lokale Favoriten",
             desc=f"{len(self.favorites)} Favoriten",
             on_click=lambda: self.switch_view(PAGE_FAVORITES)
         )
-        grid_cards.addWidget(c_favs, 1, 1)
-
         c_search, _ = self.create_quick_card(
-            IconFactory.search, filled=False, icon_color="#38bdf8",
+            IconFactory.search,
             title="Suche & Entdecken",
             desc="Musik, Alben & mehr",
             on_click=lambda: self.switch_view(PAGE_SEARCH)
         )
-        grid_cards.addWidget(c_search, 1, 2)
+        self._quick_cards = [c_liked, c_pl, c_alb, c_queue, c_favs, c_search]
+        self.home_layout.addLayout(self._quick_grid)
+        self.home_layout.addSpacing(8)
 
-        self.home_layout.addLayout(grid_cards)
+        # 3. Stimmungen & Mixe: jede Kachel mit eigener generierter Grafik
+        self.home_layout.addWidget(self._eyebrow("STIMMUNGEN & MIXE"))
 
-        # 3. Zuletzt gehört (Verlauf)
-        lbl_sec_recent = QLabel("ZULETZT GEHÖRT")
-        lbl_sec_recent.setObjectName("section_eyebrow")
-        self.home_layout.addWidget(lbl_sec_recent)
-
-        self.lbl_home_empty_recent = QLabel("Noch keine Titel im Verlauf. Nutze die Suche oder wähle eine Playlist.")
-        self.lbl_home_empty_recent.setStyleSheet("color: #64748b; font-size: 12px; padding: 12px 4px;")
-        self.home_layout.addWidget(self.lbl_home_empty_recent)
-
-        self.list_home_recent = QListWidget()
-        self.list_home_recent.setObjectName("track_list")
-        self.list_home_recent.itemDoubleClicked.connect(self.on_home_recent_item_double_clicked)
-        self.home_layout.addWidget(self.list_home_recent)
-
-        # 4. Stimmungen & Mixe (3 Spalten x 2 Zeilen)
-        lbl_sec_mixes = QLabel("STIMMUNGEN & MIXE")
-        lbl_sec_mixes.setObjectName("section_eyebrow")
-        self.home_layout.addWidget(lbl_sec_mixes)
-
-        mix_grid = QGridLayout()
-        mix_grid.setSpacing(12)
+        self._mix_grid = QGridLayout()
+        self._mix_grid.setSpacing(10)
 
         mixes = [
             ("Lofi Chillout", "Entspannte Beats zum Konzentrieren", "Lofi Hip Hop chill beats"),
@@ -8048,46 +12428,78 @@ class YPlayerWindow(QMainWindow):
             ("Acoustic Sessions", "Ruhige akustische Titel", "Acoustic Chill Hits"),
             ("Top Charts", "Aktuelle weltweite Hits", "Top Charts 2026")
         ]
+        self._mix_cards = [self.create_mix_card(m_title, m_desc, m_query, index=i)
+                           for i, (m_title, m_desc, m_query) in enumerate(mixes)]
 
-        for i, (m_title, m_desc, m_query) in enumerate(mixes):
-            card = self.create_mix_card(m_title, m_desc, m_query)
-            mix_grid.addWidget(card, i // 3, i % 3)
+        self.home_layout.addLayout(self._mix_grid)
+        self.home_layout.addSpacing(8)
 
-        self.home_layout.addLayout(mix_grid)
+        # 4. Zuletzt gehört (Verlauf)
+        self.home_layout.addWidget(self._eyebrow("ZULETZT GEHÖRT"))
+
+        self.lbl_home_empty_recent = QLabel("Noch keine Titel im Verlauf. Nutze die Suche oder wähle oben eine Stimmung.")
+        self.lbl_home_empty_recent.setObjectName("home_empty")
+        self.lbl_home_empty_recent.setWordWrap(True)
+        self.lbl_home_empty_recent.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.home_layout.addWidget(self.lbl_home_empty_recent)
+
+        self.list_home_recent = TrackListWidget()
+        self.list_home_recent.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_home_recent.itemDoubleClicked.connect(self.on_home_recent_item_double_clicked)
+        self.home_layout.addWidget(self.list_home_recent)
         self.home_layout.addStretch()
 
+        self._home_columns = 0
+        self._relayout_home(3)
         self.view_home.setWidget(home_container)
 
-    def create_quick_card(self, icon_func, filled=False, icon_color="#38bdf8", title="", desc="", on_click=None):
+    def _relayout_home(self, columns):
+        """Ordnet die Karten der Startseite in 3 (breit) bzw. 2 Spalten (schmal) an."""
+        if columns == self._home_columns:
+            return
+        self._home_columns = columns
+        for grid, cards in ((self._quick_grid, self._quick_cards), (self._mix_grid, self._mix_cards)):
+            for card in cards:
+                grid.removeWidget(card)
+            for i, card in enumerate(cards):
+                grid.addWidget(card, i // columns, i % columns)
+            for col in range(3):
+                grid.setColumnStretch(col, 1 if col < columns else 0)
+
+    def create_quick_card(self, icon_func, filled=False, icon_color="accent_text", title="", desc="", on_click=None):
         card = ClickableCard()
-        card.setFixedHeight(68)
+        card.setFixedHeight(66)
         card_l = QHBoxLayout(card)
-        card_l.setContentsMargins(14, 12, 14, 12)
+        card_l.setContentsMargins(14, 0, 14, 0)
         card_l.setSpacing(12)
 
         icon_box = QLabel()
-        if icon_func == IconFactory.heart:
-            pix = icon_func(filled=filled, color=icon_color, size=20).pixmap(20, 20)
-        else:
-            pix = icon_func(color=icon_color, size=20).pixmap(20, 20)
-        icon_box.setPixmap(pix)
-        icon_box.setFixedSize(36, 36)
+        icon_box.setObjectName("card_icon")
+        icon_box.setFixedSize(38, 38)
         icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_box.setStyleSheet("background-color: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 8px;")
         icon_box.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        def apply_icon():
+            if icon_func == IconFactory.heart:
+                icon = icon_func(filled=filled, color=icon_color, size=20)
+            else:
+                icon = icon_func(color=icon_color, size=20)
+            icon_box.setPixmap(IconFactory.pixmap(icon, 20))
+
+        self._themed(apply_icon)
         card_l.addWidget(icon_box)
 
         text_layout = QVBoxLayout()
-        text_layout.setSpacing(2)
+        text_layout.setSpacing(1)
         text_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        t_lbl = QLabel(title)
-        t_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #f8fafc;")
+        t_lbl = ElidedLabel(title)
+        t_lbl.setObjectName("card_title")
         t_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         text_layout.addWidget(t_lbl)
 
-        d_lbl = QLabel(desc)
-        d_lbl.setStyleSheet("font-size: 11px; color: #7e8b9f;")
+        d_lbl = ElidedLabel(desc)
+        d_lbl.setObjectName("card_desc")
         d_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         text_layout.addWidget(d_lbl)
 
@@ -8098,29 +12510,35 @@ class YPlayerWindow(QMainWindow):
 
         return card, d_lbl
 
-    def create_mix_card(self, title, desc, query):
-        card = ClickableCard()
-        card.setFixedHeight(64)
+    def create_mix_card(self, title, desc, query, index=0):
+        card = ArtCard(index)
+        card.setFixedHeight(104)
+        card.setToolTip(f"Mix „{title}“ suchen")
         card_l = QVBoxLayout(card)
-        card_l.setContentsMargins(14, 10, 14, 10)
-        card_l.setSpacing(3)
-        card_l.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        card_l.setContentsMargins(16, 12, 16, 12)
+        card_l.setSpacing(2)
+        card_l.addStretch()
 
-        t_lbl = QLabel(title)
-        t_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #f8fafc;")
+        t_lbl = ElidedLabel(title)
+        t_lbl.setObjectName("mix_title")
         t_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         card_l.addWidget(t_lbl)
 
-        d_lbl = QLabel(desc)
-        d_lbl.setStyleSheet("font-size: 11px; color: #7e8b9f;")
+        d_lbl = ElidedLabel(desc)
+        d_lbl.setObjectName("mix_desc")
         d_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         card_l.addWidget(d_lbl)
 
         card.clicked.connect(lambda: self.trigger_quick_search(query))
         return card
 
+    _WEEKDAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
+    _MONTHS = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
+               "September", "Oktober", "November", "Dezember")
+
     def refresh_home_view(self):
-        hour = datetime.datetime.now().hour
+        now = datetime.datetime.now()
+        hour = now.hour
         if 5 <= hour < 12:
             greeting = "Guten Morgen"
         elif 12 <= hour < 18:
@@ -8128,6 +12546,7 @@ class YPlayerWindow(QMainWindow):
         else:
             greeting = "Guten Abend"
         self.lbl_home_greeting.setText(greeting)
+        self.lbl_home_date.setText(f"{self._WEEKDAYS[now.weekday()]}, {now.day}. {self._MONTHS[now.month - 1]}".upper())
 
         if hasattr(self, "lbl_card_queue_sub"):
             self.lbl_card_queue_sub.setText(f"{len(self.queue)} Titel")
@@ -8141,7 +12560,7 @@ class YPlayerWindow(QMainWindow):
         if recent_tracks:
             self.lbl_home_empty_recent.hide()
             self.list_home_recent.show()
-            self.list_home_recent.setFixedHeight(min(300, len(recent_tracks) * 58))
+            self.list_home_recent.setFixedHeight(len(recent_tracks) * 56 + 4)
             self.populate_list(self.list_home_recent, recent_tracks, is_queue=False)
         else:
             self.list_home_recent.clear()
@@ -8157,28 +12576,34 @@ class YPlayerWindow(QMainWindow):
     # Discord Login Bildschirm (Exklusiver Anmelde-View)
     # -------------------------------------------------------------------------
     def setup_discord_login_view(self):
-        self.view_discord_login = QWidget()
-        vdl_outer = QVBoxLayout(self.view_discord_login)
-        vdl_outer.setContentsMargins(40, 40, 40, 40)
+        self.view_discord_login = QScrollArea()
+        self.view_discord_login.setObjectName("home_scroll")
+        self.view_discord_login.setWidgetResizable(True)
+        self.view_discord_login.setFrameShape(QFrame.Shape.NoFrame)
+        page = QWidget()
+        page.setObjectName("home_container")
+        vdl_outer = QVBoxLayout(page)
+        vdl_outer.setContentsMargins(32, 24, 32, 24)
         vdl_outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         card = QFrame()
         card.setObjectName("discord_login_card")
-        card.setFixedWidth(540)
+        card.setMinimumWidth(420)
+        card.setMaximumWidth(540)
         card_l = QVBoxLayout(card)
-        card_l.setContentsMargins(36, 32, 36, 32)
-        card_l.setSpacing(16)
-        card_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_l.setContentsMargins(36, 30, 36, 24)
+        card_l.setSpacing(12)
 
-        # Discord Logo
+        # Discord-Logo auf Markenfarbe
         icon_lbl = QLabel()
-        icon_lbl.setPixmap(IconFactory.discord(color="#5865f2", size=56).pixmap(56, 56))
+        icon_lbl.setFixedHeight(64)
         icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._themed(lambda: icon_lbl.setPixmap(ArtFactory.brand_badge(64)))
         card_l.addWidget(icon_lbl)
+        card_l.addSpacing(4)
 
-        # Title & Subtitle
-        lbl_title = QLabel("YPlayer Discord-Anmeldung")
-        lbl_title.setStyleSheet("font-size: 20px; font-weight: 800; color: #f8fafc; letter-spacing: 0.5px;")
+        lbl_title = QLabel("Mit Discord verbinden")
+        lbl_title.setObjectName("login_title")
         lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_l.addWidget(lbl_title)
 
@@ -8186,20 +12611,15 @@ class YPlayerWindow(QMainWindow):
             "Melde dich mit deinem Discord-Account an, um YPlayer mit synchronisierter "
             "Rich-Presence-Anzeige und YouTube-Track-Verknüpfung zu nutzen."
         )
+        lbl_desc.setObjectName("login_desc")
         lbl_desc.setWordWrap(True)
-        lbl_desc.setStyleSheet("font-size: 12px; color: #94a3b8; line-height: 1.4;")
         lbl_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_l.addWidget(lbl_desc)
-
-        card_l.addSpacing(4)
-
-        # Features
-        feats_box = QVBoxLayout()
-        feats_box.setSpacing(8)
+        card_l.addSpacing(6)
 
         feats = [
             "Echtzeit-Anzeige deines aktuellen Musiktitels & Interpreten in Discord",
-            "Direkter 'Auf YouTube anhören'-Button in deinem Profil",
+            "Direkter „Auf YouTube anhören“-Button in deinem Profil",
             "Profil-Avatar & Nutzername-Synchronisation im Player",
             "Native Kopplung ohne externe Webseiten oder Passwörter"
         ]
@@ -8207,351 +12627,267 @@ class YPlayerWindow(QMainWindow):
             row = QHBoxLayout()
             row.setSpacing(10)
             c_icon = QLabel()
-            c_icon.setPixmap(IconFactory.check("#38bdf8", 16).pixmap(16, 16))
             c_icon.setFixedSize(16, 16)
-            row.addWidget(c_icon)
+            self._themed(lambda lbl=c_icon: lbl.setPixmap(IconFactory.pixmap(IconFactory.check("accent_text", 16), 16)))
+            row.addWidget(c_icon, 0, Qt.AlignmentFlag.AlignTop)
             f_lbl = QLabel(f)
-            f_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1;")
-            row.addWidget(f_lbl)
-            row.addStretch()
-            feats_box.addLayout(row)
+            f_lbl.setObjectName("login_feature")
+            f_lbl.setWordWrap(True)
+            row.addWidget(f_lbl, 1)
+            card_l.addLayout(row)
 
-        card_l.addLayout(feats_box)
-        card_l.addSpacing(6)
+        card_l.addSpacing(8)
 
         # Status Label
         self.lbl_login_status = QLabel("Bereit zur Anmeldung")
         self.lbl_login_status.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_login_status.setObjectName("login_status_lbl")
-        self.lbl_login_status.setStyleSheet("font-size: 11px; color: #8e99ac; font-weight: 600;")
+        self.lbl_login_status.setWordWrap(True)
         self.lbl_login_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_l.addWidget(self.lbl_login_status)
 
         # Primary Button: Mit Discord anmelden
-        self.btn_login_discord = QPushButton("  Mit Discord anmelden")
+        self.btn_login_discord = YButton("  Mit Discord anmelden")
         self.btn_login_discord.setObjectName("btn_discord_login_primary")
-        self.btn_login_discord.setIcon(IconFactory.discord(color="#ffffff", size=18))
         self.btn_login_discord.setIconSize(QSize(18, 18))
+        self._themed(lambda: self.btn_login_discord.setIcon(IconFactory.discord(color="on_brand", size=18)))
         self.btn_login_discord.setFixedHeight(44)
         self.btn_login_discord.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_login_discord.clicked.connect(self.start_discord_login)
         card_l.addWidget(self.btn_login_discord)
 
         # Secondary Button: Gast / Später
-        self.btn_login_skip = QPushButton("Ohne Discord fortfahren (Gast-Modus)")
+        self.btn_login_skip = YButton("Ohne Discord fortfahren (Gast-Modus)")
         self.btn_login_skip.setObjectName("btn_login_skip")
+        self.btn_login_skip.setFixedHeight(32)
         self.btn_login_skip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_login_skip.clicked.connect(self.skip_discord_login)
         card_l.addWidget(self.btn_login_skip)
 
         vdl_outer.addWidget(card)
+        self.view_discord_login.setWidget(page)
 
     # -------------------------------------------------------------------------
-    # Styling: Schlicht, Dunkel, Hochwertig
+    # Design-Auswahl (Seite mit einer Karte je angemeldetem Skin)
+    # -------------------------------------------------------------------------
+    DESIGN_FILTERS = (
+        ("all", "Alle", lambda card: True),
+        ("light", "Hell", lambda card: not card.dark),
+        ("dark", "Dunkel", lambda card: card.dark),
+    )
+
+    def setup_design_view(self):
+        self.view_design = QScrollArea()
+        self.view_design.setObjectName("home_scroll")
+        self.view_design.setWidgetResizable(True)
+        self.view_design.setFrameShape(QFrame.Shape.NoFrame)
+        self.view_design.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.view_design.verticalScrollBar().setSingleStep(24)
+
+        page = QWidget()
+        page.setObjectName("home_container")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(32, 24, 32, 24)
+        layout.setSpacing(12)
+
+        # Das aktive Design stellt sich selbst vor: Fläche mit seinem Motiv
+        hero = HeroBanner()
+        hero.setFixedHeight(132)
+        hero_row = QHBoxLayout(hero)
+        hero_row.setContentsMargins(28, 0, 28, 0)
+        hero_row.setSpacing(0)
+        # Der Text bleibt in der linken, ruhigen Hälfte; rechts gehört die Fläche dem Motiv
+        hero_l = QVBoxLayout()
+        hero_l.setSpacing(2)
+        hero_l.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        hero_row.addLayout(hero_l, 3)
+        hero_row.addStretch(2)
+        eyebrow = ElidedLabel("AKTUELLES DESIGN", tracking="eyebrow_tracking")
+        eyebrow.setObjectName("hero_eyebrow")
+        self.lbl_design_name = ElidedLabel()
+        self.lbl_design_name.setObjectName("hero_title")
+        self.lbl_design_desc = ClampLabel(lines=2)
+        self.lbl_design_desc.setObjectName("hero_sub")
+        for lbl in (eyebrow, self.lbl_design_name, self.lbl_design_desc):
+            hero_l.addWidget(lbl)
+        layout.addWidget(hero)
+        layout.addSpacing(8)
+
+        # Überschrift mit Anzahl, rechts die Filter
+        head = QHBoxLayout()
+        head.setSpacing(4)
+        self.lbl_design_count = self._eyebrow("ALLE DESIGNS")
+        head.addWidget(self.lbl_design_count, 1)
+        self.design_filter_buttons = {}
+        for key, label, _ in self.DESIGN_FILTERS:
+            chip = self._button(label, "btn_filter", lambda checked=False, k=key: self.set_design_filter(k), height=28)
+            chip.setToolTip({"all": "Alle Designs zeigen", "light": "Nur helle Designs zeigen",
+                             "dark": "Nur dunkle Designs zeigen"}[key])
+            self.design_filter_buttons[key] = chip
+            head.addWidget(chip)
+        layout.addLayout(head)
+
+        self.skin_grid = SkinGrid()
+        self.skin_grid.focus_moved.connect(lambda card: self.view_design.ensureWidgetVisible(card, 0, 20))
+        self.skin_cards = {}
+        self._design_filter = "all"
+        self._design_return_page = PAGE_HOME
+        layout.addWidget(self.skin_grid)
+        layout.addStretch()
+        self.view_design.setWidget(page)
+        self.rebuild_skin_cards()
+
+    def rebuild_skin_cards(self):
+        """Erzeugt die Karten aus der Registry (SKINS) - ohne feste Liste: ein neu angemeldetes
+        Design erscheint von selbst."""
+        for card in self.skin_grid.cards:
+            card.setParent(None)
+            card.deleteLater()
+        self.skin_grid.cards = []
+        self.skin_cards = {}
+        for skin_id in SKINS:
+            card = SkinCard(skin_id)
+            card.clicked.connect(lambda s=skin_id: self.select_skin(s))
+            self.skin_grid.add_card(card)
+            self.skin_cards[skin_id] = card
+        # Filter nur anbieten, wenn es helle und dunkle Designs gibt
+        modes = {card.dark for card in self.skin_cards.values()}
+        for chip in self.design_filter_buttons.values():
+            chip.setVisible(len(modes) > 1)
+        self.set_design_filter(self._design_filter if len(modes) > 1 else "all")
+
+    def set_design_filter(self, key):
+        filters = {name: (label, predicate) for name, label, predicate in self.DESIGN_FILTERS}
+        if key not in filters:
+            key = "all"
+        self._design_filter = key
+        for name, chip in self.design_filter_buttons.items():
+            set_state(chip, "active", name == key)
+        self.skin_grid.set_filter(None if key == "all" else filters[key][1])
+        self._sync_design_view()
+
+    def _sync_design_view(self):
+        """Markiert die Karte des aktiven Skins und stellt ihn im Kopf der Seite vor."""
+        if not hasattr(self, "skin_cards"):
+            return
+        if list(self.skin_cards) != list(SKINS):
+            # Die Registry hat sich geändert (Design an- oder abgemeldet): Karten neu erzeugen
+            self.rebuild_skin_cards()
+            return
+        skin = SKINS.get(THEME.skin_id) or SKINS[DEFAULT_SKIN]
+        self.lbl_design_name.setText(str(skin.get("name") or THEME.skin_id))
+        self.lbl_design_desc.setText(str(skin.get("description") or ""))
+        for skin_id, card in self.skin_cards.items():
+            card.set_active(skin_id == THEME.skin_id)
+            card.refresh_theme()
+        shown = len(self.skin_grid.visible_cards())
+        label = {"all": "ALLE DESIGNS", "light": "HELLE DESIGNS", "dark": "DUNKLE DESIGNS"}[self._design_filter]
+        self.lbl_design_count.setText(f"{label} · {shown}")
+
+    def open_design_view(self):
+        if self.content_stack.currentIndex() != PAGE_DESIGN:
+            self._design_return_page = self.content_stack.currentIndex()
+        self.switch_view(PAGE_DESIGN)
+
+    def toggle_design_view(self):
+        """Taste D: Design-Auswahl öffnen (Fokus auf dem aktiven Design) bzw. zurück zur vorigen Seite."""
+        if self.content_stack.currentIndex() == PAGE_DESIGN:
+            self.switch_view(self._design_return_page)
+            return
+        self.open_design_view()
+        card = self.skin_cards.get(THEME.skin_id)
+        if card is not None:
+            if card.isHidden():
+                self.set_design_filter("all")
+            card.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            QTimer.singleShot(0, self._reveal_active_skin_card)
+
+    def _reveal_active_skin_card(self):
+        card = self.skin_cards.get(THEME.skin_id) if hasattr(self, "skin_cards") else None
+        if card is not None and not card.isHidden() and self.content_stack.currentIndex() == PAGE_DESIGN:
+            self.view_design.ensureWidgetVisible(card, 0, 20)
+
+    def select_skin(self, skin_id):
+        """Eine Karte wurde gewählt: sofort anwenden und speichern. Wiedergabe, Warteschlange,
+        Seite und Bildlaufposition bleiben, wie sie sind."""
+        if skin_id not in SKINS:
+            return
+        if skin_id == THEME.skin_id:
+            self._sync_design_view()
+            return
+        self.set_skin(skin_id)
+        self._note_save_result(self._skin_saved, "Design")
+
+    # -------------------------------------------------------------------------
+    # Design: Skin anwenden
     # -------------------------------------------------------------------------
     def apply_theme(self):
-        qss = """
-        QMainWindow {
-            background-color: #090a0f;
-            color: #f1f5f9;
-        }
-        #sidebar_scroll {
-            background-color: #0e1017;
-            border-right: 1px solid #1a1d26;
-        }
-        #sidebar {
-            background-color: #0e1017;
-            border: none;
-        }
-        #brand_label {
-            font-size: 16px;
-            font-weight: 800;
-            color: #f8fafc;
-            letter-spacing: 2px;
-        }
-        #account_card {
-            background-color: #131620;
-            border: 1px solid #202432;
-            border-radius: 6px;
-        }
-        #status_indicator {
-            font-size: 10px;
-            font-weight: 700;
-            color: #38bdf8;
-            letter-spacing: 0.5px;
-        }
-        #btn_account_action {
-            background-color: #1a1e2b;
-            border: 1px solid #282e40;
-            border-radius: 4px;
-            color: #cbd5e1;
-            font-size: 11px;
-            font-weight: 600;
-            padding: 5px 8px;
-        }
-        #btn_account_action:hover {
-            background-color: #242a3c;
-            border-color: #38bdf8;
-            color: #ffffff;
-        }
-        #google_card, #discord_card {
-            background-color: #131620;
-            border: 1px solid #202432;
-            border-radius: 6px;
-        }
-        #btn_google_autologin {
-            background-color: #1a1e2b;
-            border: 1px solid #282e40;
-            border-radius: 4px;
-            color: #64748b;
-            font-size: 10px;
-            font-weight: 700;
-        }
-        #btn_google_autologin:hover {
-            background-color: #242a3c;
-            border-color: #38bdf8;
-            color: #ffffff;
-        }
-        #btn_discord_toggle {
-            background-color: #1a1e2b;
-            border: 1px solid #282e40;
-            border-radius: 4px;
-            color: #5865f2;
-            font-size: 10px;
-            font-weight: 700;
-        }
-        #btn_discord_toggle:hover {
-            background-color: #242a3c;
-            border-color: #5865f2;
-            color: #ffffff;
-        }
-        #discord_login_card {
-            background-color: #11141f;
-            border: 1px solid #23293a;
-            border-radius: 12px;
-        }
-        #btn_discord_login_primary {
-            background-color: #5865f2;
-            color: #ffffff;
-            border-radius: 8px;
-            font-size: 13px;
-            font-weight: 700;
-            border: none;
-            padding: 8px 16px;
-        }
-        #btn_discord_login_primary:hover {
-            background-color: #4752c4;
-        }
-        #btn_discord_login_primary:pressed {
-            background-color: #3c45a5;
-        }
-        #btn_login_skip {
-            background: transparent;
-            color: #64748b;
-            border: none;
-            font-size: 11px;
-            padding: 4px;
-        }
-        #btn_login_skip:hover {
-            color: #94a3b8;
-            text-decoration: underline;
-        }
-        #section_eyebrow {
-            font-size: 10px;
-            font-weight: 700;
-            color: #555e6d;
-            letter-spacing: 1.5px;
-            padding-left: 2px;
-        }
-        #nav_button {
-            text-align: left;
-            padding: 9px 12px;
-            border-radius: 6px;
-            background: transparent;
-            color: #94a3b8;
-            font-size: 13px;
-            font-weight: 600;
-            border: 1px solid transparent;
-        }
-        #nav_button:hover {
-            background-color: #151822;
-            color: #f8fafc;
-            border-color: #222634;
-        }
-        #btn_genre {
-            text-align: left;
-            padding: 6px 12px;
-            border-radius: 4px;
-            background-color: #131620;
-            color: #717d91;
-            font-size: 11px;
-            font-weight: 600;
-            border: 1px solid #1b1e2a;
-        }
-        #btn_genre:hover {
-            background-color: #1b1f2d;
-            color: #e2e8f0;
-            border-color: #2b3142;
-        }
-        #content_area {
-            background-color: #090a0f;
-        }
-        #home_scroll {
-            background-color: #090a0f;
-            border: none;
-        }
-        #home_container {
-            background-color: #090a0f;
-        }
-        #home_card {
-            background-color: #12151e;
-            border: 1px solid #1e222e;
-            border-radius: 8px;
-        }
-        #home_card:hover {
-            background-color: #181c28;
-            border-color: #38bdf8;
-        }
-        QScrollBar:vertical {
-            background: #090a0f;
-            width: 8px;
-            margin: 0px;
-        }
-        QScrollBar::handle:vertical {
-            background: #1c202d;
-            min-height: 24px;
-            border-radius: 4px;
-        }
-        QScrollBar::handle:vertical:hover {
-            background: #2a3144;
-        }
-        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-            height: 0px;
-        }
-        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-            background: none;
-        }
-        #section_title {
-            font-size: 17px;
-            font-weight: 800;
-            color: #f8fafc;
-            letter-spacing: 0.5px;
-        }
-        #search_input {
-            background-color: #12151e;
-            border: 1px solid #202432;
-            border-radius: 6px;
-            padding: 10px 16px;
-            color: #f8fafc;
-            font-size: 13px;
-        }
-        #search_input:focus {
-            border: 1px solid #38bdf8;
-            background-color: #151824;
-        }
-        #btn_primary {
-            background-color: #f8fafc;
-            color: #090a0f;
-            border-radius: 6px;
-            font-weight: 700;
-            font-size: 12px;
-            padding: 8px 16px;
-            border: none;
-        }
-        #btn_primary:hover {
-            background-color: #38bdf8;
-        }
-        #btn_secondary {
-            background-color: #131620;
-            color: #94a3b8;
-            border: 1px solid #202432;
-            border-radius: 6px;
-            font-weight: 600;
-            font-size: 12px;
-            padding: 7px 14px;
-        }
-        #btn_secondary:hover {
-            background-color: #1b1f2d;
-            color: #f8fafc;
-            border-color: #38bdf8;
-        }
-        #track_list {
-            background-color: transparent;
-            border: none;
-            outline: none;
-        }
-        #track_list::item {
-            background-color: #11141b;
-            border: 1px solid #1a1e28;
-            border-radius: 6px;
-            margin-bottom: 5px;
-            padding: 2px;
-        }
-        #track_list::item:hover {
-            background-color: #161a25;
-            border-color: #252a3a;
-        }
-        #track_list::item:selected {
-            background-color: #172030;
-            border-color: #38bdf8;
-        }
-        #btn_row_play {
-            background-color: #1c212e;
-            border: 1px solid #2a3144;
-            border-radius: 16px;
-        }
-        #btn_row_play:hover {
-            background-color: #38bdf8;
-            border-color: #38bdf8;
-        }
-        #btn_row_icon {
-            background-color: #141720;
-            border: 1px solid #202534;
-            border-radius: 16px;
-        }
-        #btn_row_icon:hover {
-            background-color: #202535;
-            border-color: #38bdf8;
-        }
-        #player_bar {
-            background-color: #0e1017;
-            border-top: 1px solid #1a1d26;
-        }
-        #btn_play_main {
-            background-color: #f8fafc;
-            border-radius: 25px;
-            border: none;
-        }
-        #btn_play_main:hover {
-            background-color: #38bdf8;
-        }
-        #btn_ctrl_round {
-            background-color: #131620;
-            border: 1px solid #202432;
-            border-radius: 18px;
-        }
-        #btn_ctrl_round:hover {
-            background-color: #1d212f;
-            border-color: #38bdf8;
-        }
-        QSlider::groove:horizontal {
-            height: 4px;
-            background: #202432;
-            border-radius: 2px;
-        }
-        QSlider::sub-page:horizontal {
-            background: #38bdf8;
-            border-radius: 2px;
-        }
-        QSlider::handle:horizontal {
-            background: #f8fafc;
-            width: 12px;
-            margin-top: -4px;
-            margin-bottom: -4px;
-            border-radius: 3px;
-        }
-        """
-        self.setStyleSheet(qss)
+        """Erzeugt das Stylesheet aus dem aktiven Skin und färbt alle Symbole neu."""
+        self.setStyleSheet(build_stylesheet())
+        # Eigene Schrift eines Skins; ohne Angabe gilt die Schrift der Anwendung
+        families = THEME.option("font_families")
+        app = QApplication.instance()
+        self.setFont(app_font(families=families) if families else (app.font() if app is not None else app_font()))
+        # Platzhaltertext des Suchfelds: per Palette, QSS kennt dafür keine Eigenschaft. Erst das
+        # Stylesheet anwenden lassen - es setzt beim ersten Polieren die Palette des Feldes neu und
+        # würde die Farbe sonst (nur beim Programmstart) wieder verwerfen.
+        self.search_input.ensurePolished()
+        palette = self.search_input.palette()
+        palette.setColor(QPalette.ColorRole.PlaceholderText, THEME.qcolor("text_muted"))
+        self.search_input.setPalette(palette)
+        self.refresh_icons()
+
+    def set_skin(self, skin_id, persist=True):
+        """Wechselt den Skin im laufenden Fenster (Design-Auswahl). Wiedergabe, Warteschlange,
+        Seite und Bildlaufpositionen bleiben unberührt; der Skin steht danach in settings.json
+        ("skin") und wird beim nächsten Start wieder angewendet."""
+        scroll_bars = [(bar, bar.value()) for area in self.findChildren(QAbstractScrollArea)
+                       for bar in (area.verticalScrollBar(),) if bar.value()]
+        skin_id = THEME.set(sanitize_skin_id(skin_id))
+        self.settings["skin"] = skin_id
+        self._skin_saved = save_json(SETTINGS_FILE, self.settings) if persist else True
+        self.apply_theme()
+        for bar, value in scroll_bars:
+            bar.setValue(value)
+        return skin_id
+
+    def refresh_icons(self):
+        """Ein Durchlauf für alles Skinabhängige, das nicht aus dem Stylesheet kommt:
+        Symbole, generierte Grafiken und bereits erzeugte Listenzeilen."""
+        for job in self._icon_jobs:
+            job()
+        self._sync_playback_icons()
+        self.update_nav_active(self.content_stack.currentIndex())
+        self.update_google_status_ui()
+        self.update_discord_account_ui()
+        for row in self.findChildren(TrackRowWidget):
+            row.refresh_icons()
+        self._sync_design_view()
+        # Selbst gezeichnete Flächen (Hero, Kacheln, Cover, Leerzustände) neu zeichnen
+        for widget in self.findChildren(QWidget):
+            if isinstance(widget, (CoverLabel, ArtCard, HeroBanner, SidebarFrame)):
+                widget.update()
+            elif isinstance(widget, TrackListWidget):
+                widget.viewport().update()
+
+    def _set_play_icon(self, pause):
+        """Wiedergabe-Knopf: Pause-Symbol, solange etwas läuft (oder gerade startet), sonst Wiedergabe.
+        Der gezeigte Zustand wird gemerkt, damit ein Skin-Wechsel genau dasselbe Symbol neu einfärbt."""
+        self._play_icon_pause = bool(pause)
+        self.btn_play_pause.setIcon(IconFactory.pause("on_accent", 22) if pause else IconFactory.play("on_accent", 22))
+
+    def _sync_playback_icons(self):
+        """Setzt die zustandsabhängigen Symbole der Wiedergabeleiste."""
+        if not hasattr(self, "_play_icon_pause"):
+            self._play_icon_pause = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self._set_play_icon(self._play_icon_pause)
+        self._sync_shuffle_ui()
+        self._sync_repeat_ui()
+        self._sync_mute_icon()
+        current = self._current_track()
+        current_id = current.get("id") if isinstance(current, dict) else None
+        self.update_current_fav_ui(
+            current_id is not None and any(isinstance(f, dict) and f.get("id") == current_id for f in self.favorites))
 
     # -------------------------------------------------------------------------
     # Shortcuts
@@ -8568,6 +12904,7 @@ class YPlayerWindow(QMainWindow):
             (Qt.Key.Key_P, self.play_prev, False),
             (Qt.Key.Key_M, self.toggle_mute, False),
             (Qt.Key.Key_F, self.toggle_current_favorite, False),
+            (Qt.Key.Key_D, self.toggle_design_view, False),
         ]
         for key, handler, auto_repeat in bindings:
             shortcut = QShortcut(QKeySequence(key), self, handler)
@@ -8604,14 +12941,10 @@ class YPlayerWindow(QMainWindow):
         if not hasattr(self, "google_card"):
             return
 
-        auto_login_on = self.settings.get("google_auto_login", False)
+        auto_login_on = bool(self.settings.get("google_auto_login", False))
         if hasattr(self, "btn_google_autologin"):
-            if auto_login_on:
-                self.btn_google_autologin.setText("AN")
-                self.btn_google_autologin.setStyleSheet("background-color: #0284c7; color: #ffffff; border: none; font-size: 10px; font-weight: 700; border-radius: 4px;")
-            else:
-                self.btn_google_autologin.setText("AUS")
-                self.btn_google_autologin.setStyleSheet("background-color: #1a1e2b; color: #64748b; border: 1px solid #282e40; font-size: 10px; font-weight: 700; border-radius: 4px;")
+            self.btn_google_autologin.setText("AN" if auto_login_on else "AUS")
+            set_state(self.btn_google_autologin, "on", auto_login_on)
 
         # Während ein Login läuft, darf kein zweiter gestartet werden
         self.btn_google_auth.setEnabled(not self._google_login_running())
@@ -8625,26 +12958,28 @@ class YPlayerWindow(QMainWindow):
 
             pix = self.get_google_avatar_pixmap(32)
             if not pix:
-                pix = IconFactory.google(size=20).pixmap(20, 20)
+                pix = IconFactory.pixmap(IconFactory.google(size=18), 18)
 
             self.google_avatar_lbl.setPixmap(pix)
             self.lbl_google_username.setText(username)
             self.lbl_google_handle.setText(handle)
-            self.lbl_google_status.setText("● GOOGLE VERBUNDEN")
-            self.lbl_google_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #38bdf8; letter-spacing: 0.5px;")
-            self.btn_google_auth.setText("ABMELDEN")
+            self.lbl_google_status.setText("● VERBUNDEN")
+            set_state(self.lbl_google_status, "state", "on")
+            self.btn_google_auth.setText("Abmelden")
+            set_state(self.btn_google_auth, "kind", "danger")
             self.google_card.setToolTip(google_session_storage_label())
             self.btn_nav_playlists.setEnabled(True)
             self.btn_nav_albums.setEnabled(True)
             self.btn_nav_liked.setEnabled(True)
         else:
-            pix = IconFactory.user("#64748b", size=20).pixmap(20, 20)
+            pix = IconFactory.pixmap(IconFactory.google(size=18), 18)
             self.google_avatar_lbl.setPixmap(pix)
-            self.lbl_google_username.setText("GOOGLE KONTO")
+            self.lbl_google_username.setText("Google-Konto")
             self.lbl_google_handle.setText("Nicht angemeldet")
-            self.lbl_google_status.setText("○ NICHT ANGEMELDET")
-            self.lbl_google_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
-            self.btn_google_auth.setText("MIT GOOGLE ANMELDEN")
+            self.lbl_google_status.setText("○ GETRENNT")
+            set_state(self.lbl_google_status, "state", "off")
+            self.btn_google_auth.setText("Anmelden")
+            set_state(self.btn_google_auth, "kind", "primary")
             self.google_card.setToolTip("")
             self.btn_nav_playlists.setEnabled(False)
             self.btn_nav_albums.setEnabled(False)
@@ -8772,7 +13107,8 @@ class YPlayerWindow(QMainWindow):
 
         # Anmelden: Falls bereits Sitzung gespeichert ist (Datei, DPAPI oder
         # Schlüsselbund), sofort wiederverwenden
-        self.lbl_google_status.setText("● VERBINDE...")
+        self.lbl_google_status.setText("● VERBINDE …")
+        set_state(self.lbl_google_status, "state", "busy")
         saved_yt = None if getattr(self, "_google_relogin_needed", False) else build_ytmusic_from_saved()
         if saved_yt:
             self.yt_instance = saved_yt
@@ -8783,7 +13119,7 @@ class YPlayerWindow(QMainWindow):
             return
 
         # Falls keine Sitzung existiert, aus den Browser-Cookies importieren
-        self.lbl_google_status.setText("● VERBINDE MIT BROWSER...")
+        self.lbl_google_status.setText("● LIEST BROWSER …")
         worker = GoogleLoginWorker(
             self.settings.get("google_browser"), self.settings.get("google_browser_profile"),
             self.settings.get("google_browser_last"),
@@ -8900,12 +13236,8 @@ class YPlayerWindow(QMainWindow):
         connected = self.discord_worker.is_connected if hasattr(self, "discord_worker") else False
 
         # Status & Toggle-Button
-        if enabled:
-            self.btn_discord_toggle.setText("AN")
-            self.btn_discord_toggle.setStyleSheet("color: #5865f2; border-color: #5865f2; background-color: rgba(88, 101, 242, 0.12);")
-        else:
-            self.btn_discord_toggle.setText("AUS")
-            self.btn_discord_toggle.setStyleSheet("color: #64748b; border-color: #202432;")
+        self.btn_discord_toggle.setText("AN" if enabled else "AUS")
+        set_state(self.btn_discord_toggle, "on", bool(enabled))
 
         if self.discord_user:
             # Benutzer ist bei Discord angemeldet
@@ -8919,36 +13251,36 @@ class YPlayerWindow(QMainWindow):
             if pix:
                 self.discord_avatar_lbl.setPixmap(pix)
             else:
-                self.discord_avatar_lbl.setPixmap(IconFactory.discord(color="#5865f2", size=20).pixmap(20, 20))
+                self.discord_avatar_lbl.setPixmap(IconFactory.pixmap(IconFactory.discord(color="discord_text", size=18), 18))
 
             self.discord_card.setToolTip("")
             if getattr(self, "_discord_identity_mismatch", False):
-                self.lbl_discord_status.setText("DISCORD: ANDERES KONTO")
-                self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #f43f5e; letter-spacing: 0.5px;")
+                self.lbl_discord_status.setText("● ANDERES KONTO")
+                set_state(self.lbl_discord_status, "state", "mismatch")
                 self.discord_card.setToolTip(
                     "Im Discord-Client ist ein anderes Konto angemeldet als in YPlayer.\n"
                     "Rich Presence ist angehalten. Zum Wechseln des Kontos hier abmelden und neu anmelden.")
             elif not enabled:
-                self.lbl_discord_status.setText("DISCORD: STUMM")
-                self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
+                self.lbl_discord_status.setText("○ STUMM")
+                set_state(self.lbl_discord_status, "state", "off")
             elif connected:
-                self.lbl_discord_status.setText("● DISCORD VERBUNDEN")
-                self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #5865f2; letter-spacing: 0.5px;")
+                self.lbl_discord_status.setText("● VERBUNDEN")
+                set_state(self.lbl_discord_status, "state", "on")
             else:
-                self.lbl_discord_status.setText("DISCORD: BEREIT")
-                self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #8e99ac; letter-spacing: 0.5px;")
+                self.lbl_discord_status.setText("○ BEREIT")
+                set_state(self.lbl_discord_status, "state", "ready")
 
-            self.btn_discord_auth.setText("ABMELDEN")
-            self.btn_discord_auth.setStyleSheet("background-color: #1a1e2b; border: 1px solid #282e40; color: #f43f5e; font-size: 10px; font-weight: 700; padding: 4px;")
+            self.btn_discord_auth.setText("Abmelden")
+            set_state(self.btn_discord_auth, "kind", "danger")
         else:
             # Nicht angemeldet
-            self.lbl_discord_username.setText("DISCORD KONTO")
+            self.lbl_discord_username.setText("Discord-Konto")
             self.lbl_discord_handle.setText("Nicht angemeldet")
-            self.discord_avatar_lbl.setPixmap(IconFactory.discord(color="#64748b", size=20).pixmap(20, 20))
-            self.lbl_discord_status.setText("DISCORD: GETRENNT")
-            self.lbl_discord_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.5px;")
-            self.btn_discord_auth.setText("MIT DISCORD ANMELDEN")
-            self.btn_discord_auth.setStyleSheet("background-color: #5865f2; border: none; color: #ffffff; font-size: 10px; font-weight: 700; padding: 5px; border-radius: 4px;")
+            self.discord_avatar_lbl.setPixmap(IconFactory.pixmap(IconFactory.discord(color="icon_muted", size=18), 18))
+            self.lbl_discord_status.setText("○ GETRENNT")
+            set_state(self.lbl_discord_status, "state", "off")
+            self.btn_discord_auth.setText("Anmelden")
+            set_state(self.btn_discord_auth, "kind", "brand")
 
     def on_discord_connection_changed(self, connected):
         self.update_discord_account_ui()
@@ -9002,7 +13334,7 @@ class YPlayerWindow(QMainWindow):
 
         self.btn_login_discord.setEnabled(False)
         self.lbl_login_status.setText("Verbindungsaufbau zu Discord...")
-        self.lbl_login_status.setStyleSheet("font-size: 11px; color: #38bdf8; font-weight: 700;")
+        set_state(self.lbl_login_status, "state", "busy")
 
         self._discord_login_active = True
         self.discord_login_worker = DiscordLoginWorker()
@@ -9064,18 +13396,18 @@ class YPlayerWindow(QMainWindow):
             self._sync_discord_worker_enabled()
             self.update_discord_account_ui()
             self.lbl_login_status.setText(message)
-            self.lbl_login_status.setStyleSheet("font-size: 11px; color: #10b981; font-weight: 700;")
+            set_state(self.lbl_login_status, "state", "ok")
             self.switch_view(PAGE_HOME)
             self.update_discord_status(self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
         else:
             self.lbl_login_status.setText(message)
-            self.lbl_login_status.setStyleSheet("font-size: 11px; color: #ef4444; font-weight: 600;")
+            set_state(self.lbl_login_status, "state", "error")
 
     def _reset_discord_login_view(self):
         self._retire_discord_login_worker()
         self.btn_login_discord.setEnabled(True)
         self.lbl_login_status.setText("Bereit zur Anmeldung")
-        self.lbl_login_status.setStyleSheet("font-size: 11px; color: #8e99ac; font-weight: 600;")
+        set_state(self.lbl_login_status, "state", "idle")
 
     def skip_discord_login(self):
         # Eine evtl. noch laufende Anmeldung abbrechen, damit sie den Gast-Modus
@@ -9131,6 +13463,8 @@ class YPlayerWindow(QMainWindow):
             self.refresh_favs_view()
         elif index == PAGE_HISTORY:
             self.refresh_hist_view()
+        elif index == PAGE_DESIGN:
+            self._sync_design_view()
 
     def update_nav_active(self, current_page):
         if not hasattr(self, "nav_buttons"):
@@ -9139,10 +13473,9 @@ class YPlayerWindow(QMainWindow):
         parent_pages = {PAGE_PLAYLIST_DETAIL: PAGE_PLAYLISTS, PAGE_ALBUM_DETAIL: PAGE_ALBUMS}
         current_page = parent_pages.get(current_page, current_page)
         for page, btn in self.nav_buttons.items():
-            if page == current_page:
-                btn.setStyleSheet("background-color: #171b26; color: #f8fafc; border-color: #2b3345; font-weight: 700;")
-            else:
-                btn.setStyleSheet("")
+            active = page == current_page
+            set_state(btn, "active", active)
+            btn.setIcon(self._nav_icon_makers[btn]("accent_text" if active else "icon"))
 
     def update_badge_counts(self):
         self.btn_nav_queue.setText(f"  Warteschlange ({len(self.queue)})")
@@ -9227,6 +13560,9 @@ class YPlayerWindow(QMainWindow):
             self._suspend_google_session()
             return
         label.setText(f"Fehler: {message}")
+        failed_list = self._title_lists.get(label)
+        if failed_list is not None:
+            self._set_list_message(failed_list, "Laden fehlgeschlagen", "Bitte versuche es später noch einmal.")
 
     # -------------------------------------------------------------------------
     # Hilfsfunktionen für YouTube-Music-Daten (Felder können fehlen oder None sein)
@@ -9292,6 +13628,7 @@ class YPlayerWindow(QMainWindow):
         self._clear_list(self.list_playlists)
         self.playlists_data = []
         self.lbl_playlists_title.setText("LADE PLAYLISTS...")
+        self._set_list_message(self.list_playlists, "Playlists werden geladen …")
 
         self._start_worker(
             "playlists_worker", PlaylistsWorker(self.yt_instance),
@@ -9304,6 +13641,7 @@ class YPlayerWindow(QMainWindow):
         playlists = playlists[:LIBRARY_COLLECTION_LIMIT]
         self.playlists_data = playlists
         self.lbl_playlists_title.setText(f"MEINE GOOGLE PLAYLISTS ({len(playlists)})")
+        self._set_list_message(self.list_playlists)
 
         rows = []
         for p in playlists:
@@ -9379,6 +13717,7 @@ class YPlayerWindow(QMainWindow):
             self.lbl_pdetail_title.setText(f"{title.upper()} (NICHT VERFÜGBAR)")
             return
         self.lbl_pdetail_title.setText(f"{title.upper()} (LADE TITEL...)")
+        self._set_list_message(self.list_pdetail, "Titel werden geladen …")
 
         self._start_worker(
             "pdetail_worker", PlaylistTracksWorker(self.yt_instance, pid),
@@ -9393,6 +13732,7 @@ class YPlayerWindow(QMainWindow):
         self.current_playlist_tracks = self._convert_ytm_tracks(data.get("tracks"))
 
         self.lbl_pdetail_title.setText(f"{title.upper()} ({len(self.current_playlist_tracks)} TITEL)")
+        self._set_list_message(self.list_pdetail)
         self.populate_list(self.list_pdetail, self.current_playlist_tracks, is_queue=False)
 
     def play_all_playlist_tracks(self):
@@ -9416,6 +13756,7 @@ class YPlayerWindow(QMainWindow):
         self._clear_list(self.list_albums)
         self.albums_data = []
         self.lbl_albums_title.setText("LADE ALBEN...")
+        self._set_list_message(self.list_albums, "Alben werden geladen …")
 
         self._start_worker(
             "albums_worker", AlbumsWorker(self.yt_instance),
@@ -9428,6 +13769,7 @@ class YPlayerWindow(QMainWindow):
         albums = albums[:LIBRARY_COLLECTION_LIMIT]
         self.albums_data = albums
         self.lbl_albums_title.setText(f"MEINE GOOGLE ALBEN ({len(albums)})")
+        self._set_list_message(self.list_albums)
 
         rows = [({
             "id": self._ytm_text(a.get("browseId")),
@@ -9460,6 +13802,7 @@ class YPlayerWindow(QMainWindow):
             self.lbl_adetail_title.setText(f"{title.upper()} (NICHT VERFÜGBAR)")
             return
         self.lbl_adetail_title.setText(f"{title.upper()} (LADE TITEL...)")
+        self._set_list_message(self.list_adetail, "Titel werden geladen …")
 
         self._start_worker(
             "adetail_worker", AlbumTracksWorker(self.yt_instance, bid),
@@ -9476,6 +13819,7 @@ class YPlayerWindow(QMainWindow):
 
         heading = f"{title.upper()} - {artist}" if artist else title.upper()
         self.lbl_adetail_title.setText(f"{heading} ({len(self.current_album_tracks)} TITEL)")
+        self._set_list_message(self.list_adetail)
         self.populate_list(self.list_adetail, self.current_album_tracks, is_queue=False)
 
     def play_all_album_tracks(self):
@@ -9499,6 +13843,7 @@ class YPlayerWindow(QMainWindow):
         self._clear_list(self.list_liked)
         self.current_liked_tracks = []
         self.lbl_liked_title.setText("LADE LIEBLINGSLIEDER...")
+        self._set_list_message(self.list_liked, "Lieblingslieder werden geladen …")
 
         self._start_worker(
             "liked_worker", LikedSongsWorker(self.yt_instance),
@@ -9510,6 +13855,7 @@ class YPlayerWindow(QMainWindow):
         self.current_liked_tracks = self._convert_ytm_tracks(tracks)
 
         self.lbl_liked_title.setText(f"LIEBLINGSLIEDER ({len(self.current_liked_tracks)} TITEL)")
+        self._set_list_message(self.list_liked)
         self.populate_list(self.list_liked, self.current_liked_tracks, is_queue=False)
 
     def play_all_liked_tracks(self):
@@ -9536,6 +13882,7 @@ class YPlayerWindow(QMainWindow):
         self.switch_view(PAGE_SEARCH)
         self.lbl_search_header.setText(f"SUCHE NACH '{q.upper()}'...")
         self._clear_list(self.list_search)
+        self._set_list_message(self.list_search, "Suche läuft …")
         # Alte Treffer dürfen nach einer neuen (oder fehlgeschlagenen) Suche nicht mehr abspielbar sein
         self.search_results = []
 
@@ -9544,13 +13891,21 @@ class YPlayerWindow(QMainWindow):
         self._start_worker(
             "search_worker", SearchWorker(q),
             self.on_search_finished,
-            lambda err: self.lbl_search_header.setText(f"FEHLER: {err}")
+            self._on_search_error
         )
+
+    def _on_search_error(self, err):
+        self.lbl_search_header.setText(f"FEHLER: {err}")
+        self._set_list_message(self.list_search, "Suche fehlgeschlagen", "Prüfe deine Internetverbindung und versuche es erneut.")
 
     def on_search_finished(self, results):
         results = self._sanitize_tracks(results, dedupe=False)
         self.search_results = results
         self.lbl_search_header.setText(f"SUCHERGEBNISSE ({len(results)})")
+        if results:
+            self._set_list_message(self.list_search)
+        else:
+            self._set_list_message(self.list_search, "Keine Treffer", "Versuche es mit einem anderen Suchbegriff.")
         self.populate_list(self.list_search, results, is_queue=False)
 
     def populate_list(self, list_widget, tracks, is_queue=False):
@@ -9761,6 +14116,7 @@ class YPlayerWindow(QMainWindow):
         self.current_artist_lbl.setText(_text(track.get("uploader")))
         self.lbl_stream_status.setText("LÄDT CACHE...")
 
+        self.current_thumb.set_seed(track_id)
         if track_id in self.cached_pixmaps:
             self.current_thumb.setPixmap(self.cached_pixmaps[track_id])
         else:
@@ -10011,7 +14367,7 @@ class YPlayerWindow(QMainWindow):
         self._failed_generation = generation
         self._playback_expected = False
         track_id = log_id((self._current_track() or {}).get("id"))
-        self._guarded(self.btn_play_pause.setIcon, IconFactory.play("#090a0f", 22))
+        self._guarded(self._set_play_icon, False)
         # Es läuft nichts mehr: Discord soll den Titel weder als "spielt" noch als "Pausiert" zeigen
         self._guarded(self._clear_discord_presence)
 
@@ -10134,7 +14490,7 @@ class YPlayerWindow(QMainWindow):
         self._stall_ticks = 0
         self._stall_recoveries = 0
         self._player_do("play")
-        self._guarded(self.btn_play_pause.setIcon, IconFactory.pause("#090a0f", 22))
+        self._guarded(self._set_play_icon, True)
 
         # Vorladen und Aufräumen sind Beiwerk: ein Fehler dort darf den Start nie stören
         for background_step in (self.prefetch_next_track, self.start_cache_prune):
@@ -10257,7 +14613,7 @@ class YPlayerWindow(QMainWindow):
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self._playback_expected = False
             self._player_do("pause")
-            self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
+            self._set_play_icon(False)
             self.lbl_stream_status.setText("PAUSIERT")
             log.debug("Pausiert (Nutzer)")
             self._guarded(self.update_discord_status, is_playing=False)
@@ -10270,7 +14626,7 @@ class YPlayerWindow(QMainWindow):
             self._stall_ticks = 0
             self._stall_recoveries = 0
             self._player_do("play")
-            self.btn_play_pause.setIcon(IconFactory.pause("#090a0f", 22))
+            self._set_play_icon(True)
             self.lbl_stream_status.setText("SPIELT")
             log.debug("Fortgesetzt (Nutzer)")
             self._guarded(self.update_discord_status, is_playing=True)
@@ -10563,9 +14919,9 @@ class YPlayerWindow(QMainWindow):
             # Erst jetzt steht die Dauer fest (Endzeit für Discord); gilt auch für jeden Neustart
             self._guarded(self.update_discord_status, is_playing=True)
         if state == QMediaPlayer.PlaybackState.PlayingState:
-            self.btn_play_pause.setIcon(IconFactory.pause("#090a0f", 22))
+            self._set_play_icon(True)
         else:
-            self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
+            self._set_play_icon(False)
 
     # -------------------------------------------------------------------------
     # Progress & Volume
@@ -10613,7 +14969,8 @@ class YPlayerWindow(QMainWindow):
         self.update_discord_status(is_playing=is_playing)
 
     def on_seek_action(self, action):
-        """Klick in die Leiste oder Tastatur am Regler: dorthin springen (Ziehen läuft über sliderMoved)."""
+        """Tastatur am Regler (Einzel- und Seitenschritt): dorthin springen. Ziehen und der Klick
+        in die Leiste (SeekSlider: Sprung an die Klickstelle) laufen über sliderMoved/sliderReleased."""
         if action == QAbstractSlider.SliderAction.SliderMove.value or self.is_seeking:
             return
         # Der Regler übernimmt den neuen Wert erst nach diesem Signal
@@ -10637,14 +14994,17 @@ class YPlayerWindow(QMainWindow):
         if val > 0 and self.audio_output.isMuted():
             # Lautstärke bewegen hebt die Stummschaltung auf (sonst bliebe es unhörbar)
             self.audio_output.setMuted(False)
-        self.btn_mute.setIcon(IconFactory.volume(muted=(val == 0), color="#8e99ac", size=18))
+        self._sync_mute_icon()
 
     def toggle_mute(self):
         muted = not self.audio_output.isMuted()
         self.audio_output.setMuted(muted)
+        self._sync_mute_icon()
+
+    def _sync_mute_icon(self):
         # Bei Lautstärke 0 bleibt das Symbol auch nach dem Entstummen "stumm"
-        show_muted = muted or self.slider_vol.value() == 0
-        self.btn_mute.setIcon(IconFactory.volume(muted=show_muted, color="#8e99ac", size=18))
+        show_muted = self.audio_output.isMuted() or self.slider_vol.value() == 0
+        self.btn_mute.setIcon(IconFactory.volume(muted=show_muted, color="icon", size=18))
 
     # -------------------------------------------------------------------------
     # Shuffle & Repeat
@@ -10652,40 +15012,34 @@ class YPlayerWindow(QMainWindow):
     def toggle_shuffle(self):
         self.is_shuffle = not self.is_shuffle
         self._shuffle_history = []
-        color = "#38bdf8" if self.is_shuffle else "#8e99ac"
-        self.btn_shuffle.setIcon(IconFactory.shuffle(color, 18))
-        self.btn_shuffle.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);" if self.is_shuffle else "")
+        self._sync_shuffle_ui()
         # Zufall an: laufenden Prefetch abbrechen; Zufall aus: Nachfolger wieder vorladen
         if not self.player.source().isEmpty():
             self.prefetch_next_track()
 
+    def _sync_shuffle_ui(self):
+        self.btn_shuffle.setIcon(IconFactory.shuffle("accent_text" if self.is_shuffle else "icon", 18))
+        set_state(self.btn_shuffle, "active", bool(self.is_shuffle))
+
     def toggle_repeat(self):
-        if self.repeat_mode == "off":
-            self.repeat_mode = "all"
-            self.btn_repeat.setIcon(IconFactory.repeat("#38bdf8", 18, one=False))
-            self.btn_repeat.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);")
-            self.btn_repeat.setToolTip("Wiederholen: Alle")
-        elif self.repeat_mode == "all":
-            self.repeat_mode = "one"
-            self.btn_repeat.setIcon(IconFactory.repeat("#38bdf8", 18, one=True))
-            self.btn_repeat.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);")
-            self.btn_repeat.setToolTip("Wiederholen: 1 Titel")
-        else:
-            self.repeat_mode = "off"
-            self.btn_repeat.setIcon(IconFactory.repeat("#8e99ac", 18, one=False))
-            self.btn_repeat.setStyleSheet("")
-            self.btn_repeat.setToolTip("Wiederholen: Aus")
+        self.repeat_mode = {"off": "all", "all": "one"}.get(self.repeat_mode, "off")
+        self._sync_repeat_ui()
+
+    def _sync_repeat_ui(self):
+        active = self.repeat_mode in ("all", "one")
+        self.btn_repeat.setIcon(IconFactory.repeat("accent_text" if active else "icon", 18, one=self.repeat_mode == "one"))
+        set_state(self.btn_repeat, "active", active)
+        self.btn_repeat.setToolTip({"all": "Wiederholen: Alle", "one": "Wiederholen: 1 Titel"}.get(self.repeat_mode, "Wiederholen: Aus"))
 
     # -------------------------------------------------------------------------
     # Favoriten & Verlauf
     # -------------------------------------------------------------------------
     def update_current_fav_ui(self, is_fav):
         if is_fav:
-            self.btn_fav_current.setIcon(IconFactory.heart(filled=True, color="#38bdf8", size=18))
-            self.btn_fav_current.setStyleSheet("border-color: #38bdf8; background-color: rgba(56, 189, 248, 0.12);")
+            self.btn_fav_current.setIcon(IconFactory.heart(filled=True, color="accent_text", size=18))
         else:
-            self.btn_fav_current.setIcon(IconFactory.heart(filled=False, color="#8e99ac", size=18))
-            self.btn_fav_current.setStyleSheet("")
+            self.btn_fav_current.setIcon(IconFactory.heart(filled=False, color="icon", size=18))
+        set_state(self.btn_fav_current, "active", bool(is_fav))
 
     def toggle_current_favorite(self):
         if self.current_index >= 0 and self.current_index < len(self.queue):
@@ -10804,8 +15158,9 @@ class YPlayerWindow(QMainWindow):
         self.current_artist_lbl.setText("Bereit zum Abspielen")
         self.lbl_stream_status.setText("BEREIT")
         self.current_thumb.setPixmap(QPixmap())
+        self.current_thumb.set_seed(None)
         self.update_current_fav_ui(False)
-        self.btn_play_pause.setIcon(IconFactory.play("#090a0f", 22))
+        self._set_play_icon(False)
         if hasattr(self, "discord_worker"):
             self.discord_worker.clear_track()
 
@@ -10976,8 +15331,7 @@ def _run_app(own_process):
     if icon_path:
         app.setWindowIcon(QIcon(icon_path))
 
-    font = QFont("Plus Jakarta Sans", 10)
-    app.setFont(font)
+    app.setFont(app_font())
 
     window = YPlayerWindow()
     window.exit_watchdog_enabled = own_process
