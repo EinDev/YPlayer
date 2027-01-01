@@ -1,3 +1,6 @@
+import faulthandler
+import sys
+
 from test_skin_chooser import (  # noqa: F401
     audit_skins,
     build_audit_window,
@@ -6,6 +9,11 @@ from test_skin_chooser import (  # noqa: F401
     grab_pages,
     pump,
 )
+
+def say(msg):
+    sys.__stderr__.write("DBG " + msg + "\n")
+    sys.__stderr__.flush()
+
 
 LISTS = ("list_search", "list_queue", "list_hist")
 
@@ -26,6 +34,8 @@ def bbox(a, b):
 
 
 def test_zz_debug(yp, qapp, frozen_clock):  # noqa: F811
+    faulthandler.enable(file=sys.__stderr__)
+    faulthandler.dump_traceback_later(90, exit=False, file=sys.__stderr__)
     out = []
     picks = audit_skins(yp)
     sequence = picks[1:] + picks[:2]
@@ -33,6 +43,7 @@ def test_zz_debug(yp, qapp, frozen_clock):  # noqa: F811
     shots, fonts = [], []
     try:
         for skin_id in sequence:
+            say(f"live switch {skin_id}")
             live.select_skin(skin_id)
             pump(qapp)
             shots.append(grab_pages(yp, qapp, live))
@@ -41,6 +52,7 @@ def test_zz_debug(yp, qapp, frozen_clock):  # noqa: F811
         close_window(live)
     pump(qapp, 5)
     for skin_id, s, lf in zip(sequence, shots, fonts, strict=True):
+        say(f"fresh {skin_id}")
         yp.THEME.set(yp.DEFAULT_SKIN)
         fresh = build_audit_window(yp, qapp, skin_id, False)
         try:
@@ -55,4 +67,7 @@ def test_zz_debug(yp, qapp, frozen_clock):  # noqa: F811
         for page in ("PAGE_SEARCH", "PAGE_PLAYLISTS", "PAGE_QUEUE", "PAGE_HISTORY"):
             a, b = s[page], fshots[page]
             out.append(f"  {page} size={a.width()}x{a.height()} diff(count,x0,x1,y0,y1)={bbox(a, b)}")
+    for line in out:
+        say(line)
+    faulthandler.cancel_dump_traceback_later()
     raise AssertionError("DEBUGOUT\n" + "\n".join(out))
