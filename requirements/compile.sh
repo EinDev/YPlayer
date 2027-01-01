@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 #
 # Erzeugt die Lock-Dateien der Release-Builds aus build.in (und damit aus
 # ../requirements.txt): exakte Versionen plus SHA256-Prüfsummen, getrennt für

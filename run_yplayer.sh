@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 # YPlayer aus dem Quellcode starten - unabhaengig davon, wo das Repository liegt.
 #
 # Interpreter-Suche (der erste Treffer gewinnt):

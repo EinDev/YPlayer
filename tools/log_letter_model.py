@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 """Erzeugt die Tabellen _LOG_LM_* für die Schwärzung in YPlayer.py.
 
 Die Schwärzung muss ohne Schlüsselwort davor entscheiden, ob ein Abschnitt wie

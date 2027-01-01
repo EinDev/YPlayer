@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 """Lizenzangaben der Python-Pakete aus einer Lock-Datei - aus echten Metadaten.
 
     python tools/third_party_notices.py --lock requirements/build-linux-x86_64.txt --table

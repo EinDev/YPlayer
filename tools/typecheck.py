@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 """Statische Typprüfung von YPlayer.py mit mypy - für Linux *und* Windows.
 
     python tools/typecheck.py           prüfen (so läuft es auch in der CI)

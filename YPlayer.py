@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 """
 =============================================================================
  YPlayer - Minimalistischer Nativer YouTube & YouTube Music Player
@@ -597,7 +599,7 @@ _LOG_MARKERS = (LOG_REDACTED, LOG_MASKED, "[E-Mail]", "[IP]", "[ID]", "[Benutzer
 #   * Werte in Anführungszeichen und alles "bis zum Zeilenende" wird von Hand
 #     durchlaufen (_log_value_end), nicht per Muster;
 #   * zusätzlich sieht kein Muster mehr als LOG_CHUNK_LEN Zeichen am Stück.
-# tests/test_logging.py misst die Laufzeit mit feindlichen Eingaben bis 1 MB.
+# tests/test_security_logging.py misst die Laufzeit mit feindlichen Eingaben bis 1 MB.
 # -----------------------------------------------------------------------------
 _LOG_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{1,15})://([^\s'\"<>\\]{1,2048})")
 _LOG_URL_PARTS_RE = re.compile(r"([^/?#]*)([^?#]*)(.*)", re.DOTALL)

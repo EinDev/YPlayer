@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 #
 # Baut YPlayer-x86_64.AppImage aus YPlayer.py (PyInstaller + appimagetool).
 #

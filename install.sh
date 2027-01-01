@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 # YPlayer fuer den aktuellen Benutzer einrichten (Linux, ohne Root-Rechte).
 #
 #   ./install.sh               virtuelle Umgebung (Venv) mit den Abhaengigkeiten,

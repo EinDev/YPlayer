@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 LunaByteGirl
 """Dauertest der Wiedergabe: findet Stellen, an denen die Warteschlange stehen bleibt.
 
     python tools/playback_soak.py --tracks 100 --seed 1 --repeat all --shuffle
