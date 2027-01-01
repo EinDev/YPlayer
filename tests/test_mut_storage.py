@@ -236,8 +236,32 @@ def test_cookie_with_empty_value_is_kept(yp):
 
 def test_cookie_with_ordinary_characters_is_kept(yp):
     import string
-    harmless = string.ascii_letters + string.digits + "-_.~%+/=:!*()'\"@,?&[]{}|^`$#<> "
+    harmless = string.ascii_letters + string.digits + "-_.~%+/=:!*()'\"@,?&[]{}|^`$#<>\\"
+    # der Wert darf jedes sichtbare ASCII-Zeichen außer ";" enthalten - und nichts sonst
+    assert set(harmless) == {chr(c) for c in range(0x21, 0x7f)} - {";"}
     assert yp._is_safe_cookie(_cookie(name="__Secure-3PAPISID", value=harmless)) is True
+    for ch in harmless:
+        assert yp._is_safe_cookie(_cookie(value=f"a{ch}b")) is True, ch
+
+
+@pytest.mark.parametrize("bad", [" ", "\t", "\x1f", "\x7f", "\x80", "ä", "€", "\u2028"])
+def test_cookie_value_outside_visible_ascii_is_rejected(yp, bad):
+    # Leerzeichen, Steuerzeichen und alles jenseits von ASCII: http.client scheiterte sonst erst beim Senden
+    assert yp._is_safe_cookie(_cookie(value=f"a{bad}b")) is False
+    assert yp._is_safe_cookie(_cookie(value=bad)) is False
+
+
+def test_cookie_name_must_be_an_rfc_token(yp):
+    token = "!#$%&'*+.^_`|~-" + "azAZ09"
+    assert yp._is_safe_cookie(_cookie(name=token, value="ab")) is True
+    for ch in "()<>@,:\\\"/[]?={} \tä":
+        assert yp._is_safe_cookie(_cookie(name=f"SI{ch}D", value="ab")) is False, ch
+
+
+def test_cookie_name_and_value_length_limits_are_inclusive(yp):
+    assert yp._is_safe_cookie(_cookie(name="n" * 256, value="v" * 4096)) is True
+    assert yp._is_safe_cookie(_cookie(name="n" * 257, value="v")) is False
+    assert yp._is_safe_cookie(_cookie(name="n", value="v" * 4097)) is False
 
 
 @pytest.mark.parametrize("bad", [";", "\r", "\n", "\x00"])
@@ -431,7 +455,9 @@ def test_failed_quarantine_is_reported_and_does_not_raise(yp, tmp_path, monkeypa
     monkeypatch.setattr(yp.os, "replace", broken_replace)
     assert yp.load_json(target, []) == []
     assert target.exists()
-    assert "Sicherung fehlgeschlagen: schreibgeschützt" in capsys.readouterr().err
+    # der Fehler erscheint als geschwärzte Kurzbeschreibung (Typ + Auszug), nicht als Rohtext
+    assert capsys.readouterr().err == (
+        "[YPlayer] favorites.json ist beschädigt; Sicherung fehlgeschlagen: OSError: schreibgeschützt\n")
 
 
 def test_save_json_failure_is_reported(yp, tmp_path, capsys):
@@ -558,13 +584,21 @@ def test_undeletable_keyring_entry_leaves_a_marker_and_complains_only_if_that_fa
 
 def test_sanitize_tracks_keeps_text_thumbnails_and_replaces_others(yp):
     fn = yp.YPlayerWindow._sanitize_tracks
+    ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd", "eeeeeeeeeee", "fffffffffff", "ggggggggggg"]
+    long_url = "https://i.ytimg.com/vi/" + "x" * (1024 - len("https://i.ytimg.com/vi/"))
     tracks = fn([
-        {"id": "a", "thumbnail": "https://i.ytimg.com/vi/a/hq.jpg"},
-        {"id": "b", "thumbnail": None},
-        {"id": "c", "thumbnail": ["x"]},
-        {"id": "d"},
+        {"id": ids[0], "thumbnail": "https://i.ytimg.com/vi/a/hq.jpg"},
+        {"id": ids[1], "thumbnail": None},
+        {"id": ids[2], "thumbnail": ["x"]},
+        {"id": ids[3]},
+        {"id": ids[4], "thumbnail": "https://evil.example/hq.jpg"},     # fremder Host: Adresse entfällt
+        {"id": ids[5], "thumbnail": long_url},                          # genau TRACK_URL_MAX: bleibt
+        {"id": ids[6], "thumbnail": long_url + "x"},                    # ein Zeichen mehr: entfällt
+        {"id": "a", "thumbnail": "https://i.ytimg.com/vi/a/hq.jpg"},    # keine gültige Video-ID: kein Titel
     ])
-    assert [t["thumbnail"] for t in tracks] == ["https://i.ytimg.com/vi/a/hq.jpg", "", "", ""]
+    assert yp.TRACK_URL_MAX == 1024 and len(long_url) == 1024
+    assert [t["id"] for t in tracks] == ids
+    assert [t["thumbnail"] for t in tracks] == ["https://i.ytimg.com/vi/a/hq.jpg", "", "", "", "", long_url, ""]
 
 
 class _MainApp:
@@ -588,7 +622,7 @@ def _run_main(yp, monkeypatch, platform, warnings=()):
     """Startet main() mit Attrappen; liefert, was währenddessen beobachtet wurde."""
     import ctypes
 
-    seen = {"appid": [], "warnings": []}
+    seen = {"appid": [], "warnings": [], "static": []}
 
     class FakeWindow:
         def show(self):
@@ -604,7 +638,9 @@ def _run_main(yp, monkeypatch, platform, warnings=()):
     monkeypatch.setattr(yp, "QApplication", _MainApp)
     monkeypatch.setattr(yp, "YPlayerWindow", FakeWindow)
     monkeypatch.setattr(yp, "STARTUP_WARNINGS", list(warnings))
-    monkeypatch.setattr(yp.QMessageBox, "warning", lambda *args: seen["warnings"].append(args))
+    # Dialoge laufen nur noch über message_warning (reiner Text); QMessageBox.warning darf niemand rufen
+    monkeypatch.setattr(yp, "message_warning", lambda *args: seen["warnings"].append(args))
+    monkeypatch.setattr(yp.QMessageBox, "warning", lambda *args: seen["static"].append(args))
     monkeypatch.setattr(ctypes, "windll", Windll(), raising=False)
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(yp.sys, "platform", platform)
@@ -629,4 +665,5 @@ def test_main_shows_startup_warnings_in_a_dialog_owned_by_the_window(yp, qapp, m
     seen = _run_main(yp, monkeypatch, "linux", warnings=["Verzeichnis X fehlt", "Verzeichnis Y fehlt"])
     (parent, title, text), = seen["warnings"]
     assert isinstance(parent, seen["window_type"]) and title == "YPlayer"
-    assert "Verzeichnis X fehlt\nVerzeichnis Y fehlt" in text
+    assert text == "Einige Daten können nicht gespeichert werden:\n\nVerzeichnis X fehlt\nVerzeichnis Y fehlt"
+    assert seen["static"] == []

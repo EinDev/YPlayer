@@ -298,6 +298,9 @@ def test_download_exactly_at_the_size_limit_is_accepted(yp, cache, ydl):
 def test_downloader_options_are_pinned(yp, cache, ydl, monkeypatch):
     seen = []
     ydl.action = lambda params, track_id: seen.append(params)
+    # Hilfsprogramme: einmal je Lauf ermittelt (hier vorgegeben), yt-dlp bekommt nur absolute Pfade
+    monkeypatch.setattr(yp, "_HELPER_OPTIONS", {"js_runtimes": {"deno": {"path": "/opt/x/deno"}},
+                                                "ffmpeg_location": "/opt/x/ffmpeg"})
     yp.download_audio_to_cache(VID)
     params = dict(seen[0])
     assert callable(params.pop("match_filter"))
@@ -305,6 +308,9 @@ def test_downloader_options_are_pinned(yp, cache, ydl, monkeypatch):
     assert len(hooks) == 1 and callable(hooks[0])
     assert params == {
         "format": "bestaudio/best",
+        "allowed_extractors": ["youtube"],      # kein anderer Extraktor, auch nicht nach einer Weiterleitung
+        "js_runtimes": {"deno": {"path": "/opt/x/deno"}},
+        "ffmpeg_location": "/opt/x/ffmpeg",
         "max_filesize": 500 * 1024 * 1024,
         "outtmpl": str(cache / f"{VID}.%(ext)s"),
         "quiet": True,

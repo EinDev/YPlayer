@@ -247,7 +247,11 @@ def test_clear_discord_session_reports_but_survives_a_failed_delete(yp, monkeypa
     monkeypatch.setattr(yp, "DISCORD_SESSION_FILE", blocker)
     yp.clear_discord_session()
     assert blocker.exists()
-    assert "Fehler beim Löschen der Discord-Sitzung" in capsys.readouterr().out
+    # Meldungen gehen geschwärzt nach stderr (stdout bleibt leer), mit Typ und Auszug des Fehlers
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("[YPlayer] Fehler beim Löschen der Discord-Sitzung: ")
+    assert captured.err.count("\n") == 1 and "Error" in captured.err.split(": ")[1]
 
 
 # ----------------------------------------------------------------------------
@@ -271,10 +275,12 @@ def test_discord_avatar_download_is_quiet_on_success_and_reports_failure(yp, qap
     monkeypatch.setattr(yp, "CACHE_THUMBS", tmp_path)
     opener.response = FakeResponse(PNG, url="https://cdn.discordapp.com/embed/avatars/3.png")
     assert yp.download_discord_avatar("123", None) == str(tmp_path / "discord_avatar_123.png")
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
     opener.response = FakeResponse(b"kein Bild", url="https://cdn.discordapp.com/embed/avatars/3.png")
     assert yp.download_discord_avatar("123", None) == str(tmp_path / "discord_avatar_123.png")     # alter Cache
-    assert "Discord-Avatar Download fehlgeschlagen" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == "[YPlayer] Discord-Avatar Download fehlgeschlagen.\n"
     assert yp.download_discord_avatar("456", None) is None
 
 

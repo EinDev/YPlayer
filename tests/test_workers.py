@@ -5,6 +5,7 @@ Netzwerkzugriffe (yt_dlp, ytmusicapi, urllib) sind durchgehend gemockt.
 """
 import gc
 import json
+import logging
 import threading
 from unittest.mock import MagicMock
 
@@ -841,10 +842,24 @@ def test_thumbnail_invalid_id_is_ignored(yp, thumbs, urlopen, png, track_id):
     assert urlopen.calls == []
 
 
-def test_thumbnail_callback_exception_does_not_escape(yp, thumbs, urlopen, png):
+def test_thumbnail_callback_exception_does_not_escape(yp, thumbs, urlopen, png, capsys, caplog):
     urlopen.response = FakeResponse(png)
+    calls = []
 
     def boom(tid, data):
+        calls.append((tid, data))
         raise RuntimeError("wrapped C/C++ object has been deleted")
 
-    yp.ThumbnailLoader("https://i.ytimg.com/y.jpg", VID, boom).run()
+    caplog.set_level(logging.DEBUG, logger="yplayer")
+    # run() läuft im Thread-Pool: eine Ausnahme dort beendete das Programm
+    assert yp.ThumbnailLoader("https://i.ytimg.com/y.jpg", VID, boom).run() is None
+    assert calls == [(VID, png)]
+    # Der Fehler wird gemeldet statt verschluckt ...
+    assert capsys.readouterr().err == (
+        "[YPlayer] Thumbnail konnte nicht geladen werden: RuntimeError: wrapped C/C++ object has been deleted\n")
+    assert [r.getMessage() for r in caplog.records if "Thumbnail" in r.getMessage()] == [
+        "Thumbnail konnte nicht geladen werden: RuntimeError: wrapped C/C++ object has been deleted"]
+    # ... und das geladene Bild liegt trotzdem im Cache (der nächste Versuch braucht kein Netz)
+    cache_file = yp.thumb_cache_path("track", VID, "https://i.ytimg.com/y.jpg")
+    assert [p.name for p in thumbs.iterdir()] == [cache_file.name]
+    assert cache_file.read_bytes() == png

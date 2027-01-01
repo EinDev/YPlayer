@@ -78,17 +78,38 @@ def test_firefox_family_is_exactly_firefox_and_librewolf(yp):
 def test_profile_path_is_expanded_but_profile_name_is_passed_verbatim(yp, extract, monkeypatch):
     monkeypatch.setenv("YP_TEST_PROFIL", "ersetzt")
     home = os.path.expanduser("~")
+    # Ein Profil-PFAD gilt nur, wenn der Ordner existiert und die Cookie-Datenbank direkt enthält
+    # (oder unter einem bekannten Profilordner des Browsers liegt)
+    folder = os.path.join(home, "profile", "ersetzt")
+    os.makedirs(folder, exist_ok=True)
+    database = os.path.join(folder, "cookies.sqlite")
+    with open(database, "wb"):
+        pass
+    monkeypatch.setattr(yp, "_browser_profile_roots", lambda browser: [])
     log = object()
-    yp._extract_browser_jar("firefox", os.path.join("~", "profile", "$YP_TEST_PROFIL"), log)
-    yp._extract_browser_jar("chrome", "$YP_TEST_PROFIL", log)       # Name, kein Pfad
-    yp._extract_browser_jar("chrome", "~", log)
-    yp._extract_browser_jar("chrome", "", log)
-    assert extract.calls == [
-        ("firefox", os.path.join(home, "profile", "ersetzt")),
-        ("chrome", "$YP_TEST_PROFIL"),
-        ("chrome", "~"),
-        ("chrome", None),
-    ]
+    try:
+        yp._extract_browser_jar("firefox", os.path.join("~", "profile", "$YP_TEST_PROFIL"), log)
+        yp._extract_browser_jar("chrome", "$YP_TEST_PROFIL", log)       # Name, kein Pfad
+        yp._extract_browser_jar("chrome", "~", log)
+        yp._extract_browser_jar("chrome", "", log)
+        assert extract.calls == [
+            ("firefox", os.path.realpath(folder)),
+            ("chrome", "$YP_TEST_PROFIL"),
+            ("chrome", "~"),
+            ("chrome", None),
+        ]
+        # dieselbe Datei ist für Chromium keine Cookie-Datenbank, und ohne sie ist der Ordner beliebig
+        with pytest.raises(yp._BrowserCookieError) as refused:
+            yp._extract_browser_jar("chrome", os.path.join("~", "profile", "$YP_TEST_PROFIL"), log)
+        assert refused.value.code == "profile"
+        os.unlink(database)
+        with pytest.raises(yp._BrowserCookieError) as refused:
+            yp._extract_browser_jar("firefox", os.path.join("~", "profile", "$YP_TEST_PROFIL"), log)
+        assert refused.value.code == "profile"
+        assert len(extract.calls) == 4
+    finally:
+        import shutil
+        shutil.rmtree(os.path.join(home, "profile"), ignore_errors=True)
 
 
 def test_is_profile_path(yp):
@@ -312,4 +333,5 @@ def test_broken_saved_session_is_reported_on_stderr(yp, extract, monkeypatch, ca
     assert yp.save_json(yp.SESSION_FILE, {"cookie": "__Secure-3PAPISID=abc; SID=1"})
     monkeypatch.setattr(yp, "YTMusic", broken)
     assert yp.build_ytmusic_from_saved() is None
-    assert "Gespeicherte Google-Sitzung konnte nicht geladen werden: Sitzung abgelaufen" in capsys.readouterr().err
+    assert capsys.readouterr().err == (
+        "[YPlayer] Gespeicherte Google-Sitzung konnte nicht geladen werden: RuntimeError: Sitzung abgelaufen\n")

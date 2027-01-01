@@ -211,14 +211,23 @@ def test_discord_mfa_token_is_redacted(yp):
 
 
 def test_uuid_is_redacted_in_upper_case_too(yp):
-    assert yp.redact_log_text("nonce war 3F2B8C1E-9A4D-4E7F-B6A5-0C1D2E3F4A5B.") == f"nonce war {R}."
+    assert yp.redact_log_text("Kennung 3F2B8C1E-9A4D-4E7F-B6A5-0C1D2E3F4A5B.") == f"Kennung {R}."
+    # hinter einem Schlüsselwort ("nonce war …") gehört auch das Satzzeichen zum geschwärzten Wert
+    assert yp.redact_log_text("nonce war 3F2B8C1E-9A4D-4E7F-B6A5-0C1D2E3F4A5B.") == f"nonce war {R}"
 
 
 @pytest.mark.parametrize("text,redacted", [
     ("1" * 31, False), ("1" * 32, True), ("12345678" * 5, True),                    # nur Ziffern: Hex-Regel ab 32
-    ("Zx9vB2nM4cQ7wE1rAzY8uT3", False), ("Zx9vB2nM4cQ7wE1rAzY8uT3i", True),         # gemischt: ab 24 Zeichen
+    ("Zx9vB2nM4cQ", False), ("Zx9vB2nM4cQ7", True),                                 # gemischt, wortlos: ab 12 (11 = Video-ID)
+    ("Zx9vB2nM4cQ7wE1rAzY8uT3", True), ("Zx9vB2nM4cQ7wE1rAzY8uT3i", True),
+    ("abc123xyz789", False), ("Konfiguration12", False),                            # Wörter mit Ziffern bleiben
+    ("xQzRtPlKmNbVcXw", False), ("xQzRtPlKmNbVcXwJ", True),                         # ohne Ziffern: ab 16
+    ("cafe123cafe1234", False), ("cafe1234cafe1234", True),                         # kurze Hex-Werte: ab 16
     ("abc123xyz789" * 2 + "ghijk12", False), ("abc123xyz789" * 2 + "ghijk123", True),   # ohne Großbuchstaben: ab 32
-    ("aB3dE5gH7jK9/mN4bV6cX8zQ1/wE3rT5yU7iO", False),                               # Base64 mit "/": ab 40
+    ("aB3dE5/gH7jK", False), ("aB3dE5/gH7jK9", True),                               # Base64 mit "/": ab 12 ...
+    ("aB3d/E5g/H7jK9", True), ("aB3d/E5g/H7j/K9", False),                           # ... bei höchstens 3 Abschnitten
+    ("aB3d/E5gH/7jK9/mN4b/V6cX8zQ", False), ("aB3d/E5gH/7jK9/mN4b/V6cX8zQ1", True),     # sonst ab 24
+    ("aB3dE5gH7jK9/mN4bV6cX8zQ1/wE3rT5yU7iO", True),
     ("aB3dE5gH7jK9/mN4bV6cX8zQ1/wE3rT5yU7iO9/p", True),
 ])
 def test_length_thresholds_of_the_opaque_value_rules(yp, text, redacted):
