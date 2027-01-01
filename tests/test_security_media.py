@@ -299,7 +299,8 @@ def test_google_avatar_goes_through_guarded_decoder(yp, qapp, window, thumbs, pn
     "https://I.YTIMG.COM:443/x.png",
 ])
 def test_known_image_hosts_are_allowed(yp, url):
-    assert yp._normalize_image_url(url) == url
+    # Das Ergebnis wird aus den geprüften Teilen neu zusammengesetzt: Schema und Host klein geschrieben
+    assert yp._normalize_image_url(url) == url.replace("I.YTIMG.COM", "i.ytimg.com")
 
 
 @pytest.mark.parametrize("url", [

@@ -1,9 +1,8 @@
 """Regressionstests aus der Fuzzing-Kampagne (feste Eingaben, feste Seeds, keine Zusatzpakete).
 
-Teil A: konkrete Eingaben, die in der Kampagne einen Fehler ausgelöst haben. Noch nicht
-        behobene Befunde sind mit xfail(strict=True) markiert: die Suite bleibt grün und
-        meldet sich (XPASS -> Fehler), sobald ein Befund behoben ist - dann die Markierung
-        entfernen.
+Teil A: konkrete Eingaben, die in der Kampagne einen Fehler ausgelöst haben. Alle Befunde
+        sind behoben; ein neuer, noch offener Befund bekäme die Markierung bug() (strenges
+        xfail), bis er behoben ist.
 Teil B: kleine, deterministische Ausgaben der ergiebigsten Eigenschaftsprüfungen.
 
 Die großen Kampagnen (Millionen Fälle, hypothesis, Subprozesse) liegen nicht im Repository.
@@ -35,6 +34,7 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="nutzt ein AF_UN
 
 
 def bug(reason):
+    """Markiert einen noch offenen Befund: die Suite bleibt grün und meldet sich, sobald er behoben ist."""
     return pytest.mark.xfail(strict=True, reason=reason)
 
 
@@ -126,7 +126,6 @@ def test_redact_cookie_run_regex_is_linear(yp):
     assert best(8000) / max(best(2000), 1e-6) < 8
 
 
-@bug("ein Objekt mit kaputtem __str__ als Meldung lässt den Filter (und damit den log-Aufruf) scheitern")
 def test_filter_never_raises_for_unprintable_message(yp):
     class Unprintable:
         def __str__(self):
@@ -139,7 +138,6 @@ def test_filter_never_raises_for_unprintable_message(yp):
 # =============================================================================
 # Teil A - übrige Befunde
 # =============================================================================
-@bug("urllib.request dekodiert %-Folgen im Host (Request.host); geprüft wird aber der undekodierte Name")
 @pytest.mark.parametrize("url", [
     "https://evil.example%2Fi.ytimg.com/",
     "https://evil.example%40i.ytimg.com/",
@@ -153,7 +151,6 @@ def test_image_url_with_percent_encoded_host_is_rejected(yp, url):
     assert yp._normalize_image_url(url) == ""
 
 
-@bug("uuid5() kann einzelne Surrogate nicht kodieren -> UnicodeEncodeError statt Dateiname")
 def test_cache_file_stem_accepts_lone_surrogate(yp):
     assert re.fullmatch(r"[A-Za-z0-9_-]+", yp._cache_file_stem("abc" + SURROGATE))
 
@@ -167,24 +164,20 @@ def test_favorites_with_lone_surrogate_survive_load_save_load(yp, tmp_path):
     assert yp.YPlayerWindow._sanitize_tracks(yp.load_json(path, [])) == tracks
 
 
-@bug("urlencode() der ungeprüften Titel-ID wirft UnicodeEncodeError (einzelnes Surrogat in 'id')")
 def test_discord_activity_with_lone_surrogate_id(yp):
     activity = yp.build_discord_activity({"id": SURROGATE, "title": "x"}, True)
     json.dumps(activity).encode("utf-8")
 
 
-@bug("is_valid_discord_id(0) ist True, discord_avatar_cache_path(0) aber None ('0 or \"\"')")
 def test_discord_id_zero_is_handled_consistently(yp):
     assert yp.is_valid_discord_id(0) == (yp.discord_avatar_cache_path(0) is not None)
 
 
-@bug("_is_youtube_domain((domain or '').lower()) wirft bei Werten, die kein Text sind")
 @pytest.mark.parametrize("value", [1, b"youtube.com", ["youtube.com"]])
 def test_is_youtube_domain_rejects_non_strings(yp, value):
     assert yp._is_youtube_domain(value) is False
 
 
-@bug("os.path.expanduser() kodiert den Benutzernamen: einzelnes Surrogat im Profil -> UnicodeEncodeError")
 def test_expand_profile_path_with_lone_surrogate(yp):
     profile = yp.sanitize_google_browser_profile("~" + SURROGATE + "/profil")
     assert isinstance(yp._expand_profile_path(profile), str)
@@ -201,8 +194,6 @@ def _frame(opcode, payload):
 
 
 @posix_only
-@bug("tief verschachteltes JSON: RecursionError statt DiscordIPCError (Python 3.12/3.13 stürzen damit in "
-     "Threads mit <= 1 MB Stack sogar ab, siehe Bericht)")
 def test_ipc_deeply_nested_json_is_a_protocol_error(yp):
     conn, peer = _ipc_pair(yp)
     try:
@@ -215,7 +206,6 @@ def test_ipc_deeply_nested_json_is_a_protocol_error(yp):
 
 
 @posix_only
-@bug("OSError der Gegenstelle (EPIPE/ECONNRESET) verlässt sendall()/recv() unverpackt statt als DiscordIPCError")
 def test_ipc_broken_pipe_is_reported_as_ipc_error(yp):
     conn, peer = _ipc_pair(yp)
     peer.close()
@@ -226,7 +216,6 @@ def test_ipc_broken_pipe_is_reported_as_ipc_error(yp):
         conn.close()
 
 
-@bug("populate_list: 't_id in fav_ids' wirft TypeError, wenn 'id' nicht hashbar ist (Liste/Dict)")
 def test_populate_list_with_unhashable_id(yp, qapp):
     win = yp.YPlayerWindow()
     try:
@@ -234,6 +223,198 @@ def test_populate_list_with_unhashable_id(yp, qapp):
         assert win.list_search.count() == 2
     finally:
         close_window(win)
+
+
+# =============================================================================
+# Teil A - tief verschachteltes und übergroßes JSON (Befunde 1 und 12)
+# =============================================================================
+DEEP_JSON = [b"[" * 100_000, b'{"a":' * 50_000, b"[" * 4100 + b"]" * 4100, b"[" * 33 + b"]" * 33,
+             b'[{"a":' * 17 + b"1" + b"}]" * 17]
+
+
+def _in_small_thread(function, stack_kb=256):
+    """Führt `function` in einem Thread mit kleinem Stack aus (QThread unter macOS: 512 kB)."""
+    result = []
+    previous = threading.stack_size(stack_kb * 1024)
+    try:
+        thread = threading.Thread(target=lambda: result.append(function()))
+        thread.start()
+        thread.join(30)
+    finally:
+        threading.stack_size(previous)
+    assert result, "Thread hat kein Ergebnis geliefert"
+    return result[0]
+
+
+def test_deep_json_is_rejected_before_the_parser_sees_it(yp, monkeypatch):
+    """CPython 3.12/3.13 stürzen bei '[' * 4100 in einem 512-kB-Thread ab (Exit 139) - der Parser darf nie anlaufen."""
+    def outcomes():
+        seen = []
+        for raw in DEEP_JSON:
+            for data in (raw, raw.decode("ascii")):
+                try:
+                    yp._json_loads(data)
+                    seen.append("ok")
+                except ValueError as e:
+                    seen.append(type(e).__name__ + ": " + str(e))
+        return seen
+
+    parsed = []
+    real_loads = json.loads
+    monkeypatch.setattr(yp.json, "loads", lambda text: parsed.append(len(text)) or real_loads(text))
+    for stack_kb in (256, 512, 1024):
+        seen = _in_small_thread(outcomes, stack_kb)
+        assert len(seen) == 2 * len(DEEP_JSON) and all("verschachtelt" in item for item in seen), seen
+    assert parsed == []
+    # Genau an der Grenze, Klammern in Zeichenketten, maskierte Anführungszeichen: zulässig
+    nested = "[" * yp.JSON_MAX_DEPTH + "]" * yp.JSON_MAX_DEPTH
+    assert yp._json_loads(nested) == real_loads(nested)
+    titles = [{"title": "Lied [Live {" * 20, "x": '\\"[[[' * 50}] * 500
+    assert yp._json_loads(json.dumps(titles).encode("utf-8")) == titles
+    assert yp._json_structure_problem(b'"' + b'\\"[,' * 200_000) is None         # ohne Ende: Sache des Parsers
+    # RecursionError des Parsers selbst (falls die Prüfung je umgangen würde) wird zum ValueError
+    monkeypatch.setattr(yp.json, "loads", lambda text: (_ for _ in ()).throw(RecursionError("tief")))
+    with pytest.raises(ValueError):
+        yp._json_loads("[1]")
+
+
+def test_json_prescan_is_linear_and_bounds_the_number_of_entries(yp):
+    megabytes = 8 * 1024 * 1024
+    hostile = [b"[" * megabytes, b"[]," * (megabytes // 3), b'"' + b'\\"' * (megabytes // 2), b'"' * megabytes, b"\\" * megabytes,
+               b"[" + b'{"a":1},' * (megabytes // 8), b"[" + b'"",' * (megabytes // 3), b"[" * 40 + b'"[",' * 30_000]
+    for raw in hostile:
+        start = time.perf_counter()
+        problem = yp._json_structure_problem(raw)
+        assert time.perf_counter() - start < 1.0, raw[:12]
+        assert problem is None or any(word in problem for word in ("Einträge", "Zeichenketten", "verschachtelt"))
+    # 8 MB aus kleinen Einträgen würden zu Hunderten MB an Objekten: abgelehnt, bevor sie entstehen
+    assert "Einträge" in yp._json_structure_problem(b"[" + b"{}," * 1_000_000 + b"{}]")
+    assert "Zeichenketten" in yp._json_structure_problem(b"[" * 40 + b'""' * 500_000)
+    favorites = [{"id": "dQw4w9WgXcQ", "title": '[, "' * 75, "uploader": "u" * 300, "duration": "3:45",
+                  "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"}] * yp.FAVORITES_MAX
+    assert yp._json_structure_problem(json.dumps(favorites, indent=2).encode("utf-8")) is None
+
+
+@pytest.mark.parametrize("raw", DEEP_JSON + [b"[" + b"0," * 200_000 + b"0]"])
+def test_json_files_and_session_reject_deep_or_huge_documents(yp, tmp_path, capsys, raw):
+    path = tmp_path / "favorites.json"
+    path.write_bytes(raw)
+    assert _in_small_thread(lambda: yp.load_json(path, [])) == []
+    assert not path.exists() and (tmp_path / "favorites.json.corrupt").read_bytes() == raw
+    assert _in_small_thread(lambda: yp._decode_session(raw.decode("ascii"))) is None
+    capsys.readouterr()
+
+
+def test_json_file_with_utf8_bom_is_accepted(yp, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"discord_rpc": True, "titel": "Käse"}).encode("utf-8"))
+    assert yp.load_json(path, {}) == {"discord_rpc": True, "titel": "Käse"}
+    assert path.exists() and not (tmp_path / "settings.json.corrupt").exists()
+    assert yp._decode_session('\ufeff{"cookie": "a=b"}') == yp._decode_session('{"cookie": "a=b"}')
+
+
+def test_save_json_keeps_the_file_when_one_string_has_a_lone_surrogate(yp, tmp_path):
+    path = tmp_path / "data.json"
+    data = {"titel": "Lied " + SURROGATE, "pfad": "/home/x/\udcff.default", "ok": "Käse \U0001f600"}
+    assert yp.save_json(path, data) is True
+    path.read_bytes().decode("utf-8")                               # gültiges UTF-8 auf der Platte
+    assert yp.load_json(path, {}) == data
+    assert yp.save_json(path, {"ok": "Käse"}) and "Käse" in path.read_text(encoding="utf-8")      # sonst unverändert lesbar
+
+
+def test_worker_threads_get_a_larger_stack(yp, qapp):
+    assert yp.WORKER_STACK_BYTES >= 4 * 1024 * 1024
+    for worker in (yp.DiscordLoginWorker(), yp.DiscordRPCWorker()):
+        assert worker.stackSize() == yp.WORKER_STACK_BYTES
+    ran = []
+
+    class Probe(yp._WorkerThread):
+        def run(self):
+            ran.append(threading.current_thread().name)
+
+    probe = Probe()
+    probe.start()
+    assert probe.wait(5000) and ran and probe.stackSize() == yp.WORKER_STACK_BYTES
+    pool = yp.QThreadPool()
+    yp._use_worker_stack(pool)
+    assert pool.stackSize() == yp.WORKER_STACK_BYTES
+
+
+# =============================================================================
+# Teil A - weitere Eingänge für einzelne Surrogate und fremde Typen
+# =============================================================================
+def test_lone_surrogates_at_every_text_entry_point(yp, tmp_path, monkeypatch):
+    text = "a" + SURROGATE + "b\udfff"
+    track = yp.normalize_track({"id": "dQw4w9WgXcQ", "title": text, "uploader": text, "thumbnail": text})
+    json.dumps(track, ensure_ascii=False).encode("utf-8")
+    for function in (yp.clean_text, yp.dialog_text, yp._short_error, yp._text, yp._discord_clean_text, yp.redact_log_text,
+                     yp.sanitize_google_browser_profile, yp.sanitize_google_browser, yp.log_id, yp._cache_file_stem):
+        result = function(text)
+        assert isinstance(result, str)
+    assert yp._cache_file_stem("a/b") == "a_b_" + __import__("uuid").uuid5(__import__("uuid").NAMESPACE_URL, "a/b").hex   # unverändert
+    assert yp._cache_file_stem(text) != yp._cache_file_stem("a" + SURROGATE + "b\udffe")
+    assert yp.thumb_cache_path("track", text, "https://i.ytimg.com/vi/x/hq.jpg").parent == yp.CACHE_THUMBS
+    assert yp.discord_avatar_cache_path(text) is None and yp.get_cached_audio_path(text) is None
+    assert yp._normalize_image_url("https://i.ytimg.com/" + text) in ("", "https://i.ytimg.com/" + text)
+    assert yp._extract_youtube_video_id("https://youtu.be/" + text) is None
+    yp.log_exc(ValueError(text), hide=(text,)).encode("utf-8")
+    user = yp.sanitize_discord_user({"id": "1", "username": text, "global_name": text})
+    monkeypatch.setattr(yp, "DISCORD_SESSION_FILE", tmp_path / "discord_session.json")
+    assert yp.save_discord_session(user) and yp.load_discord_session() == user
+    for profile in ("~" + SURROGATE, "~" + SURROGATE + "/x", "~\x00", "$" + SURROGATE, "%" + SURROGATE + "%"):
+        assert isinstance(yp._expand_profile_path(profile), str)
+        assert isinstance(yp._is_profile_path(profile), bool)
+    activity = yp.build_discord_activity({"id": text, "title": text, "uploader": text, "thumbnail": text}, False)
+    json.dumps(activity).encode("utf-8")
+
+
+@posix_only
+def test_ipc_os_errors_never_escape_unwrapped(yp):
+    for action in ("recv_frame", "read_response", "drain", "send_frame", "handshake"):
+        conn, peer = _ipc_pair(yp)
+        peer.close()
+        conn.sock.close()                                           # EBADF bei jedem weiteren Zugriff
+        try:
+            with pytest.raises(yp.DiscordIPCError):
+                if action == "send_frame":
+                    conn.send_frame(1, {"cmd": "x"})
+                elif action == "handshake":
+                    conn.handshake("123")
+                else:
+                    getattr(conn, action)()
+        finally:
+            conn.close()
+    conn, peer = _ipc_pair(yp)
+    try:
+        with pytest.raises(yp.DiscordIPCError):
+            conn.send_frame(1, {"kaputt": {1, 2}})                  # nicht als JSON darstellbar
+    finally:
+        conn.close()
+        peer.close()
+
+
+def test_populate_list_with_tracks_that_are_not_a_list(yp, qapp):
+    win = yp.YPlayerWindow()
+    try:
+        for tracks in (5, True, "abc", {"id": "x"}, None, b"x"):
+            win.populate_list(win.list_search, tracks)
+            assert win.list_search.count() == 0
+        win.favorites = [{"id": ["x"]}, {"id": "dQw4w9WgXcQ"}, "kaputt"]
+        win.populate_list(win.list_search, ({"id": "dQw4w9WgXcQ", "title": "a"}, {"id": 5}))
+        assert win.list_search.count() == 2
+    finally:
+        close_window(win)
+
+
+def test_accepted_image_url_is_rebuilt_from_checked_parts(yp):
+    assert yp._normalize_image_url("HTTPS://I.YTIMG.COM:443/vi/x/hq.jpg?a=b#frag") == "https://i.ytimg.com:443/vi/x/hq.jpg?a=b"
+    assert yp._normalize_image_url("//i.ytimg.com/vi/x/hq.jpg") == "https://i.ytimg.com/vi/x/hq.jpg"
+    for host in ("i.ytimg.com.", ".i.ytimg.com", "i..ytimg.com", "-i.ytimg.com", "i-.ytimg.com", "i_x.ytimg.com", "a" * 64 + ".ytimg.com",
+                 "i.ytimg.com%2e", "%69.ytimg.com", "i.ytimg.com%00", "xn--%2f.ytimg.com", "i.ytimg.com%2F.evil.example"):
+        assert yp._normalize_image_url(f"https://{host}/x.jpg") == "", host
+    for value in (None, 5, b"i.ytimg.com", "", "I.YTIMG.COM", "i.ytimg.com:443", "a" * 254):
+        assert yp._is_plain_hostname(value) is False
+    assert yp._is_plain_hostname("i9.ytimg.com") and yp._is_plain_hostname("xn--mnchen-3ya.de")
 
 
 # =============================================================================
@@ -697,9 +878,7 @@ def test_ipc_parser_against_hostile_peer(yp):
                 conn.drain()
             outcomes.add("ok")
         except yp.DiscordIPCError:
-            outcomes.add("error")
-        except OSError:
-            outcomes.add("oserror")         # bekannt: siehe test_ipc_broken_pipe_is_reported_as_ipc_error
+            outcomes.add("error")           # nie ein nackter OSError, ValueError oder RecursionError
         assert time.monotonic() - start < 2.0, (action, stream[:16])
         conn.close()
         assert conn.sock.fileno() == -1

@@ -269,8 +269,10 @@ import json
 import ctypes
 import importlib.util
 import ipaddress
+import itertools
 import logging.handlers
 import math
+import operator
 import random
 import platform
 import re
@@ -1701,7 +1703,11 @@ class RedactingFilter(logging.Filter):
         try:
             message = record.getMessage()
         except Exception:
-            message = str(record.msg)
+            try:
+                message = str(record.msg)
+            except Exception:
+                # Auch __str__ der Meldung scheitert: der log-Aufruf darf trotzdem nicht fehlschlagen
+                message = f"<Meldung nicht darstellbar: {type(record.msg).__name__}>"
         record.msg = self._safe(self._line, message)
         record.args = None
         # Auch der Thread-Name steht in jeder Zeile und kann von außen stammen
@@ -2067,6 +2073,67 @@ def _quarantine_corrupt_file(filepath, reason):
 JSON_MAX_BYTES = 8 * 1024 * 1024
 
 
+# Fremdes JSON (Zustandsdateien, geschützte Sitzung, Discord-IPC) wird vor json.loads() auf seine
+# Struktur geprüft. Der C-Parser von CPython steigt je "[" bzw. "{" eine Ebene tiefer in den
+# C-Stack; Python 3.12 und 3.13 prüfen dabei nur das Rekursionslimit, nicht den verfügbaren Stack -
+# in einem Thread mit kleinem Stack (QThread unter macOS: 512 kB) beendet "[" * 4100 den Prozess
+# mit einem Speicherzugriffsfehler, bevor ein RecursionError entsteht. Eigene Daten sind höchstens
+# eine Handvoll Ebenen tief. Die Obergrenze für Einträge begrenzt zudem den Speicher: 8 MB aus
+# "[{},{},…" würden sonst zu Hunderten Megabyte an Python-Objekten (load_json liest bis JSON_MAX_BYTES).
+JSON_MAX_DEPTH = 32
+JSON_MAX_NODES = 100_000                # Klammern und Kommas; 2000 Favoriten kommen auf rund 15 000
+# Zeichenkette samt Maskierungen; ein fehlendes Ende reicht bis zum Schluss ('"?'), damit das Muster an
+# keiner Stelle scheitert und neu ansetzt (sonst quadratisch bei '"' + '\\"' * n).
+_JSON_STRING_RE = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"?', re.DOTALL)
+_JSON_NON_BRACKETS = bytes(sorted(set(range(256)) - set(b"[]{}")))
+_JSON_BRACKET_STEPS = bytes.maketrans(b"[{]}", b"\x02\x02\x00\x00")
+
+
+def _json_structure_problem(raw):
+    """Prüft JSON-Bytes ohne sie zu parsen: None oder der Grund, warum sie nicht geladen werden.
+
+    Linear und ohne Python-Schleife über die Bytes. Gezählt wird außerhalb von Zeichenketten - Titel
+    wie "Lied [Live, 2024" dürfen nicht mitzählen -, deshalb werden diese zuerst entfernt. Die Tiefe
+    ist dann das Maximum der laufenden Summe über die Klammern (öffnend +1, schließend -1).
+    """
+    if raw.count(b"[") + raw.count(b"{") <= JSON_MAX_DEPTH and raw.count(b",") <= JSON_MAX_NODES:
+        return None                     # der Normalfall kleiner Dateien und Frames
+    if raw.count(b'"') - raw.count(b'\\"') > 4 * JSON_MAX_NODES:
+        # Begrenzt zugleich den Aufwand des Entfernens (ein Treffer je Zeichenkette)
+        return f"mehr als {2 * JSON_MAX_NODES} Zeichenketten"
+    bare = _JSON_STRING_RE.sub(b"", raw)
+    opened = bare.count(b"[") + bare.count(b"{")
+    if opened + bare.count(b",") > JSON_MAX_NODES:
+        return f"mehr als {JSON_MAX_NODES} Einträge"
+    if opened <= JSON_MAX_DEPTH:
+        return None
+    steps = bare.translate(_JSON_BRACKET_STEPS, _JSON_NON_BRACKETS)
+    depth = max(map(operator.sub, itertools.accumulate(steps), itertools.count(1)), default=0)
+    if depth > JSON_MAX_DEPTH:
+        return f"tiefer als {JSON_MAX_DEPTH} Ebenen verschachtelt"
+    return None
+
+
+def _json_loads(raw):
+    """json.loads() für fremde Daten (Bytes oder Text); jeder Fehler ist ein ValueError.
+
+    Ein UTF-8-BOM am Anfang (Windows-Editoren) wird akzeptiert.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw)
+        text = raw.decode("utf-8-sig")
+    else:
+        text = raw[1:] if raw.startswith("\ufeff") else raw
+        raw = text.encode("utf-8", "replace")
+    problem = _json_structure_problem(raw)
+    if problem:
+        raise ValueError(f"JSON {problem}")
+    try:
+        return json.loads(text)
+    except RecursionError as e:             # Verteidigung in der Tiefe; die Prüfung oben greift vorher
+        raise ValueError("JSON zu tief verschachtelt") from e
+
+
 def load_json(filepath, default_value):
     """Lädt JSON; bei fehlender, beschädigter, übergroßer oder typfremder Datei wird default_value geliefert."""
     filepath = Path(filepath)
@@ -2078,11 +2145,11 @@ def load_json(filepath, default_value):
         if len(raw) > JSON_MAX_BYTES:
             _quarantine_corrupt_file(filepath, f"größer als {JSON_MAX_BYTES // (1024 * 1024)} MB")
             return default_value
-        data = json.loads(raw.decode("utf-8"))
+        data = _json_loads(raw)
     except FileNotFoundError:
         return default_value
     except ValueError as e:
-        # JSONDecodeError und UnicodeDecodeError: Dateiinhalt ist defekt
+        # JSONDecodeError, UnicodeDecodeError, zu tief oder zu viele Einträge: Dateiinhalt ist defekt
         _quarantine_corrupt_file(filepath, str(e))
         return default_value
     except Exception as e:
@@ -2109,8 +2176,16 @@ def save_json(filepath, data):
         target.parent.mkdir(parents=True, exist_ok=True)
         # mkstemp legt die Datei mit Modus 0600 an
         fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        try:
+            encoded = text.encode("utf-8")
+        except UnicodeEncodeError:
+            # Ein einzelnes Surrogat (abgeschnittenes Emoji, Dateiname mit ungültigen Bytes) lässt sich
+            # nicht als UTF-8 schreiben. Deshalb scheitert nicht die ganze Datei: mit \uXXXX-Schreibweise
+            # bleibt jeder Wert erhalten und die Datei gültiges JSON.
+            encoded = json.dumps(data, indent=2, ensure_ascii=True).encode("ascii")
+        with os.fdopen(fd, "wb") as f:
+            f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, target)
@@ -2444,7 +2519,9 @@ class ClickableCard(QFrame):
 # -----------------------------------------------------------------------------
 def _is_youtube_domain(domain):
     """True nur für youtube.com und dessen Subdomains (kein loser Teilstring-Vergleich)."""
-    domain = (domain or "").lower().lstrip(".")
+    if not isinstance(domain, str):
+        return False
+    domain = domain.lower().lstrip(".")
     return domain == "youtube.com" or domain.endswith(".youtube.com")
 
 
@@ -2575,7 +2652,7 @@ def _decode_session(payload):
     if not isinstance(payload, str) or not payload:
         return None
     try:
-        headers = json.loads(payload)
+        headers = _json_loads(payload)
     except ValueError:
         _session_log("Geschützt gespeicherte Google-Sitzung ist unlesbar.")
         return None
@@ -3136,7 +3213,12 @@ def google_browser_order(browser=GOOGLE_BROWSER_AUTO, preferred=""):
 
 
 def _expand_profile_path(profile):
-    return os.path.expandvars(os.path.expanduser(profile))
+    try:
+        return os.path.expandvars(os.path.expanduser(profile))
+    except (ValueError, KeyError, OSError):
+        # "~<name>" mit einem Namen, den die Benutzerdatenbank nicht einmal entgegennimmt
+        # (einzelnes Surrogat -> UnicodeEncodeError, NUL): dann eben ohne Ersetzung
+        return profile
 
 
 def _is_profile_path(profile):
@@ -4463,6 +4545,21 @@ def _is_allowed_image_host(host, hosts=IMAGE_HOST_SUFFIXES):
     return any(host == suffix or host.endswith("." + suffix) for suffix in hosts)
 
 
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _is_plain_hostname(host):
+    """Nur ein gewöhnlicher DNS-Name in Kleinbuchstaben: Labels aus [a-z0-9-], durch Punkte getrennt.
+
+    Insbesondere kein "%": urllib dekodiert Prozent-Folgen im Host erst beim Verbindungsaufbau
+    ("evil.example%2Fi.ytimg.com" -> "evil.example/i.ytimg.com", über einen HTTP-Proxy als
+    "CONNECT evil.example/i.ytimg.com:443") - geprüft würde dann ein anderer Name als der benutzte.
+    """
+    if not isinstance(host, str) or not 1 <= len(host) <= 253:
+        return False
+    return all(_HOST_LABEL_RE.fullmatch(label) for label in host.split("."))
+
+
 def _normalize_image_url(url, hosts=IMAGE_HOST_SUFFIXES):
     """Nur https-URLs bekannter Bild-Hosts (`hosts`: exakt oder als Subdomain) sind erlaubt.
 
@@ -4485,9 +4582,12 @@ def _normalize_image_url(url, hosts=IMAGE_HOST_SUFFIXES):
         return ""
     if parts.scheme.lower() != "https" or "@" in parts.netloc:
         return ""
-    if port not in (None, 443) or not _is_allowed_image_host(host, hosts):
+    if port not in (None, 443) or not _is_plain_hostname(host) or not _is_allowed_image_host(host, hosts):
         return ""
-    return url
+    # Aus den geprüften Teilen neu zusammensetzen: Abgerufen wird genau der Host, der geprüft wurde -
+    # ohne Fragment, ohne abweichende Schreibweise des Schemas oder der Autorität.
+    netloc = host if port is None else f"{host}:{port}"
+    return urllib.parse.urlunsplit(("https", netloc, parts.path, parts.query, ""))
 
 
 class _ImageRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -4664,7 +4764,10 @@ def _cache_file_stem(raw_id):
     if clean != raw or len(clean) > 120:
         # Wurde die ID verändert oder gekürzt, hält ein Hash sie eindeutig:
         # sonst teilten sich z.B. "a/b" und "a_b" dieselbe Cache-Datei.
-        clean = clean[:80] + "_" + uuid.uuid5(uuid.NAMESPACE_URL, raw).hex
+        # Wie uuid.uuid5(NAMESPACE_URL, raw), aber auch für Text, der kein gültiges UTF-8 ergibt
+        # (einzelne Surrogate): bestehende Cache-Dateien behalten ihren Namen.
+        digest = hashlib.sha1(uuid.NAMESPACE_URL.bytes + raw.encode("utf-8", "surrogatepass")).digest()
+        clean = clean[:80] + "_" + uuid.UUID(bytes=digest[:16], version=5).hex
     return clean
 
 
@@ -4741,6 +4844,22 @@ def is_google_auth_rejection(exc):
     return ytm_http_status(exc) == 401
 
 
+# Stack der Arbeits-Threads. Qt übernimmt sonst die Vorgabe des Systems: 512 kB unter macOS, 1 MB unter
+# Windows - zu wenig für tief rekursive Bibliotheken (JSON-Parser, yt-dlp), deren Überlauf den ganzen
+# Prozess beendet statt eine Ausnahme auszulösen. 8 MB ist die Vorgabe des Haupt-Threads und der
+# Threads unter Linux; reserviert wird nur Adressraum.
+WORKER_STACK_BYTES = 8 * 1024 * 1024
+
+
+def _use_worker_stack(target):
+    """Setzt die Stack-Größe eines QThread oder QThreadPool - nur vor dem Start, nie kleiner als gewählt."""
+    try:
+        if target.stackSize() < WORKER_STACK_BYTES and not (isinstance(target, QThread) and target.isRunning()):
+            target.setStackSize(WORKER_STACK_BYTES)
+    except RuntimeError:
+        pass                            # Qt-Objekt bereits zerstört
+
+
 class _WorkerThread(QThread):
     """Basis für die Worker: hält laufende Threads am Leben und sorgt dafür,
     dass keine Ausnahme aus run() entweicht (PyQt würde sonst abbrechen)."""
@@ -4754,6 +4873,7 @@ class _WorkerThread(QThread):
             except RuntimeError:
                 _ACTIVE_WORKERS.discard(worker)
         _ACTIVE_WORKERS.add(self)
+        _use_worker_stack(self)
         super().start(*args, **kwargs)
 
     def _call_yt(self, method_name, *args, **kwargs):
@@ -5366,7 +5486,8 @@ def build_discord_activity(track, is_playing, position_ms=0, duration_ms=0, now=
     }
 
     if track_id:
-        url = "https://www.youtube.com/watch?" + urllib.parse.urlencode({"v": track_id})
+        # errors="replace": eine ID mit einzelnem Surrogat ergäbe sonst einen UnicodeEncodeError
+        url = "https://www.youtube.com/watch?" + urllib.parse.urlencode({"v": track_id}, errors="replace")
         label = "Auf YouTube anhören"
         if len(url) <= DISCORD_URL_MAX and len(label) <= DISCORD_BUTTON_LABEL_MAX:
             activity["buttons"] = [{"label": label, "url": url}]
@@ -5421,10 +5542,9 @@ def sanitize_discord_user(user):
 
 def discord_avatar_cache_path(user_id):
     """Cache-Pfad des Avatars; None, wenn die ID nicht pfadsicher ist."""
-    uid = str(user_id or "")
-    if not _DISCORD_ID_RE.fullmatch(uid):
-        return None
-    return CACHE_THUMBS / f"discord_avatar_{uid}.png"
+    if not is_valid_discord_id(user_id):
+        return None                     # dieselbe Prüfung wie überall sonst (auch für die Zahl 0)
+    return CACHE_THUMBS / f"discord_avatar_{user_id}.png"
 
 
 # --- Windows: Named Pipe ------------------------------------------------------
@@ -5770,11 +5890,14 @@ class DiscordIPCConnection:
                 time.sleep(min(max(wait, 0.0), 0.02))
                 return None
             return self.handle.read(min(size, avail))
-        self.sock.settimeout(max(wait, 0.001))
         try:
+            self.sock.settimeout(max(wait, 0.001))
             return self.sock.recv(size)
         except socket.timeout:
             return None
+        except OSError as e:
+            # ECONNRESET, EBADF nach close(): für Aufrufer ein Verbindungsfehler wie jeder andere
+            raise DiscordIPCError(f"Verbindung zu Discord unterbrochen ({type(e).__name__}).") from e
 
     def _recv_exact(self, size, deadline):
         buf = bytearray()
@@ -5808,18 +5931,22 @@ class DiscordIPCConnection:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DiscordIPCError("Zeitüberschreitung beim Schreiben an Discord.")
-            if self.is_win:
-                # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
-                # begrenzt die Schleife die Summe aller Teil-Schreibvorgänge.
-                written = self.handle.write(view, timeout=remaining, cancellable=cancellable)
-                if not written:
-                    raise DiscordIPCError("Schreiben auf die Discord-Pipe fehlgeschlagen.")
-            else:
-                self.sock.settimeout(max(min(remaining, DISCORD_IPC_POLL_INTERVAL), 0.001))
-                try:
-                    written = self.sock.send(view)
-                except socket.timeout:
-                    continue
+            try:
+                if self.is_win:
+                    # Jeder einzelne Schreibvorgang hat in _WinPipe eine Frist; zusätzlich
+                    # begrenzt die Schleife die Summe aller Teil-Schreibvorgänge.
+                    written = self.handle.write(view, timeout=remaining, cancellable=cancellable)
+                    if not written:
+                        raise DiscordIPCError("Schreiben auf die Discord-Pipe fehlgeschlagen.")
+                else:
+                    self.sock.settimeout(max(min(remaining, DISCORD_IPC_POLL_INTERVAL), 0.001))
+                    try:
+                        written = self.sock.send(view)
+                    except socket.timeout:
+                        continue
+            except OSError as e:
+                # EPIPE/ECONNRESET (Discord beendet), EBADF: nie als nackter OSError zum Aufrufer
+                raise DiscordIPCError(f"Verbindung zu Discord unterbrochen ({type(e).__name__}).") from e
             view = view[written:]
 
     def recv(self, size):
@@ -5842,9 +5969,12 @@ class DiscordIPCConnection:
         if hasattr(select, "poll"):
             # select.select() scheitert mit ValueError, sobald die Deskriptor-Nummer
             # FD_SETSIZE (1024) erreicht; poll() kennt diese Grenze nicht.
-            poller = select.poll()
-            poller.register(self.sock.fileno(), select.POLLIN | select.POLLPRI)
-            return bool(poller.poll(0))
+            try:
+                poller = select.poll()
+                poller.register(self.sock.fileno(), select.POLLIN | select.POLLPRI)
+                return bool(poller.poll(0))
+            except (OSError, ValueError):
+                return True  # Socket bereits geschlossen: der nächste Lesevorgang meldet es
         # Ohne poll(): einen Blick in den Empfangspuffer werfen, ohne zu blockieren.
         self.sock.setblocking(False)
         try:
@@ -5859,7 +5989,10 @@ class DiscordIPCConnection:
 
     # --- Frames -------------------------------------------------------------
     def send_frame(self, opcode, payload, timeout=None, cancellable=True):
-        data = json.dumps(payload).encode("utf-8")
+        try:
+            data = json.dumps(payload).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as e:
+            raise DiscordIPCError(f"Nachricht an Discord nicht darstellbar ({type(e).__name__}).") from e
         self.sendall(struct.pack("<II", opcode, len(data)) + data, timeout=timeout, cancellable=cancellable)
 
     def recv_frame(self, timeout=None):
@@ -5873,7 +6006,7 @@ class DiscordIPCConnection:
         if not raw:
             return opcode, {}
         try:
-            data = json.loads(raw.decode("utf-8"))
+            data = _json_loads(raw)
         except ValueError as e:
             raise DiscordIPCError(f"Ungültige Daten von Discord: {e}") from e
         if not isinstance(data, dict):
@@ -6138,6 +6271,7 @@ class DiscordLoginWorker(QThread):
 
     def __init__(self, client_id=DISCORD_CLIENT_ID):
         super().__init__()
+        _use_worker_stack(self)
         self.client_id = str(client_id)
         self._cancel_event = threading.Event()
 
@@ -6222,6 +6356,7 @@ class DiscordRPCWorker(QThread):
 
     def __init__(self, client_id=DISCORD_CLIENT_ID):
         super().__init__()
+        _use_worker_stack(self)
         self.client_id = str(client_id)
         self.enabled = True
         self.running = True
@@ -6615,10 +6750,12 @@ class YPlayerWindow(QMainWindow):
         # Threading
         self.thread_pool = QThreadPool()
         self.thread_pool.setMaxThreadCount(4)
+        _use_worker_stack(self.thread_pool)
         # Eigener Pool für Thumbnails: hängende Bild-Abrufe dürfen weder das Vorladen
         # des nächsten Titels noch die Cache-Bereinigung blockieren.
         self.thumb_pool = QThreadPool()
         self.thumb_pool.setMaxThreadCount(4)
+        _use_worker_stack(self.thumb_pool)
         self._thumb_prune_at = None     # Zeitpunkt der letzten Thumbnail-Cache-Bereinigung
         self.thumb_loaded_signal.connect(self.on_thumb_loaded)
         self.thumb_image_signal.connect(self._apply_thumbnail)
@@ -8980,7 +9117,7 @@ class YPlayerWindow(QMainWindow):
         self.populate_list(self.list_search, results, is_queue=False)
 
     def populate_list(self, list_widget, tracks, is_queue=False):
-        tracks = [t for t in (tracks or []) if isinstance(t, dict)]
+        tracks = [t for t in (tracks if isinstance(tracks, (list, tuple)) else []) if isinstance(t, dict)]
         gen = getattr(list_widget, "_populate_gen", 0) + 1
         list_widget._populate_gen = gen
         list_widget.clear()
@@ -9001,7 +9138,7 @@ class YPlayerWindow(QMainWindow):
             current_id = None
             if 0 <= self.current_index < len(self.queue) and isinstance(self.queue[self.current_index], dict):
                 current_id = self.queue[self.current_index].get("id")
-            fav_ids = {f.get("id") for f in self.favorites if isinstance(f, dict)}
+            fav_ids = {f.get("id") for f in self.favorites if isinstance(f, dict) and isinstance(f.get("id"), str)}
 
             end = min(start + self.POPULATE_BATCH, len(tracks))
             for i in range(start, end):
@@ -9011,7 +9148,7 @@ class YPlayerWindow(QMainWindow):
                 track = tracks[i]
                 t_id = track.get("id")
                 is_playing = t_id is not None and t_id == current_id
-                is_fav = t_id is not None and t_id in fav_ids
+                is_fav = isinstance(t_id, str) and t_id in fav_ids
 
                 row = TrackRowWidget(track, is_queue=is_queue, is_playing=is_playing, is_fav=is_fav)
                 row.play_requested.connect(self.play_track_now)
