@@ -1008,6 +1008,98 @@ def test_rpc_worker_stop_is_prompt_with_hung_peer(yp, qapp, monkeypatch, handsha
         server.close()
 
 
+def _record_set_activity(worker):
+    """Zeichnet jeden Aufruf von _set_activity auf: (Aktivität, Schlüsselwörter, Ergebnis, Dauer)."""
+    calls = []
+    real_set_activity = worker._set_activity
+
+    def set_activity(activity, **kwargs):
+        started = time.monotonic()
+        result = real_set_activity(activity, **kwargs)
+        calls.append((activity, kwargs, result, time.monotonic() - started))
+        return result
+
+    worker._set_activity = set_activity
+    return calls
+
+
+def test_rpc_worker_stop_clears_activity_while_the_reply_is_still_pending(yp, qapp, monkeypatch):
+    """stop() trifft den Worker beim Warten auf die Antwort zu SET_ACTIVITY: die Aktivität wird trotzdem
+    ausdrücklich gelöscht (die Nachricht war vollständig gesendet, die Verbindung steht noch)."""
+    server = FakeDiscord(reply=False)   # Handshake ok, danach keine Antworten mehr
+    monkeypatch.setattr(yp, "find_discord_sockets", lambda: [server.path])
+    waiting = Entered(monkeypatch, yp.DiscordIPCConnection, "read_response",
+                      when=lambda nonce=None, timeout=None: nonce is not None)
+    worker = yp.DiscordRPCWorker()
+    calls = _record_set_activity(worker)
+    states = Results()
+    worker.connection_changed.connect(states.add, type=yp.Qt.ConnectionType.DirectConnection)
+    try:
+        worker.update_track(TRACK, True)
+        worker.start()
+        assert wait_for(lambda: len(server.activities()) == 1)
+        assert waiting.wait()               # Worker wartet jetzt auf die Antwort, die nie kommt
+        assert worker._mid_frame is False
+        start = time.monotonic()
+        worker.stop()
+        elapsed = time.monotonic() - start
+        assert worker.isFinished()
+        # nicht die Frist der Antwort, höchstens die knappe Frist des Abschieds
+        assert elapsed < yp.DISCORD_IPC_TIMEOUT
+        (sent, sent_kwargs, sent_ok, _), (farewell, kwargs, farewell_ok, took) = calls
+        assert sent["details"] == "Song" and sent_kwargs == {} and sent_ok is False     # Warten abgebrochen
+        assert farewell is None and farewell_ok is True
+        assert kwargs == {"wait_reply": False, "timeout": yp.DISCORD_IPC_EXIT_TIMEOUT, "cancellable": False}
+        assert took < yp.DISCORD_IPC_EXIT_TIMEOUT + 1.0
+        # Discord hat das Löschen wirklich erhalten, als eigene, vollständige Nachricht
+        assert wait_for(lambda: len(server.activities()) == 2)
+        assert server.activities()[-1] is None
+        assert [op for op, _payload in server.frames] == [1, 1]
+        assert worker.sock is None and not worker.is_connected
+        assert states.calls == [(True,), (False,)]      # genau eine Verbindung, kein Neuaufbau dazwischen
+        assert server.handshakes == 1
+    finally:
+        worker.stop()
+        worker.wait(10000)
+        server.close()
+
+
+def test_rpc_worker_sends_no_farewell_into_a_half_written_message(yp, qapp, monkeypatch):
+    """stop() trifft den Worker mitten im Senden: ein Abschied würde den Nachrichtenrahmen zerstören."""
+    server = HungDiscord(handshake=True)
+    monkeypatch.setattr(yp, "find_discord_sockets", lambda: [server.path])
+    monkeypatch.setattr(yp, "build_discord_activity", lambda *a, **k: {"details": "y" * 2_000_000})
+    hung = _entered_hung_call(yp, monkeypatch, True)
+    worker = yp.DiscordRPCWorker()
+    calls = _record_set_activity(worker)
+    try:
+        worker.update_track(TRACK, True)
+        worker.start()
+        assert wait_for(lambda: len(server.conns) == 1 and server.ready)
+        assert hung.wait()                  # Worker hängt in send()
+        assert worker._mid_frame is True
+        worker.stop()
+        assert worker.isFinished()
+        (activity, kwargs, result, _), = calls          # kein zweiter Aufruf mit None
+        assert activity == {"details": "y" * 2_000_000} and kwargs == {} and result is False
+        assert worker._mid_frame is True and worker.sock is None and not worker.is_connected
+    finally:
+        worker.stop()
+        worker.wait(10000)
+        server.close()
+
+
+def test_rpc_worker_lost_connection_without_stop_reconnects_instead_of_ending(yp, rpc, fake_discord):
+    """Der vorzeitige Ausstieg aus der Schleife gilt nur für stop(): sonst wird neu verbunden."""
+    rpc.update_track(TRACK, True)
+    rpc.start()
+    assert wait_for_idle(rpc)
+    assert len(fake_discord.activities()) == 1
+    fake_discord.drop_clients()
+    assert wait_for(lambda: fake_discord.handshakes == 2 and len(fake_discord.activities()) == 2, timeout=20)
+    assert rpc.isRunning() and fake_discord.activities()[-1]["details"] == "Song"
+
+
 def test_rpc_worker_skips_exit_clear_when_discord_does_not_take_it(yp, qapp, monkeypatch):
     # Verbunden und untätig, aber Discord liest nicht mehr: das Löschen der Aktivität
     # beim Beenden darf höchstens DISCORD_IPC_EXIT_TIMEOUT kosten.

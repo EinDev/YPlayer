@@ -852,10 +852,6 @@ def test_type_names_in_quotes_stay_only_when_asked(yp):
     assert yp._log_exception_text("", "Objekt 'NoneType'") == f"Objekt '{M}'"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Lücke in _mask_quoted: _LOG_QUOTED_RE erfasst höchstens 300 Zeichen Inhalt. Eine längere Zeichenkette in "
-    "Anführungszeichen (Beschreibung, lange Suchanfrage) bleibt unmaskiert, und log_exc gibt ihre ersten "
-    "~200 Zeichen aus. Kein Geheimnis (die Schwärzung läuft davor), aber persönlicher Text."))
 def test_overlong_quoted_content_is_masked_too(yp):
     text = yp.log_exc(ValueError("Fehler bei '" + "mein geheimer titel " * 20 + "' Ende"))
     assert "geheimer titel" not in text
@@ -1001,10 +997,14 @@ def test_traceback_exception_lines_are_recognised_exactly(yp):
     assert yp._redact_traceback("KeyError 'a b'") == f"  | KeyError '{M}'"
     assert yp._redact_traceback("KeyError:'a b'") == f"  | KeyError:'{M}'"
     assert yp._redact_traceback("KeyError") == "  | KeyError"
-    # eine Rahmenzeile beendet den Ausnahmetext und bleibt, wie sie ist
+    # eine Zeile, die wie eine Rahmenzeile aussieht, beendet den Ausnahmetext NICHT: sie ist selbst
+    # Ausnahmetext (aus Daten) und wird samt der eingerückten Zeile danach maskiert
     frame = '  File "<string von x>", line 1, in <module>'
     assert yp._redact_traceback(f"KeyError: x\n{frame}\n    a = 'b c'").split("\n") == [
-        "  | KeyError: x", "  | " + frame, "  |     a = 'b c'"]
+        "  | KeyError: x", f'  |   File "{M}", line 1, in <module>', f"  |     a = '{M}'"]
+    # unter einer Kopfzeile dagegen ist sie eine Rahmenzeile und bleibt, wie sie ist
+    assert yp._redact_traceback(f"Traceback (most recent call last):\n{frame}\n    a = 'b c'\nKeyError: x").split("\n") == [
+        "  | Traceback (most recent call last):", "  | " + frame, "  |     a = 'b c'", "  | KeyError: x"]
 
 
 def test_failed_redaction_never_lets_the_raw_text_through(yp):

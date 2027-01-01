@@ -303,6 +303,16 @@ def test_filter_survives_an_unformattable_traceback(yp, monkeypatch):
     def broken(exc_info):
         raise RuntimeError("Formatierung kaputt")
 
+    def broken_marked(exc_type, exc, tb):
+        raise RuntimeError("Markierung kaputt")
+
+    # Scheitert nur der eigene (markierte) Traceback, liefert der Formatierer von logging den Text
+    monkeypatch.setattr(yp, "_format_exception_marked", broken_marked)
+    assert yp.RedactingFilter().filter(record) is True
+    assert record.exc_text == "  | ValueError: geheim" and record.exc_info is None
+    # Scheitern beide, steht dort ein fester Text - der log-Aufruf selbst scheitert nie
+    record = logging.LogRecord("yplayer", logging.ERROR, __file__, 1, "kaputt", None, None)
+    record.exc_info = (ValueError, ValueError("geheim"), None)
     monkeypatch.setattr(yp.RedactingFilter._formatter, "formatException", broken)
     assert yp.RedactingFilter().filter(record) is True
     assert record.exc_text == "  | Traceback nicht darstellbar" and record.exc_info is None

@@ -323,6 +323,8 @@ def sandbox(tmp_path_factory):
     (root / "tools").mkdir()
     for name in ("YPlayer.py", "conftest.py", "tests/conftest.py", "tools/check_test_run.py"):
         shutil.copy(REPO_ROOT / name, root / name)
+    # Eigene Konfiguration: keine pytest.ini/pyproject.toml weiter oben im Dateisystem mischt sich ein
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     return root
 
 

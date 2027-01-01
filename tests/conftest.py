@@ -125,6 +125,11 @@ def _is_xdist_worker(config):
     return hasattr(config, "workerinput")
 
 
+def _is_distributed(config):
+    """pytest-xdist: der steuernde Prozess sammelt nicht selbst - dort ist kein Zählvergleich möglich."""
+    return _is_xdist_worker(config) or config.pluginmanager.hasplugin("dsession")
+
+
 def pytest_sessionstart(session):
     _RUN.update(started=True, finished=False, collected=None, ran=0)
     if not _is_xdist_worker(session.config):
@@ -164,7 +169,8 @@ def pytest_sessionfinish(session, exitstatus):
         return
     problems = []
     collected, ran = _RUN["collected"], _RUN["ran"]
-    if collected is not None and ran != collected and not _run_was_cut_short(session):
+    if (collected is not None and ran != collected and not _run_was_cut_short(session)
+            and not _is_distributed(session.config)):
         problems.append(f"{ran} von {collected} gesammelten Tests sind gelaufen")
     if _EXIT_ATTEMPTS:
         problems.append("nicht gemeldete Versuche, den Prozess zu beenden: " + "; ".join(_EXIT_ATTEMPTS))
