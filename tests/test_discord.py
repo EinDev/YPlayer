@@ -1517,7 +1517,7 @@ def test_account_ui_tolerates_odd_session_data(yp, win, rec):
     win.discord_user = {"id": 5, "username": None, "global_name": 123}
     win.update_discord_account_ui()
     assert win.lbl_discord_username.text() == "123"
-    assert win.btn_discord_auth.text() == "ABMELDEN"
+    assert win.btn_discord_auth.text() == "Abmelden"
 
 
 def test_toggle_persists_and_only_enables_when_logged_in(yp, win, rec):

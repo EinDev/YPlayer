@@ -545,7 +545,13 @@ def test_no_static_qmessagebox_calls_remain(yp):
 
     source = (REPO_ROOT / "YPlayer.py").read_text(encoding="utf-8")
     assert re.findall(r"QMessageBox\.(?:information|warning|question|critical|about)\(", source) == []
-    assert len(re.findall(r"\bQMessageBox\(", source)) == 1    # nur in _build_message_box
+    assert re.findall(r"QtMessageBox\.(?:information|warning|question|critical|about)\(", source) == []
+    # Die eigene Klasse (gestaltet und entschärft) ist die einzige Stelle: ihre Definition ...
+    assert re.findall(r"\bQMessageBox\(.*", source) == ["QMessageBox(QtMessageBox):"]
+    # ... und genau ein Ort, an dem sie gebaut wird (QMessageBox.build, von _build_message_box benutzt)
+    assert re.findall(r"\bQtMessageBox\(", source) == []
+    assert len(re.findall(r"\bQMessageBox\.build\(", source)) == 1
+    assert len(re.findall(r"\bbox = cls\(parent\)", source)) == 1
 
 
 def test_failed_login_dialog_shows_library_error_as_plain_short_text(yp, qapp, window, shown_boxes, monkeypatch):
@@ -695,7 +701,7 @@ def test_single_401_drops_the_session_in_memory_but_keeps_the_stored_one(yp, qap
 
     assert yt.calls == ["get_library_playlists", "get_account_info"]
     assert stored_session.exists() and yp.GOOGLE_ACCOUNT_FILE.exists()
-    assert window.btn_google_auth.text() == "MIT GOOGLE ANMELDEN"
+    assert window.btn_google_auth.text() == "Anmelden"
     assert window.content_stack.currentIndex() == yp.PAGE_HOME
     assert [(kind, title) for kind, title, _text in dialog_log] == [("warning", "Google-Sitzung abgelaufen")]
     assert "erneut an" in dialog_log[0][2]
@@ -831,7 +837,7 @@ def test_reconnecting_discord_peer_with_other_id_does_not_replace_identity(yp, q
     # Rich Presence ist angehalten, und zwar erkennbar
     assert win.enabled_states[-1] is False
     assert win.discord_worker.current_activity is None
-    assert win.lbl_discord_status.text() == "DISCORD: ANDERES KONTO"
+    assert win.lbl_discord_status.text() == "● ANDERES KONTO"
     assert "anderes Konto" in win.discord_card.toolTip()
     win.update_discord_status(True)
     assert win.discord_worker.current_activity is None
@@ -843,7 +849,7 @@ def test_same_discord_id_still_refreshes_profile(yp, qapp, discord_window):
     assert win.discord_user["username"] == "victim_neu"
     assert win.discord_user["logged_in_at"] == 1700000000
     assert json.loads(yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8"))["username"] == "victim_neu"
-    assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"
+    assert win.lbl_discord_status.text() != "● ANDERES KONTO"
     assert win.enabled_states == [] or win.enabled_states[-1] is True
 
 
@@ -851,7 +857,7 @@ def test_late_avatar_of_another_account_is_ignored_without_stopping_presence(yp,
     win = discord_window
     win.on_discord_user_authenticated(dict(OTHER, avatar_path="/tmp/x.png"))
     assert win.discord_user["id"] == "42"
-    assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"
+    assert win.lbl_discord_status.text() != "● ANDERES KONTO"
     assert win.enabled_states == []
 
 
@@ -869,7 +875,7 @@ def test_identity_change_needs_an_explicit_login(yp, qapp, discord_window):
     assert win.discord_user["id"] == OTHER["id"]
     assert json.loads(yp.DISCORD_SESSION_FILE.read_text(encoding="utf-8"))["id"] == OTHER["id"]
     assert win.enabled_states[-1] is True
-    assert win.lbl_discord_status.text() != "DISCORD: ANDERES KONTO"
+    assert win.lbl_discord_status.text() != "● ANDERES KONTO"
 
 
 # -----------------------------------------------------------------------------
@@ -1374,3 +1380,18 @@ def test_main_leaves_the_working_directory_before_anything_else(yp, monkeypatch)
     with pytest.raises(RuntimeError):
         yp.main()
     assert order == ["cwd", "logging"]
+
+
+def test_discord_account_mismatch_is_a_themed_state(yp, qapp, window):
+    """„ANDERES KONTO“ wird wie jeder Zustand über das Stylesheet gefärbt, nicht mit einer Farbe im Code."""
+    window.discord_user = {"id": "42", "username": "victim", "global_name": "Victim"}
+    window._discord_identity_mismatch = True
+    window.update_discord_account_ui()
+    assert window.lbl_discord_status.text() == "● ANDERES KONTO"
+    assert window.lbl_discord_status.property("state") == "mismatch"
+    assert '#discord_status[state="mismatch"]' in yp.QSS_TEMPLATE.template
+    assert window.lbl_discord_status.styleSheet() == ""
+    window._discord_identity_mismatch = False
+    window.update_discord_account_ui()
+    assert window.lbl_discord_status.property("state") in ("on", "ready", "off")
+    assert window.discord_card.toolTip() == ""

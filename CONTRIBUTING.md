@@ -74,6 +74,12 @@ Der Dauertest braucht `ffmpeg` und läuft in Echtzeit (Minuten), gehört also ni
 - Neue Protokollzeilen (`log.info(...)` usw.) nennen Video-IDs, Zähler und Fehlertypen – nie Titel, Suchanfragen, Kontonamen, Cookies oder Header. Fehlertexte von Bibliotheken laufen über `log_exc(e)` (Typ plus kurzer, bereinigter Auszug); wiederholt eine Bibliothek in ihren Fehlertexten private Eingaben wie die Suchanfrage, wird mit `log_exc_type(e, …)` nur Typ und feste Einordnung protokolliert. Meldungen fürs Terminal gehen über `_eprint(...)`, nie über `print(..., file=sys.stderr)` – nur so sind sie geschwärzt. Der Schwärzungsfilter ist das Sicherheitsnetz dahinter, kein Ersatz: Er erkennt Formen, keinen freien Text.
 - Reguläre Ausdrücke der Schwärzung müssen in linearer Zeit laufen (Python kennt kein Zeitlimit für `re`, und `re` blockiert die ganze Oberfläche): keine verschachtelten Wiederholungen, keine überlappenden Alternativen, Wiederholungen begrenzt oder nur am Anfang eines Laufs beginnend; Werte in Anführungszeichen werden von Hand durchlaufen. Die Regeln stehen über den Mustern in `YPlayer.py`; `tests/test_security_logging.py` misst jede Familie feindlicher Eingaben bis 1 MB – neue Muster dort ergänzen.
 
+## Designs (Skins)
+
+- Farben stehen ausschließlich in den `register_skin(...)`-Aufrufen und in `BRAND_COLORS` (`YPlayer.py`, Abschnitt „Designs (Skins)“). Überall sonst werden Token-Namen verwendet: im `QSS_TEMPLATE` als `$token`, bei Symbolen als `IconFactory.play("on_accent", 22)`. `tests/test_skins.py` schlägt fehl, sobald anderswo ein `#rrggbb` oder ein zweiter `setStyleSheet`-Aufruf auftaucht.
+- Zustände (aktiv, an, spielt, Fehler) werden als dynamische Eigenschaft gesetzt (`set_state(widget, "active", True)`) und im Stylesheet über `[active="true"]` gestaltet – nicht über Farben im Code.
+- Ein neues Design ist ein eigener `register_skin(...)`-Block am Ende der Liste: 14 Farb-Tokens (`SKIN_COLOR_TOKENS`) plus optionale Form-Angaben (`SKIN_OPTION_DEFAULTS`: Radius, Rahmenstärke, Laufweite, Seitenleiste, Hero-Stil, Motiv oder eigener Motiv-Zeichner `art`). Hover-, Akzent- und Verlaufsfarben leitet `build_palette()` daraus ab. Die Kontrastprüfung läuft automatisch über alle angemeldeten Designs.
+
 ## Abhängigkeiten
 
 Hintergrund und Tabelle der Dateien stehen in der [README](README.md#abhängigkeiten-der-release-builds-lock-dateien); hier die Arbeitsschritte.

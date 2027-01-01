@@ -1147,3 +1147,178 @@ def test_real_seek_to_the_very_end_still_advances(yp, real, qapp, media):
     win.slider_progress.setValue(1000)          # Regler ganz nach rechts
     win.on_seek_released()
     assert wait_until(qapp, lambda: win.current_index == 1, timeout=8)
+
+
+def _mouse(widget, kind, x, y=None, button=None):
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtWidgets import QApplication
+
+    left = Qt.MouseButton.LeftButton
+    button = left if button is None else button
+    buttons = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseButtonRelease else left
+    pos = QPointF(x, widget.height() / 2 if y is None else y)
+    event = QMouseEvent(kind, pos, widget.mapToGlobal(pos), button if kind != QEvent.Type.MouseMove else Qt.MouseButton.NoButton,
+                        buttons, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(widget, event)
+
+
+def test_click_in_the_groove_seeks_to_the_click_position(yp, cwin, qapp):
+    """Ein Klick in die Leiste springt genau dorthin - nicht nur einen Seitenschritt weiter."""
+    from PyQt6.QtCore import QEvent
+
+    win = cached_queue(yp, cwin, [165])
+    win.play_index(0)
+    win.player.dur = 200000
+    slider = win.slider_progress
+    assert isinstance(slider, yp.SeekSlider)
+    slider.resize(500, 24)
+    slider.setValue(100)
+    seeks = len(win.player.seeks)
+
+    _mouse(slider, QEvent.Type.MouseButtonPress, 375)          # drei Viertel der Leiste
+    assert win.is_seeking and slider.isSliderDown()
+    assert len(win.player.seeks) == seeks                      # gesprungen wird beim Loslassen
+    assert 700 <= slider.value() <= 800
+    clicked = slider.value()
+    # Eine Positionsmeldung des Players darf den Regler jetzt nicht zurückholen
+    win.on_position_changed(20000)
+    assert slider.value() == clicked
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 375)
+    assert not win.is_seeking and not slider.isSliderDown()
+    assert win.player.seeks[-1] == int(clicked / 1000 * 200000)
+
+    # Mit gehaltener Taste lässt sich von der Klickstelle aus weiterziehen
+    _mouse(slider, QEvent.Type.MouseButtonPress, 100)
+    low = slider.value()
+    assert 150 <= low <= 250
+    _mouse(slider, QEvent.Type.MouseMove, 250)
+    assert 450 <= slider.value() <= 550 and len(win.player.seeks) == seeks + 1
+    dragged = slider.value()
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 250)
+    assert win.player.seeks[-1] == int(dragged / 1000 * 200000)
+
+    # Ganz rechts: die Sicherheitsmarge vor dem Titelende bleibt
+    _mouse(slider, QEvent.Type.MouseButtonPress, 499)
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 499)
+    assert slider.value() == 1000 or win.player.seeks[-1] == 200000 - yp.SEEK_END_MARGIN_MS
+    assert win.player.seeks[-1] == 200000 - yp.SEEK_END_MARGIN_MS
+
+
+def test_click_in_the_groove_without_a_track_does_not_stick(yp, cwin, qapp):
+    from PyQt6.QtCore import QEvent
+
+    win = cwin
+    slider = win.slider_progress
+    slider.resize(500, 24)
+    win.player.dur = 0
+    seeks = len(win.player.seeks)
+    _mouse(slider, QEvent.Type.MouseButtonPress, 300)
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 300)
+    assert slider.value() == 0 and not win.is_seeking and len(win.player.seeks) == seeks
+
+
+def test_seek_slider_leaves_other_buttons_and_the_handle_to_qt(yp, qapp):
+    from PyQt6.QtCore import QEvent, Qt
+
+    slider = yp.SeekSlider(Qt.Orientation.Horizontal)
+    slider.setRange(0, 1000)
+    slider.resize(500, 24)
+    moved, released = [], []
+    slider.sliderMoved.connect(moved.append)
+    slider.sliderReleased.connect(lambda: released.append(True))
+    _mouse(slider, QEvent.Type.MouseButtonPress, 250, button=Qt.MouseButton.RightButton)
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 250, button=Qt.MouseButton.RightButton)
+    assert slider.value() == 0 and not moved and not released
+    # Klick auf die aktuelle Stelle des Reglers (Griff): kein Sprung
+    _mouse(slider, QEvent.Type.MouseButtonPress, 3)
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 3)
+    assert slider.value() == 0 and released == [True]
+    # Ein leerer Bereich (min == max) darf nicht rechnen
+    slider.setRange(0, 0)
+    _mouse(slider, QEvent.Type.MouseButtonPress, 250)
+    _mouse(slider, QEvent.Type.MouseButtonRelease, 250)
+    assert slider.value() == 0
+    slider.deleteLater()
+
+
+@pytest.mark.parametrize("text, state", [
+    ("BEREIT", "idle"), ("LÄDT CACHE...", "idle"), ("PAUSIERT", "idle"), ("ENDE", "idle"),
+    ("SPIELT", "playing"), ("SPIELT (NEU GESTARTET)", "playing"),
+    ("NEUER VERSUCH 1/2: Zeitüberschreitung", "waiting"),
+    ("WARTET: Laden fehlgeschlagen – neuer Versuch in 5 s", "waiting"),
+    ("ANGEHALTEN: kein abspielbarer Titel in der Warteschlange", "error"),
+    ("FEHLER: Ungültige Titel-ID", "error"),
+])
+def test_every_playback_status_has_a_themed_state(yp, qapp, text, state):
+    """Die neuen Zustände (wartet, angehalten) werden wie alle anderen über das Stylesheet gefärbt."""
+    label = yp.StatusLabel()
+    label.setObjectName("stream_status")
+    label.setText(text)
+    assert label.property("state") == state
+    assert state == "idle" or f'#stream_status[state="{state}"]' in yp.QSS_TEMPLATE.template
+    label.deleteLater()
+
+
+def test_status_texts_used_by_the_playback_code_are_all_classified(yp):
+    """Jeder Statustext aus dem Quelltext fällt in einen bekannten Zustand; neue Präfixe fallen hier auf."""
+    import re
+
+    import pathlib
+
+    source = pathlib.Path(yp.__file__).read_text(encoding="utf-8")
+    texts = re.findall(r'lbl_stream_status\.setText(?:,\s*|\(\s*f?)"([A-ZÄÖÜ ]+)', source)
+    prefixes = {t.strip() for t in texts}
+    assert {"SPIELT", "WARTET", "ANGEHALTEN", "FEHLER", "NEUER VERSUCH"} <= prefixes
+    idle = {p for p in prefixes if yp.StatusLabel.state_for(p) == "idle"}
+    assert idle <= {"BEREIT", "LÄDT CACHE", "PAUSIERT", "ENDE"}, idle
+
+
+def test_long_status_wraps_instead_of_ending_early(yp, qapp):
+    """Die langen Meldungen (wartet, angehalten) sind in der Leiste ganz zu lesen: bis zu drei Zeilen."""
+    from PyQt6.QtGui import QFontMetrics
+
+    label = yp.StatusLabel(tracking=0.8)
+    label.setObjectName("stream_status")
+    text = "ANGEHALTEN: Laden mehrfach fehlgeschlagen – Verbindung prüfen, dann Play drücken"
+    label.setText(text)
+    assert label.text() == text                              # text() bleibt vollständig
+    font = label._paint_font()
+    width = QFontMetrics(font).horizontalAdvance(text) // 2
+    lines, truncated = label._wrapped_lines(text, font, width, label.MAX_LINES)
+    assert 2 <= len(lines) <= label.MAX_LINES and not truncated
+    assert " ".join(lines) == text
+    # Reicht auch das nicht, endet die letzte Zeile mit "…" und der Tooltip zeigt alles
+    label.resize(90, 60)
+    label.grab()
+    assert "Play drücken" in label.toolTip()
+    lines, truncated = label._wrapped_lines(text, font, 90, label.MAX_LINES)
+    assert truncated and len(lines) == label.MAX_LINES and lines[-1].endswith("…")
+    # Kurze Texte bleiben einzeilig und ohne Tooltip
+    label.setText("SPIELT")
+    label.resize(220, 60)
+    label.grab()
+    assert label.toolTip() == ""
+    label.deleteLater()
+
+
+def test_account_status_shrinks_slightly_before_it_is_cut(yp, qapp):
+    """„● ANDERES KONTO“ ist etwas breiter als der Platz neben der Schaltfläche: erst fällt die
+    Laufweite weg, dann schrumpft die Schrift um höchstens ein Pixel - gekürzt wird zuletzt."""
+    from PyQt6.QtGui import QFontMetrics
+
+    label = yp.ElidedLabel(tracking=0.6, shrink=1)
+    font = label._paint_font()
+    font.setPixelSize(10)
+    text = "● ANDERES KONTO"
+    full = QFontMetrics(font).horizontalAdvance(text)
+    assert label._fitted_font(font, text, full) is font                 # passt: unverändert
+    fitted = label._fitted_font(font, text, full - 8)
+    assert QFontMetrics(fitted).horizontalAdvance(text) <= full - 8
+    assert fitted.pixelSize() >= 9
+    tight = label._fitted_font(font, text, full // 2)                   # viel zu schmal: höchstens 1 px kleiner
+    assert tight.pixelSize() == 9
+    plain = yp.ElidedLabel(tracking=0.6)
+    assert plain._fitted_font(font, text, 10) is font                   # ohne shrink nie
+    label.deleteLater()
+    plain.deleteLater()
