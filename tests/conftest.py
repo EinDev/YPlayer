@@ -234,6 +234,24 @@ def yp():
     return _load_app_module()
 
 
+@pytest.fixture(autouse=True)
+def _caplog_sees_yplayer_logger(request, yp):
+    """Lässt caplog auch das Logger "yplayer" sehen (propagate=False).
+
+    Neuere pytest-Versionen hängen den Handler selbst an; mit der Untergrenze aus
+    requirements-dev.txt (9.0.3) sieht caplog sonst keine einzige Meldung von YPlayer.
+    """
+    if "caplog" not in request.fixturenames:
+        yield
+        return
+    handler = request.getfixturevalue("caplog").handler
+    yp.log.addHandler(handler)        # doppeltes Anhängen desselben Handlers ist wirkungslos
+    try:
+        yield
+    finally:
+        yp.log.removeHandler(handler)
+
+
 @pytest.fixture(scope="session")
 def qapp(yp):
     from PyQt6.QtWidgets import QApplication

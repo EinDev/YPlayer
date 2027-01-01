@@ -446,7 +446,10 @@ def test_broad_profile_paths_are_refused_before_any_walk(yp, tmp_path, monkeypat
     real_walk = os.walk
 
     def spying_walk(top, *args, **kwargs):
-        walked.append(str(top))
+        # yt_dlp.cookies.os ist das globale os-Modul; ab Python 3.12 räumt shutil.rmtree mit os.walk
+        # auf. Das eigene Arbeitsverzeichnis von YPlayer zählt nicht als Suche im Profil.
+        if not str(top).startswith(str(yp.BROWSER_TMP_DIR)):
+            walked.append(str(top))
         return real_walk(top, *args, **kwargs)
 
     monkeypatch.setattr(yt_dlp.cookies.os, "walk", spying_walk)

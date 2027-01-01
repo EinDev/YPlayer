@@ -5050,7 +5050,13 @@ def _decode_image(data, max_edge=None):
             target = size.scaled(int(max_edge), int(max_edge), Qt.AspectRatioMode.KeepAspectRatio)
             reader.setScaledSize(QSize(max(1, target.width()), max(1, target.height())))
         img = reader.read()
-        return None if img.isNull() else img
+        if img.isNull():
+            return None
+        # Qt 6.5 meldet bei GIF vorab die Größe des ersten Teilbilds, liefert dann aber die (größere)
+        # Bildfläche: das Limit deshalb auch am fertigen Bild prüfen.
+        if img.width() > IMAGE_MAX_DIMENSION or img.height() > IMAGE_MAX_DIMENSION:
+            return None
+        return img
     except Exception:
         return None
 
