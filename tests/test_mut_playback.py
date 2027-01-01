@@ -160,7 +160,14 @@ def test_play_track_now_inserts_directly_after_the_current_track(yp, queue, curr
     (yp.CACHE_AUDIO / f"{new['id']}.webm").write_bytes(b"\0" * 2048)
     win.play_track_now(new)
     assert win.current_index == expected_pos
-    assert win.queue[expected_pos] is new and len(win.queue) == 4
+    # Seit dem Umbau der Wiedergabe steht eine Kopie in der Warteschlange: spätere Änderungen
+    # am Eintrag (oder am Suchergebnis) wirken nicht auf das jeweils andere zurück.
+    inserted = win.queue[expected_pos]
+    assert inserted == new and inserted is not new and len(win.queue) == 4
+    assert [t["id"] for t in win.queue] == [tid(n) for n in (1, 2, 3)][:expected_pos] + [tid(9)] \
+        + [tid(n) for n in (1, 2, 3)][expected_pos:]
+    inserted["title"] = "geändert"
+    assert new["title"] == "Titel 9"
 
 
 def test_play_track_now_without_current_track_appends(yp, queue):
@@ -257,8 +264,16 @@ def test_unplayable_file_of_current_track_is_removed_and_remembered(yp, queue):
     path = yp.CACHE_AUDIO / f"{tid(1)}.webm"
     win.current_index = 0
     win._current_audio_path = str(path)
-    win._discard_unplayable_file()
-    assert not path.exists() and tid(1) in win._invalid_media_ids
+    # Erstes Mal: Datei weg, der Titel darf genau einmal neu geladen werden (noch nicht "defekt")
+    assert win._discard_unplayable_file() is True
+    assert not path.exists() and win._current_audio_path is None
+    assert win._invalid_media_ids == set() and win._redownloaded_ids == {tid(1)}
+    # Auch die neu geladene Datei ist unbrauchbar: jetzt gilt der Titel in dieser Sitzung als defekt
+    path.write_bytes(b"\0" * 2048)
+    win._current_audio_path = str(path)
+    assert win._discard_unplayable_file() is False
+    assert not path.exists() and win._current_audio_path is None
+    assert win._invalid_media_ids == {tid(1)} and win._redownloaded_ids == {tid(1)}
 
 
 # ----------------------------------------------------------------------------
@@ -355,28 +370,53 @@ def test_shuffle_history_is_bounded(yp, queue, monkeypatch):
 # ----------------------------------------------------------------------------
 # Titelende
 # ----------------------------------------------------------------------------
-def test_end_of_media_without_known_duration_is_ignored(queue):
+def test_end_of_media_without_known_duration_advances(yp, queue):
+    """Dateien ohne Dauer im Kopf (duration() == 0) enden wie jede andere: es geht weiter."""
     win = queue(2)
     win.play_index(0)
     end_of_media(win, duration=0, position=0)
-    assert win.current_index == 0 and win.lbl_stream_status.text() == "SPIELT"
+    assert win.current_index == 1 and win.lbl_stream_status.text() == "SPIELT"
+    assert win._current_audio_path == str(yp.CACHE_AUDIO / f"{tid(2)}.webm")
 
 
-@pytest.mark.parametrize("position,advances", [(7499, False), (7500, True), (10000, True)])
-def test_end_of_media_counts_only_near_the_real_end(queue, position, advances):
+@pytest.mark.parametrize("position", [0, 7499, 7500, 10000, 20000])
+def test_end_of_media_advances_wherever_the_position_stands(queue, position):
+    """Position und Dauer werden beim Titelende bewusst nicht mehr verglichen (falsche Dauer im Kopf)."""
     win = queue(2)
     win.play_index(0)
     end_of_media(win, duration=10000, position=position)
-    assert win.current_index == (1 if advances else 0)
+    assert win.current_index == 1
 
 
-def test_end_of_queue_reports_not_playing_to_discord(queue, monkeypatch):
+@pytest.mark.parametrize("ignore_flag,audio_path,has_track,advances", [
+    (False, "pfad", True, True),
+    (True, "pfad", True, False),        # der Player wird gerade von uns gestoppt/umgeschaltet
+    (False, None, True, False),         # es läuft gar kein Titel (noch im Download)
+    (False, "pfad", False, False),      # kein aktueller Titel
+])
+def test_end_of_media_counts_only_for_a_running_track(queue, monkeypatch, ignore_flag, audio_path, has_track,
+                                                      advances):
+    win = queue(2)
+    win.current_index = 0 if has_track else -1
+    win._ignore_media_end = ignore_flag
+    win._current_audio_path = audio_path
+    nxt = record(monkeypatch, win, "play_next")
+    end_of_media(win)
+    assert len(nxt) == (1 if advances else 0)
+    assert win._current_audio_path == audio_path
+
+
+def test_end_of_queue_clears_the_discord_presence(queue, monkeypatch):
+    """Am Ende der Warteschlange wird die Anzeige geleert - nicht der letzte Titel als "Pausiert" gemeldet."""
     win = queue(1)
     win.play_index(0)
+    assert win._playback_expected is True
     calls = record(monkeypatch, win, "update_discord_status")
+    cleared = record(monkeypatch, win.discord_worker, "clear_track")
     end_of_media(win)
     assert win.lbl_stream_status.text() == "ENDE"
-    assert calls == [((), {"is_playing": False})]
+    assert calls == [] and cleared == [((), {})]
+    assert win._playback_expected is False and win.current_index == 0
 
 
 # ----------------------------------------------------------------------------
@@ -482,10 +522,14 @@ def test_repeat_button_cycles_off_all_one_off(win):
 
 @pytest.mark.parametrize("duration,position,delta,expected", [
     (0, 0, 5000, None), (-1, 0, 5000, None),
-    (1, 0, 5000, 1),
-    (60000, 10000, 5000, 15000), (60000, 58000, 5000, 60000), (60000, 2000, -5000, 0),
+    # Nie genau ans Ende (SEEK_END_MARGIN_MS = 250): dort bliebe der Player bei manchen Dateien stehen
+    (1, 0, 5000, 0), (250, 0, 100, 0), (251, 0, 100, 1), (400, 0, 100, 100),
+    (60000, 10000, 5000, 15000), (60000, 58000, 5000, 59750), (60000, 2000, -5000, 0),
+    (60000, 59000, 749, 59749), (60000, 59000, 750, 59750), (60000, 59000, 751, 59750),
+    (60000, 59900, -100, 59750),
 ])
-def test_seek_relative_is_clamped_to_the_track(win, duration, position, delta, expected):
+def test_seek_relative_is_clamped_to_the_track(yp, win, duration, position, delta, expected):
+    assert yp.SEEK_END_MARGIN_MS == 250
     win.player.duration.return_value = duration
     win.player.position.return_value = position
     win.seek_relative(delta)
@@ -789,18 +833,24 @@ def test_invalid_media_only_counts_for_a_loaded_current_track(queue, monkeypatch
 
 def test_repeat_one_restarts_and_plays_again(queue, monkeypatch):
     win = queue(2)
-    win.current_index = 0
+    win.play_index(0)                   # ein Titelende zählt nur für einen laufenden Titel
     win.repeat_mode = "one"
+    win.player.reset_mock()
+    win._playback_expected = False
+    win._stall_ticks = 5
     nxt = record(monkeypatch, win, "play_next")
+    status = record(monkeypatch, win, "update_discord_status")
     end_of_media(win)
     win.player.setPosition.assert_called_once_with(0)
     win.player.play.assert_called_once_with()
-    assert nxt == []
+    assert nxt == [] and win.current_index == 0
+    assert win._playback_expected is True and win._stall_ticks == 0
+    assert status == [((), {"is_playing": True})]
 
 
 def test_end_of_a_very_short_track_still_advances(queue, monkeypatch):
     win = queue(2)
-    win.current_index = 0
+    win.play_index(0)
     nxt = record(monkeypatch, win, "play_next")
     end_of_media(win, duration=1, position=1)
     assert len(nxt) == 1

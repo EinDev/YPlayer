@@ -220,10 +220,11 @@ def test_uuid_is_redacted_in_upper_case_too(yp):
     ("1" * 31, False), ("1" * 32, True), ("12345678" * 5, True),                    # nur Ziffern: Hex-Regel ab 32
     ("Zx9vB2nM4cQ", False), ("Zx9vB2nM4cQ7", True),                                 # gemischt, wortlos: ab 12 (11 = Video-ID)
     ("Zx9vB2nM4cQ7wE1rAzY8uT3", True), ("Zx9vB2nM4cQ7wE1rAzY8uT3i", True),
-    ("abc123xyz789", False), ("Konfiguration12", False),                            # Wörter mit Ziffern bleiben
+    ("Konfiguration12", False), ("DownloadWorker12", False), ("VerbindungFehlgeschlag42", False),   # Wörter mit Ziffern bleiben
+    ("abc123xyz78", False), ("abc123xyz789", True),                                 # wortlos mit Ziffern: ab 12 (Sprachmodell)
     ("xQzRtPlKmNbVcXw", False), ("xQzRtPlKmNbVcXwJ", True),                         # ohne Ziffern: ab 16
     ("cafe123cafe1234", False), ("cafe1234cafe1234", True),                         # kurze Hex-Werte: ab 16
-    ("abc123xyz789" * 2 + "ghijk12", False), ("abc123xyz789" * 2 + "ghijk123", True),   # ohne Großbuchstaben: ab 32
+    ("abc123xyz789" * 2 + "ghijk12", True), ("abc123xyz789" * 2 + "ghijk123", True),    # auch ohne Großbuchstaben
     ("aB3dE5/gH7jK", False), ("aB3dE5/gH7jK9", True),                               # Base64 mit "/": ab 12 ...
     ("aB3d/E5g/H7jK9", True), ("aB3d/E5g/H7j/K9", False),                           # ... bei höchstens 3 Abschnitten
     ("aB3d/E5gH/7jK9/mN4b/V6cX8zQ", False), ("aB3d/E5gH/7jK9/mN4b/V6cX8zQ1", True),     # sonst ab 24

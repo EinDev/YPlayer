@@ -1018,7 +1018,9 @@ def test_failed_redaction_never_lets_the_raw_text_through(yp):
 @pytest.mark.parametrize("name, expected", [
     ("MainThread", "MainThread"), ("ab " * 16, "ab " * 16),             # 48 Zeichen: unverändert
     ("ab " * 16 + "c", "ab " * 16), ("a\nb", "a\\nb"), ("a\x1b[31mb", "ab"), ("fäden", "fäden"),
-    ("SID=abc123; HSID=def456; x=1 und noch viel mehr Text dahinter", f"SID={R}; HSID={R}; x={R} und noch viel mehr "),
+    ("SID=abc123; HSID=def456; x=1 und noch viel mehr Text dahinter", f"SID={R}; HSID={R}; x=1 und noch viel mehr "),
+    # in einer Cookie-Folge bleiben nur erkennbar harmlose Werte stehen (kurzes Wort, kleine Zahl)
+    ("SID=abc123; HSID=def456; x=Geheim1 und noch viel mehr Text dahinter", f"SID={R}; HSID={R}; x={R} und noch viel"),
     ("x" * 47 + "é", "x" * 47 + "é"), ("x" * 48 + "é", "x" * 48),
     # kurze, druckbare ASCII-Namen vergibt das Programm selbst: bis 48 Zeichen bleiben sie unberührt
     ("token=abc123def456ghi789jkl " + "x" * 20, "token=abc123def456ghi789jkl " + "x" * 20),
@@ -1058,11 +1060,14 @@ def test_redaction_key_tables_are_pinned(yp):
         "xgoogpageid"})
     assert yp._LOG_STRONG_PARTS == (
         "token", "secret", "passwor", "passwd", "passphrase", "nonce", "signature", "apikey", "visitordata",
-        "visitorid", "credential", "apisid", "logininfo", "privatekey", "sessionkey", "authkey")
+        "visitorid", "credential", "apisid", "logininfo", "privatekey", "sessionkey", "authkey", "authorization",
+        "sapisidhash", "sessionid", "bearer", "datasyncid", "oauthcode", "cookievalue")
+    assert yp._LOG_STRONG_KEYS == frozenset({"pwd", "pass", "pw", "jwt", "pot", "dsid"})
     assert yp._LOG_COOKIE_KEYS == frozenset({
         "ysc", "sig", "lsig", "visitorinfo1live", "visitorprivacymetadata", "pref", "socs", "consent", "nid", "aec"})
     assert yp._LOG_WEAK_KEYS == frozenset({
-        "code", "key", "auth", "authcode", "otp", "pin", "challenge", "verifier", "codeverifier"})
+        "code", "key", "auth", "authcode", "otp", "pin", "challenge", "verifier", "codeverifier", "session",
+        "continuation", "clicktrackingparams", "serializedshareentity", "s", "n", "xgoogauthuser"})
     assert yp._LOG_PII_KEYS == frozenset({
         "username", "globalname", "displayname", "nickname", "nick", "email", "mail", "phone", "accountname",
         "channelhandle", "handle", "firstname", "lastname", "fullname", "givenname", "familyname", "user",
@@ -1071,6 +1076,11 @@ def test_redaction_key_tables_are_pinned(yp):
         "title", "name", "artist", "artists", "album", "author", "uploader", "channel", "description", "query", "q",
         "searchquery", "playlist", "text", "label", "subtitle", "byline", "owner"})
     assert yp._LOG_VALUE_CONNECTORS == ("is ", "was ", "ist ", "war ", "lautet ", "value ", "wert ")
+    # freie Zuordnung (Wert ohne ":" oder "=" am Schlüssel): Füllwörter, Fenster, Folgezeilen
+    assert yp._LOG_LOOSE_FILLERS == ("is", "was", "ist", "war", "lautet", "value", "wert", "str", "b")
+    assert (yp._LOG_LOOSE_WINDOW, yp._LOG_CONTINUATION_LINES) == (32, 64)
+    # Schwellen des Sprachmodells: unter -4 gilt ein Abschnitt als Zufallswert, hinter einem Schlüssel unter 4
+    assert (yp._LOG_LM_OPAQUE_BELOW, yp._LOG_LM_KEYED_BELOW) == (-4, 4)
     assert yp._LOG_PLAIN_VALUES == frozenset({
         "none", "null", "true", "false", "nil", "undefined", "unknown", "unbekannt"})
     assert yp._LOG_URL_SECRET_SEGMENTS == frozenset({
@@ -1149,18 +1159,34 @@ def test_separator_after_a_key(yp, text, expected):
 
 @pytest.mark.parametrize("value, expected", [
     ("abc", False), ("ab1", False), ("abc1", True), ("'ab1'", False), ("'abc1'", True), ('"a1b2"', True),
-    ("1234", True), ("....", False), ("abcdefgh", False), ("fehlgeschlagen", False),
-    ("abcdefghijklmno", False), ("abcdefghijklmnop", True),                 # ab 16 Zeichen immer
-    ("aBcDeFgH", True), ("aBcDeFg", False), ("aBcDabcd", False),            # 8 Buchstaben, kaum Wörter
-    ("abcdE_F_G_H", False),                                                 # genau zur Hälfte wortartig
+    ("1234", True), ("....", False), ("fehlgeschlagen", False), ("gefunden", False), ("expired", False),
+    # Ohne Ziffer entscheidet ab 8 Zeichen (davon 4 Buchstaben) das Sprachmodell: Wertung unter 4 = Zufall
+    ("wunzabst", False), ("kereiabwwq", False), ("abunxzwei", True),        # Wertung 5, 4 und 3
+    ("abcdefgh", False), ("abcdefghijklmno", True), ("abcdefghijklmnop", True),
+    ("xkqzwvjp", True), ("xkqzwvj", False),                                 # 8 Zeichen / 7 Zeichen
+    ("aBcDeFgH", True), ("aBcDeFg", False), ("aBcDabcd", True), ("cagushjZ", True),
+    ("abcdE_F_G_H", True), ("q-z-k-x-", True), ("q-z-k---", False),         # mindestens 4 Buchstaben
 ])
 def test_value_after_a_bare_key_must_look_random(yp, value, expected):
     assert yp._log_looks_random(value) is expected
 
 
+@pytest.mark.parametrize("word, score", [("wunzabst", 5), ("kereiabwwq", 4), ("abunxzwei", 3), ("abcdefgh", 4)])
+def test_keyed_threshold_of_the_letter_model_is_exclusive(yp, word, score):
+    """Die Grenzfälle oben liegen wirklich genau an der Schwelle _LOG_LM_KEYED_BELOW."""
+    assert yp._log_naturalness(word) == score
+    assert yp._log_looks_random(word) is (score < yp._LOG_LM_KEYED_BELOW)
+
+
 @pytest.mark.parametrize("text, expected", [
     ("token=abc", (f"token={R}", False)), ("x token=abc", (f"x token={R}", False)),
-    ("Authorization: Bearer abc def\nzeile2", (f"Authorization: {R}\nzeile2", False)),
+    ("Authorization: Bearer abc def\nzeile", (f"Authorization: {R}\nzeile", False)),
+    ("Authorization: Bearer abc def\nzeile2 x", (f"Authorization: {R}\nzeile2 x", False)),
+    # Eine Folgezeile aus einem einzigen Wort, das wie ein Wert aussieht, gilt als umbrochener Wert
+    ("Authorization: Bearer abc def\nzeile2", (f"Authorization: {R}", True)),
+    ("Authorization: Bearer abc def\n  xkqzwvjpq\nEnde", (f"Authorization: {R}\nEnde", False)),
+    ("Authorization: Bearer abc def\n zeilezwei", (f"Authorization: {R}\n zeilezwei", False)),
+    ("token=abc1\nzeile2\nabc9\nText hier", (f"token={R}\nText hier", False)),
     ("Authorization: Bearer abc def", (f"Authorization: {R}", True)),
     ("Authorization: x\nCookie: y", (f"Authorization: {R}\nCookie: {R}", True)),
     ("Authorization=[abc] x", (f"Authorization={R}", True)),
@@ -1232,13 +1258,22 @@ def test_natural_looking_parts(yp, part, expected):
     ("abcdef" * 5 + "ab", True), ("abcdef" * 5 + "a", False), ("abcdef" * 5 + "abXX", False),
     ("zusammengesetztewortewieimdeutschen", False),
     ("wort_" + "z" * 32, False), ("wort_" + "z" * 31 + "1", True), ("x_" + "a1" * 15 + "a", True),
-    ("VerbindungFehlgeschlag42", True), ("VerbindungFehlgeschla42", False),  # ab 24 Zeichen mit allen Klassen
-    ("abcd1E2F3G4H", False), ("abc1E2F3G4H5", True),                        # genau die Hälfte wortartig: lesbar
+    # Ab 12 Zeichen mit Ziffer entscheidet das Sprachmodell (Wertung unter -4 = Zufallswert), nicht die Länge
+    ("VerbindungFehlgeschlag42", False), ("VerbindungFehlgeschla42", False), ("QThreadPoolThread", False),
+    ("abcd1E2F3G4H", True), ("abc1E2F3G4H5", True), ("hJ8kLmN0pQrStUvW", True),
+    ("abc123xyz789", True), ("abc123xyz78", False),                         # 11 Zeichen: nie (Video-ID)
+    ("2Jq7ungwqung", False), ("wqabceinpX7ein", False), ("verdenZkZk2abc", True),    # Wertung -3, -4 und -5
     ("aBcDeFgHiJkLmNoP", True), ("aBcDeFgHiJkLmNo", False),
     ("a_b_c_d_e_f_g_h_i", False), ("A_B_C_D_E_F_G_H_I", False),
 ])
 def test_what_counts_as_an_opaque_value(yp, atom, expected):
     assert yp._log_is_opaque(atom) is expected
+
+
+@pytest.mark.parametrize("atom, score", [("2Jq7ungwqung", -3), ("wqabceinpX7ein", -4), ("verdenZkZk2abc", -5)])
+def test_opaque_threshold_of_the_letter_model_is_exclusive(yp, atom, score):
+    assert yp._log_naturalness(atom) == score
+    assert yp._log_is_opaque(atom) is (score < yp._LOG_LM_OPAQUE_BELOW)
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -1266,7 +1301,9 @@ def test_what_counts_as_an_opaque_value(yp, atom, expected):
     ("a1B2c3D4e5F6g7H8.GaBcDe.QrStUv", f"{R}.QrStUv"),         # nur der direkte Nachbar
     ("GaBcDe/a1B2c3D4e5F6g7H8.QrStUv", R),
     ("1234567890aB", "1234567890aB"),                           # ohne "/" gilt allein die Regel für Einzelwerte
-    ("abcdXY1Z/abcdXY1Z", "abcdXY1Z/abcdXY1Z"), ("abcdX1Y2Z3W/2abcdX1Y2Z3W", "abcdX1Y2Z3W/2abcdX1Y2Z3W"),
+    ("abcdXY1Z/abcdXY1Z", "abcdXY1Z/abcdXY1Z"), ("abcdX1Y2Z3W/abcdX1Y2Z3W", "abcdX1Y2Z3W/abcdX1Y2Z3W"),
+    # ab 12 Zeichen beurteilt das Sprachmodell jeden Abschnitt für sich
+    ("abcdX1Y2Z3W/2abcdX1Y2Z3W", f"abcdX1Y2Z3W/{R}"), ("abcdX1Y2Z3/2abcdX1Y2Z3W", f"abcdX1Y2Z3/{R}"),
 ])
 def test_opaque_runs(yp, text, expected):
     assert yp._LOG_OPAQUE_RUN_RE.sub(yp._redact_opaque_run, text) == expected
@@ -1314,7 +1351,10 @@ def test_urls_are_reduced_to_scheme_host_and_path(yp, text, expected):
 
 @pytest.mark.parametrize("text, expected", [
     ("/v1/browse?alt=json&key=abc", "/v1/browse?…"), ("/watch?v=dQw4w9WgXcQ", "/watch?v=dQw4w9WgXcQ"),
-    ("/watch?v=dQw4w9WgXcQ).", "/watch?v=dQw4w9WgXcQ)."), ("/watch?v=dQw4w9WgXcQ).,", "/watch?…"),
+    ("/watch?v=dQw4w9WgXcQ).", "/watch?v=dQw4w9WgXcQ)."),
+    # Mehr als zwei Satzzeichen oder weitere Parameter: übrig bleibt allein die Video-ID
+    ("/watch?v=dQw4w9WgXcQ).,", "/watch?v=dQw4w9WgXcQ"), ("/watch?v=dQw4w9WgXcQ&t=1).,", "/watch?v=dQw4w9WgXcQ"),
+    ("/watch?list=abc).,", "/watch?…"),
     ("/watch?v=dQw4w9WgXcQx", "/watch?…"), ("/x?" + "k" * 64 + "=1", "/x?…"),
     ("/x?" + "k" * 65 + "=1", "/x?" + "k" * 65 + "=1"), ("/x?k= y", "/x?… y"), ("/x?k=", "/x?…"),
     ("was? nein", "was? nein"),
@@ -1326,8 +1366,17 @@ def test_urls_are_reduced_to_scheme_host_and_path(yp, text, expected):
     ("SAPISID1PHASH 1_abc", f"SAPISID1PHASH {R}"), ("SAPISID3PHASH 1_abc", f"SAPISID3PHASH {R}"),
     ("Bearer" + " " * 8 + "abc", f"Bearer {R}"), ("Bearer" + " " * 9 + "abc", "Bearer" + " " * 9 + "abc"),
     ("xBearer abc", "xBearer abc"), ("Bearer [x] y", "Bearer [x] y"),
-    ("a=1; b=2", f"a={R}; b={R}"), ("a=1; b=2; c; d=4", f"a={R}; b={R}; c; d={R}"),
-    ("x a=1;b=2 y", f"x a={R};b={R} y"), ("a=1; b", "a=1; b"), ("a=[geschwärzt]; b=2", f"a={R}; b={R}"),
+    # Cookie-Folge ohne bekannte Namen: geschwärzt wird jeder Wert, der kein kurzes Kleinbuchstaben-Wort
+    # (bis 8 Zeichen) und keine kleine Zahl (bis 5 Ziffern) ist - "ext=webm; tries=3" ist eine Diagnosezeile
+    ("a=1; b=2", "a=1; b=2"), ("a=1; b=2; c; d=4", "a=1; b=2; c; d=4"), ("x a=1;b=2 y", "x a=1;b=2 y"),
+    ("a=abcdefgh; b=12345", "a=abcdefgh; b=12345"), ("a=abcdefghi; b=123456", f"a={R}; b={R}"),
+    ("a=Ab; b=a1", f"a={R}; b={R}"), ("a=Geheim; b=2; c; d=X4", f"a={R}; b=2; c; d={R}"),
+    ("x a=A1;b=B2 y", f"x a={R};b={R} y"), ("a=; b=2", "a=; b=2"),
+    ("a=1; b", "a=1; b"), ("a=[geschwärzt]; b=2", f"a={R}; b=2"), ("a=[geschwärzt]; b=B2", f"a={R}; b={R}"),
+    # Die Video-ID bleibt nur hinter einem Namen stehen, der sie ankündigt
+    ("id=dQw4w9WgXcQ; ext=webm", "id=dQw4w9WgXcQ; ext=webm"), ("x=dQw4w9WgXcQ; ext=webm", f"x={R}; ext=webm"),
+    ("video_id=dQw4w9WgXcQ; v=dQw4w9WgXcQ; vid=dQw4w9WgXcQ; Video-ID=dQw4w9WgXc",
+     f"video_id=dQw4w9WgXcQ; v=dQw4w9WgXcQ; vid=dQw4w9WgXcQ; Video-ID={R}"),
     ("123e4567-e89b-12d3-a456-426614174000", R), ("123E4567-E89B-12D3-A456-426614174000", R),
     ("12345678901234567", "[ID]"), ("1234567890123456", "1234567890123456"),
     ("12345678901234567890", "[ID]"), ("123456789012345678901", "123456789012345678901"),
@@ -1378,8 +1427,12 @@ def test_network_addresses(yp, text, expected):
     # unbekannte Extraktoren nur mit Anzahl oder "all"
     ("foosearch5:abc", (f"foosearch5:{M}", True)), ("foosearch:abc", ("foosearch:abc", False)),
     ("foosearchall:abc", (f"foosearchall:{M}", True)), ("foosearchdate5:abc", (f"foosearchdate5:{M}", True)),
-    ("asearch5:abc", ("asearch5:abc", False)), ("a" * 12 + "search5:abc", ("a" * 12 + f"search5:{M}", True)),
-    ("a" * 13 + "search5:abc", ("a" * 13 + "search5:abc", False)),
+    ("asearch5:abc", ("asearch5:abc", False)), ("abcdefghijklsearch5:abc", (f"abcdefghijklsearch5:{M}", True)),
+    # Ein Präfix, das selbst wie ein Zufallswert aussieht, wird zusätzlich geschwärzt (Sprachmodell) ...
+    ("a" * 12 + "search5:abc", (f"{R}:{M}", True)),
+    # ... und mit mehr als 12 Buchstaben vor "search" ist es kein Suchpräfix mehr: die Anfrage bleibt
+    ("a" * 13 + "search5:abc", (f"{R}:abc", False)),
+    ("abcdefghijklmsearch5:abc", ("abcdefghijklmsearch5:abc", False)),
     ("ytsearch5:", ("ytsearch5:", False)), ("ytsearch5:  \nx", ("ytsearch5:  \nx", False)),
     ("ytsearch5: […]", ("ytsearch5: […]", False)),
     ("ytsearch5:a\nytsearch:b\nc", (f"ytsearch5:{M}\nytsearch:{M}\nc", False)),
@@ -1391,15 +1444,32 @@ def test_search_query_behind_a_ytdlp_prefix(yp, text, expected):
 @pytest.mark.parametrize("text, expected", [
     ("a%20b", "a%20b"), ("kein prozent", "kein prozent"), ("%", "%"), ("100% sicher", "100% sicher"),
     ("a%2Fb", "a%2Fb"), ("%zz", "%zz"),
-    ("SAPISID%3Dabc123def456ghi", f"SAPISID={R}"), ("x SAPISID%253Dabc123def456ghi y", f"x SAPISID={R} y"),
-    ("x SAPISID%25253Dabc y", "x SAPISID%25253Dabc y"),                 # höchstens doppelt kodiert
-    ("token%3Dabc x%41", f"token={R} x%41"), ("vor user%40example.com nach", "vor [E-Mail] nach"),
+    # Die dekodierte Form zählt nur, wenn sie MEHR offenlegt als die kodierte: hinter "SAPISID" und "token"
+    # schwärzt die freie Zuordnung den Wert schon in der kodierten Form (siehe Test darunter)
+    ("SAPISID%3Dabc123def456ghi", "SAPISID%3Dabc123def456ghi"),
+    ("x SAPISID%253Dabc123def456ghi y", "x SAPISID%253Dabc123def456ghi y"),
+    ("x SAPISID%25253Dabc y", "x SAPISID%25253Dabc y"),
+    ("token%3Dabc x%41", "token%3Dabc x%41"), ("vor user%40example.com nach", "vor [E-Mail] nach"),
+    ("Cookie%3A%20abc", f"Cookie: {R}"), ("a%3D1%3B%20b%3DGeheim12", f"a=1; b={R}"),
+    ("x a%253D1%253B%2520b%253DGeheim12 y", f"x a=1; b={R} y"),        # auch doppelt kodiert
+    ("x a%25253D1%25253B%252520b%25253DGeheim12 y", "x a%25253D1%25253B%252520b%25253DGeheim12 y"),   # dreifach nicht
     ("x%3D" + "y" * 1030, "x%3D" + "y" * 1030),                         # überlange Wörter sieht niemand an
-    ("token%3D" + "ab." * 338 + "ab", f"token={R}"),                    # genau 1024 Zeichen
-    ("token%3D" + "ab." * 338 + "abc", "token%3D" + "ab." * 338 + "abc"),
+    ("Cookie%3A" + "ab." * 338 + "a", f"Cookie:{R}"),                   # genau 1024 Zeichen
+    ("Cookie%3A" + "ab." * 338 + "ab", "Cookie%3A" + "ab." * 338 + "ab"),
 ])
 def test_percent_encoded_words_are_checked_decoded(yp, text, expected):
     assert yp._redact_percent_encoded(text) == expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("SAPISID%3Dabc123def456ghi", f"SAPISID%{R}"), ("x SAPISID%253Dabc123def456ghi y", f"x SAPISID%{R} y"),
+    ("x SAPISID%25253Dabc y", f"x SAPISID%{R} y"), ("token%3Dabc x%41", f"token%{R} x%41"),
+    ("token%3D" + "ab." * 338 + "ab", f"token%{R}"), ("x key%3DaB3dE6gH9kL2 y", f"x key%{R} y"),
+    ("wert%3Dabc", "wert%3Dabc"),
+])
+def test_percent_encoded_value_behind_a_secret_name_never_survives(yp, text, expected):
+    """Ende-zu-Ende: was _redact_percent_encoded stehen lässt, schwärzt die freie Zuordnung."""
+    assert yp.redact_log_text(text) == expected
 
 
 @pytest.mark.parametrize("text, limit, expected", [

@@ -70,8 +70,12 @@ def test_url_redaction_exact_result(yp, text, expected):
 
 def test_cookie_run_keeps_names_and_redacts_values(yp):
     assert yp.redact_log_text("SID=abc; HSID=def") == "SID=[geschwärzt]; HSID=[geschwärzt]"
+    # In der Folge bleibt nur stehen, was erkennbar kein Geheimnis ist (kurzes Wort, kleine Zahl)
     assert yp.redact_log_text("Fehler: SID=abc; HSID=def; X=1 Ende") == (
+        "Fehler: SID=[geschwärzt]; HSID=[geschwärzt]; X=1 Ende")
+    assert yp.redact_log_text("Fehler: SID=abc; HSID=def; X=Geheim1 Ende") == (
         "Fehler: SID=[geschwärzt]; HSID=[geschwärzt]; X=[geschwärzt] Ende")
+    assert yp.redact_log_text("Fehler: SID=1; HSID=abc Ende") == "Fehler: SID=[geschwärzt]; HSID=[geschwärzt] Ende"
 
 
 # ----------------------------------------------------------------------------
@@ -240,7 +244,10 @@ def test_after_shutdown_the_early_buffer_collects_debug_messages_again(yp, log_f
 # ----------------------------------------------------------------------------
 @pytest.mark.parametrize("text,expected", [
     (f"https://www.youtube.com:443/watch?v={VID}&list=1", f"https://www.youtube.com:443/watch?v={VID}"),
-    ("https://rr1---sn-abc.googlevideo.com:443/videoplayback/sig/AbC/id/1?x=1", "https://rr1---sn-abc.googlevideo.com:443/…"),
+    ("https://rr1.googlevideo.com:443/videoplayback/sig/AbC/id/1?x=1", "https://rr1.googlevideo.com:443/…"),
+    # Der Servername eines Medien-Hosts sieht für das Sprachmodell wie ein Zufallswert aus; Domain und Port bleiben
+    ("https://rr1---sn-abc.googlevideo.com:443/videoplayback/sig/AbC/id/1?x=1",
+     "https://[geschwärzt].googlevideo.com:443/…"),
     ("https://googlevideo.com/videoplayback/sig/AbC", "https://googlevideo.com/…"),
     ("https://notgooglevideo.com/videoplayback/sig?x=1", "https://notgooglevideo.com/videoplayback/sig?…"),
 ])
