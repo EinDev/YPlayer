@@ -1,5 +1,6 @@
 """Lückenschluss nach Mutationstests: Download-Grenzen, Cache-Pfade, Bereinigung, ytmusicapi-Bereiniger."""
 import os
+import sys
 
 import pytest
 
@@ -72,7 +73,12 @@ def test_unfinished_download_files_are_never_returned(yp, cache, ext):
     assert yp.get_cached_audio_path(VID) == str(cache / f"{VID}.webm")
 
 
-@pytest.mark.parametrize("name", ["kurz", "zu-lange-id-123", "mit leer.z", "*", "???????????"])
+_NO_WILDCARD_FILENAMES = pytest.mark.skipif(sys.platform == "win32", reason="* und ? sind unter Windows keine gültigen Dateinamen")
+
+
+@pytest.mark.parametrize("name", [
+    "kurz", "zu-lange-id-123", "mit leer.z",
+    pytest.param("*", marks=_NO_WILDCARD_FILENAMES), pytest.param("???????????", marks=_NO_WILDCARD_FILENAMES)])
 def test_cache_lookup_ignores_files_for_invalid_ids(yp, cache, name):
     (cache / f"{name}.webm").write_bytes(b"x" * 10)
     (cache / f"{VID}.webm").write_bytes(b"x" * 10)
@@ -407,7 +413,10 @@ def test_prune_skips_a_file_that_vanishes_while_listing(yp, tmp_path, monkeypatc
     import pathlib
 
     _fill(tmp_path, [10])
-    (tmp_path / "weg.bin").symlink_to(tmp_path / "gibt-es-nicht")       # stat() scheitert wie bei einer gelöschten Datei
+    try:
+        (tmp_path / "weg.bin").symlink_to(tmp_path / "gibt-es-nicht")   # stat() scheitert wie bei einer gelöschten Datei
+    except OSError:
+        pytest.skip("Symlinks sind hier nicht erlaubt (unter Windows ohne Entwicklermodus/Adminrechte)")
     real_is_file = pathlib.Path.is_file
     monkeypatch.setattr(pathlib.Path, "is_file", lambda self: self.name == "weg.bin" or real_is_file(self))
     assert yp._prune_cache_dir(tmp_path, 15) == []

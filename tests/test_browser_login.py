@@ -61,6 +61,8 @@ def browsers(yp, monkeypatch, tmp_path):
     monkeypatch.setattr(yp, "SESSION_FILE", tmp_path / "google_session.json")
     monkeypatch.setattr(yp, "YTMusic", FakeYTMusic)
     monkeypatch.setattr(yp, "_librewolf_roots", lambda: [str(tmp_path / "kein-librewolf")])
+    # Unter Windows kommt Edge vor Chrome; die Tests gehen von der Linux-Reihenfolge aus
+    monkeypatch.setattr(yp.sys, "platform", "linux")
     FakeYTMusic.fail = False
     return fake
 
