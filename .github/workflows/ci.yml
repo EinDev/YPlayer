@@ -201,8 +201,21 @@ jobs:
           python -m compileall -q YPlayer.py tests
           python -m py_compile YPlayer YPlayer.pyw
 
+      # tests/conftest.py writes a run report to YPLAYER_TEST_RUN_FILE: "running"
+      # after collection, "finished" with the number of tests that ran at the
+      # end of the session.
       - name: Run tests
+        env:
+          YPLAYER_TEST_RUN_FILE: ${{ runner.temp }}/yplayer-test-run.json
         run: python -m pytest -v
+
+      # A test process that dies half-way with exit status 0 (os._exit in code
+      # under test, an exit watchdog, ...) would otherwise look like a green
+      # run. Fails unless the session was finished and every collected test ran.
+      - name: Check that the test run was complete
+        env:
+          YPLAYER_TEST_RUN_FILE: ${{ runner.temp }}/yplayer-test-run.json
+        run: python tools/check_test_run.py "$YPLAYER_TEST_RUN_FILE"
 
   # The other end of the range: every job above installs the NEWEST versions
   # that requirements.txt allows (or the lock files). This one installs the
@@ -279,5 +292,18 @@ jobs:
           cat "$RUNNER_TEMP/floors.txt"
           python -m pip install --dry-run --no-index --no-deps -r "$RUNNER_TEMP/floors.txt"
 
+      # tests/conftest.py writes a run report to YPLAYER_TEST_RUN_FILE: "running"
+      # after collection, "finished" with the number of tests that ran at the
+      # end of the session.
       - name: Run tests
+        env:
+          YPLAYER_TEST_RUN_FILE: ${{ runner.temp }}/yplayer-test-run.json
         run: python -m pytest -v
+
+      # A test process that dies half-way with exit status 0 (os._exit in code
+      # under test, an exit watchdog, ...) would otherwise look like a green
+      # run. Fails unless the session was finished and every collected test ran.
+      - name: Check that the test run was complete
+        env:
+          YPLAYER_TEST_RUN_FILE: ${{ runner.temp }}/yplayer-test-run.json
+        run: python tools/check_test_run.py "$YPLAYER_TEST_RUN_FILE"

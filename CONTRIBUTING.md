@@ -31,6 +31,7 @@ python tools/typecheck.py     # Typprüfung (mypy)
 - Neue Funktionen und Fehlerkorrekturen sollten nach Möglichkeit einen Test in `tests/` mitbringen.
 - Signale aus Hintergrund-Threads (`QThread`, `QRunnable`) immer mit gebundenen Methoden des Fensters verbinden, nie mit `lambda` oder `functools.partial` – sonst kann PyQt nach einer Speicherbereinigung ein bereits freigegebenes Objekt aufrufen (Absturz). Threads nie mit `terminate()` beenden.
 - Tests dürfen weder das Netz noch einen echten Discord-Client oder Schlüsselbund ansprechen; die Fixtures in `conftest.py` und `tests/conftest.py` sorgen dafür.
+- Kein Code darf den Testprozess beenden: `os._exit`, ein `faulthandler`-Wächter mit `exit=True` oder `sys.exit` aus einem Nebenthread lassen den laufenden Test scheitern (`tests/conftest.py`). Zusätzlich vergleicht die Sitzung am Ende gelaufene und gesammelte Tests; mit `YPLAYER_TEST_RUN_FILE=<Datei>` schreibt sie einen Laufbericht, den `python tools/check_test_run.py <Datei>` prüft (so in der CI) – ein Lauf, der mittendrin mit Status 0 endet, fällt damit auf. `main()` beendet den Prozess nur hart, wenn YPlayer selbst der Einstiegspunkt ist.
 
 ### Dauertest der Wiedergabe
 

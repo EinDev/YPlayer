@@ -3852,6 +3852,19 @@ PLAYER_ERROR_GRACE_MS = 1000
 # höchstens noch leben (hängende Threads, Verklemmung im Multimedia-Backend).
 EXIT_WATCHDOG_SECONDS = 10
 _EXIT_WATCHDOG_FILES: list[Any] = []
+# Rückgabewert, wenn der Prozess mit hängenden Threads sofort beendet werden muss, main() aber
+# keinen verwertbaren eigenen Rückgabewert hat: nie 0, ein Notausstieg sieht nie wie ein Erfolg aus.
+EXIT_CODE_EMERGENCY = 70
+# Gehört der Prozess YPlayer selbst? Nur main() setzt das, und nur als echter Einstiegspunkt
+# (_is_app_entry_point). Ohne diese Marke gibt es weder einen Beenden-Wächter noch ein hartes
+# os._exit: wer YPlayer nur importiert (pytest, ein einbettendes Programm), dessen Prozess darf
+# die Anwendung nie beenden.
+_PROCESS_OWNER = {"owned": False}
+
+
+def process_is_owned():
+    """True nur, solange main() als echter Einstiegspunkt läuft."""
+    return _PROCESS_OWNER["owned"] is True
 
 
 def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
@@ -3859,8 +3872,13 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
 
     faulthandler arbeitet ohne die GIL, greift also auch dann, wenn der UI-Thread sie in
     einer Verklemmung festhält. Die Aufrufstapel aller Threads landen im Protokoll.
+    Der Wächter endet mit Status 1 (faulthandler), nie mit 0. Er wird nur scharf, wenn der
+    Prozess YPlayer gehört - sonst liefert die Funktion False und tut nichts.
     """
+    if not process_is_owned():
+        return False
     stream: Any = None
+    owns_stream = True
     try:
         stream = open(LOG_FILE, "a", encoding="utf-8")  # noqa: SIM115 - bleibt bis zum Prozessende offen
         _restrict_permissions(LOG_FILE, 0o600)
@@ -3869,6 +3887,7 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
             if sys.stderr is not None:
                 sys.stderr.fileno()
                 stream = sys.stderr
+                owns_stream = False
         except (OSError, ValueError, AttributeError):
             stream = None
     if stream is None:
@@ -3879,9 +3898,30 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
     try:
         faulthandler.dump_traceback_later(seconds, exit=True, file=stream)
     except (OSError, ValueError, RuntimeError):
+        if owns_stream:
+            _close_quietly(stream)
         return False
-    _EXIT_WATCHDOG_FILES.append(stream)
+    _EXIT_WATCHDOG_FILES.append((stream, owns_stream))
     return True
+
+
+def _close_quietly(stream):
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
+def disarm_exit_watchdog():
+    """Nimmt den Beenden-Wächter zurück und schließt seine Dateien. Gefahrlos mehrfach aufrufbar."""
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    while _EXIT_WATCHDOG_FILES:
+        stream, owns_stream = _EXIT_WATCHDOG_FILES.pop()
+        if owns_stream:
+            _close_quietly(stream)
 
 # Titel-IDs, die gerade heruntergeladen werden (id -> Event, das beim Ende gesetzt wird)
 _INFLIGHT_LOCK = threading.Lock()
@@ -10694,6 +10734,27 @@ class YPlayerWindow(QMainWindow):
 # Main Entry Point
 # -----------------------------------------------------------------------------
 def main():
+    # Nur als echter Einstiegspunkt (YPlayer.py oder ein Starter ist das Hauptskript) gehört der
+    # Prozess der Anwendung. Ruft ein fremder Prozess main() auf, endet sie wie jede Funktion mit
+    # SystemExit - ohne Beenden-Wächter und ohne os._exit.
+    own_process = _is_app_entry_point()
+    _PROCESS_OWNER["owned"] = own_process
+    try:
+        _run_app(own_process)
+    except SystemExit:
+        if not own_process:
+            disarm_exit_watchdog()
+        raise
+    except BaseException:
+        # Die Anwendung endet nicht auf dem vorgesehenen Weg: kein Wächter darf weiterlaufen
+        disarm_exit_watchdog()
+        raise
+    finally:
+        if not own_process:
+            _PROCESS_OWNER["owned"] = False
+
+
+def _run_app(own_process):
     _leave_untrusted_cwd()
     # Diagnoseprotokoll zuerst: auch ein Fehler beim Aufbau der Oberfläche soll darin landen
     debug = debug_logging_requested()
@@ -10728,7 +10789,7 @@ def main():
     app.setFont(font)
 
     window = YPlayerWindow()
-    window.exit_watchdog_enabled = True
+    window.exit_watchdog_enabled = own_process
     window.show()
     if STARTUP_WARNINGS:
         message_warning(
@@ -10740,10 +10801,13 @@ def main():
     exit_code = app.exec()
     log.info("YPlayer wird beendet (Rückgabewert %s)", exit_code)
     orphaned = len(_ORPHANED_THREADS)
-    if orphaned:
+    hard_exit = bool(orphaned) and own_process
+    if orphaned and hard_exit:
         log.warning("%d Hintergrund-Threads hängen noch: Prozess wird sofort beendet", orphaned)
+    elif orphaned:
+        log.warning("%d Hintergrund-Threads hängen noch (fremder Prozess: kein hartes Beenden)", orphaned)
     shutdown_logging()
-    if orphaned:
+    if hard_exit:
         # Sonst wartet der Interpreter beim Beenden auf die hängenden Threads (z.B. im Netzwerk)
         for stream in (sys.stdout, sys.stderr):
             try:
@@ -10751,8 +10815,21 @@ def main():
                     stream.flush()
             except (OSError, ValueError):
                 pass
-        os._exit(int(exit_code) if isinstance(exit_code, int) else 0)
+        os._exit(_hard_exit_code(exit_code))
     sys.exit(exit_code)
+
+
+def _hard_exit_code(exit_code):
+    """Rückgabewert für das sofortige Beenden: der der Ereignisschleife, sonst ein Fehlerwert.
+
+    Die Oberfläche ist an dieser Stelle regulär geschlossen und alles gespeichert; hängende
+    Netzwerk-Threads sind dann kein Fehler (Status 0 bleibt 0, sonst meldeten die Starter bei
+    jedem Schließen während eines Downloads einen Absturz). Ein unbrauchbarer Rückgabewert
+    aber wird nie zu 0.
+    """
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and 0 <= exit_code <= 255:
+        return exit_code
+    return EXIT_CODE_EMERGENCY
 
 
 if __name__ == "__main__":
