@@ -182,7 +182,9 @@ jobs:
           sudo apt-get update
           pkgs=()
           for pkg in $APT_PACKAGES; do
-            if apt-cache show "${pkg}t64" >/dev/null 2>&1; then
+            # Ausgabe erst einlesen: "grep -q" beendet sich früh, "pipefail" würde das als Fehler werten
+            policy="$(apt-cache policy "${pkg}t64" 2>/dev/null || true)"
+            if [[ "$policy" =~ Candidate:\ [^\(] ]]; then
               pkgs+=("${pkg}t64")
             else
               pkgs+=("${pkg}")
@@ -403,7 +405,9 @@ jobs:
           sudo apt-get update
           pkgs=()
           for pkg in $APT_PACKAGES; do
-            if apt-cache show "${pkg}t64" >/dev/null 2>&1; then
+            # Ausgabe erst einlesen: "grep -q" beendet sich früh, "pipefail" würde das als Fehler werten
+            policy="$(apt-cache policy "${pkg}t64" 2>/dev/null || true)"
+            if [[ "$policy" =~ Candidate:\ [^\(] ]]; then
               pkgs+=("${pkg}t64")
             else
               pkgs+=("${pkg}")

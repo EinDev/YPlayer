@@ -122,7 +122,10 @@ def test_redaction_shortens_home_directory(yp):
     assert home not in result
     assert "~" + os.sep + ".local" in result
     # Ein Verzeichnis, das nur mit demselben Text beginnt, ist nicht das Home
-    assert yp.redact_log_text(home + "x/datei") == home + "x/datei"
+    other = home + "x/datei"
+    # Liegt das Test-Home unter C:\\Users\\<Name> (Windows), greift zusätzlich die Regel für Benutzernamen
+    expected = yp._LOG_WINDOWS_HOME_RE.sub(r"\1[Benutzer]", yp._LOG_POSIX_HOME_RE.sub(r"\1[Benutzer]", other))
+    assert yp.redact_log_text(other) == expected and not yp.redact_log_text(other).startswith("~")
     assert yp.redact_log_text(f"Interpreter: {home}") == "Interpreter: ~"
 
 

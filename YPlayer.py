@@ -2346,8 +2346,8 @@ def save_json(filepath, data):
         # Symlinks auflösen, damit os.replace das Ziel und nicht den Link ersetzt
         target = Path(os.path.realpath(filepath))
         target.parent.mkdir(parents=True, exist_ok=True)
-        # mkstemp legt die Datei mit Modus 0600 an
-        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
+        # Erst serialisieren, dann die Temp-Datei anlegen: scheitert json.dumps, bleibt weder ein
+        # offenes Handle (unter Windows lässt sich die Datei dann nicht löschen) noch eine Temp-Datei übrig.
         text = json.dumps(data, indent=2, ensure_ascii=False)
         try:
             encoded = text.encode("utf-8")
@@ -2356,6 +2356,8 @@ def save_json(filepath, data):
             # nicht als UTF-8 schreiben. Deshalb scheitert nicht die ganze Datei: mit \uXXXX-Schreibweise
             # bleibt jeder Wert erhalten und die Datei gültiges JSON.
             encoded = json.dumps(data, indent=2, ensure_ascii=True).encode("ascii")
+        # mkstemp legt die Datei mit Modus 0600 an
+        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
         with os.fdopen(fd, "wb") as f:
             f.write(encoded)
             f.flush()
@@ -5048,7 +5050,13 @@ def _decode_image(data, max_edge=None):
             target = size.scaled(int(max_edge), int(max_edge), Qt.AspectRatioMode.KeepAspectRatio)
             reader.setScaledSize(QSize(max(1, target.width()), max(1, target.height())))
         img = reader.read()
-        return None if img.isNull() else img
+        if img.isNull():
+            return None
+        # Qt 6.5 meldet bei GIF vorab die Größe des ersten Teilbilds, liefert dann aber die (größere)
+        # Bildfläche: das Limit deshalb auch am fertigen Bild prüfen.
+        if img.width() > IMAGE_MAX_DIMENSION or img.height() > IMAGE_MAX_DIMENSION:
+            return None
+        return img
     except Exception:
         return None
 

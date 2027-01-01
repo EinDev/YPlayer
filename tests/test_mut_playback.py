@@ -3,6 +3,7 @@
 Kein Netzwerk, kein Audio-Backend: der QMediaPlayer des Fensters, yt_dlp.YoutubeDL und der
 Prefetch-Worker sind ersetzt; Cache, Favoriten und Verlauf liegen in tmp_path.
 """
+import os
 import threading
 from unittest.mock import MagicMock
 
@@ -763,7 +764,7 @@ def test_audio_ready_starts_playback_of_exactly_that_file(yp, queue):
     path = str(yp.CACHE_AUDIO / f"{tid(1)}.webm")
     win.on_audio_ready(win.queue[0], path)
     win.player.setSource.assert_called_once()
-    assert win.player.setSource.call_args.args[0].toLocalFile() == path
+    assert os.path.normpath(win.player.setSource.call_args.args[0].toLocalFile()) == os.path.normpath(path)
     win.player.play.assert_called_once_with()
     assert win.lbl_stream_status.text() == "SPIELT"
     win.player.reset_mock()

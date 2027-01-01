@@ -429,7 +429,9 @@ def test_loading_from_the_session_file_removes_a_stale_protected_blob(yp, store)
 def test_permissions_are_left_alone_outside_posix(yp, monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(yp.os, "chmod", lambda path, mode: calls.append((path, mode)))
-    yp._restrict_permissions(tmp_path, 0o700)
+    with monkeypatch.context() as m:
+        m.setattr(yp.os, "name", "posix")
+        yp._restrict_permissions(tmp_path, 0o700)
     assert calls == [(tmp_path, 0o700)]
     with monkeypatch.context() as m:
         m.setattr(yp.os, "name", "nt")
@@ -476,7 +478,8 @@ def test_unwritable_app_dir_is_reported_on_stderr_and_as_startup_warning(yp, mon
     monkeypatch.setattr(yp, "STARTUP_WARNINGS", [])
     yp.ensure_app_dirs()
     assert len(yp.STARTUP_WARNINGS) == 1 and "konnte nicht angelegt werden" in yp.STARTUP_WARNINGS[0]
-    assert yp.STARTUP_WARNINGS[0] in capsys.readouterr().err
+    # stderr ist geschwärzt (unter Windows auch der Benutzername im Pfad), die Warnung selbst nicht
+    assert yp.redact_log_text(yp.STARTUP_WARNINGS[0]) in capsys.readouterr().err
     assert (tmp_path / "thumbs").is_dir() and (tmp_path / "audio").is_dir()
 
 

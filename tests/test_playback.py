@@ -6,6 +6,7 @@ yt_dlp.YoutubeDL und der QMediaPlayer des Fensters werden ersetzt.
 import collections
 import gc
 import os
+import sys
 import threading
 import time
 from unittest.mock import MagicMock
@@ -1358,6 +1359,7 @@ def test_window_cannot_reach_a_real_discord(yp, pwin, monkeypatch):
     found = yp.find_discord_sockets()
     assert not [p for p in found if os.path.dirname(p) == "/tmp"]
     assert not [p for p in found if conftest._is_real_discord_endpoint(p)]
-    assert found                                   # testeigene Verzeichnisse bleiben erreichbar
+    if sys.platform != "win32":                    # unter Windows gibt es keine IPC-Sockets im Dateisystem
+        assert found                               # testeigene Verzeichnisse bleiben erreichbar
     assert os.environ["HOME"] == conftest._TMP_HOME
     assert os.environ["XDG_RUNTIME_DIR"].startswith(conftest._TMP_HOME)

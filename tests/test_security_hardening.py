@@ -1276,6 +1276,7 @@ def test_helpers_are_never_taken_from_the_working_directory(yp, helper_env, plat
     assert yp._helper_search_dirs(relative_only) == [str(helper_env.scripts)]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="prüft POSIX-Ausführungsrechte; unter Windows zählen nur .exe-Dateien")
 def test_helpers_are_found_in_absolute_path_entries_and_the_scripts_folder(yp, helper_env):
     tools = helper_env.tmp / "tools"
     deno = make_exe(tools / "deno")
@@ -1311,6 +1312,7 @@ def test_frozen_build_looks_in_its_program_folder_first(yp, helper_env, monkeypa
     assert yp.find_helper("ffmpeg", {"PATH": str(helper_env.tmp / "tools")}, "linux") == str(ffmpeg)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="die Testprogramme haben keine .exe-Endung")
 def test_helper_options_are_resolved_once_and_passed_as_absolute_paths(yp, helper_env, monkeypatch):
     tools = helper_env.tmp / "tools"
     deno, ffmpeg = make_exe(tools / "deno"), make_exe(tools / "ffmpeg")
