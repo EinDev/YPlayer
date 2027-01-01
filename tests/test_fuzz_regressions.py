@@ -1091,3 +1091,102 @@ def test_hostile_tracks_stay_plain_text_in_the_ui(yp, qapp, monkeypatch):
             assert not Qt.mightBeRichText(widget.toolTip()), widget.toolTip()[:80]
     finally:
         close_window(win)
+
+
+# =============================================================================
+# Teil C - Funde der zweiten Kampagne (gegen den zusammengeführten Stand)
+# =============================================================================
+@pytest.mark.parametrize("url", [
+    "https://evil.com%40yt3.ggpht.com/@evil.com",
+    "https://evil.com%40$i.ytimg.com:443",
+    "https://evil.com.*i.ggpht.com/%",
+    "https://yt3.ggpht.com!i.ytimg.com/",
+    "https://gstatic.com+i.ytimg.com:443/#frag",
+    "https://evil.com`i.ggpht.com//evil.com/",
+    "https://0'i.googleusercontent.com#frag",
+    "https://`.ytimg.com/%zz",
+    "https://a_b.ytimg.com/x.jpg",
+    "https://-.ytimg.com/x.jpg",
+])
+def test_discord_image_url_needs_a_plain_hostname(yp, url):
+    """Discord ruft die Adresse selbst ab - der Hostname darf nichts enthalten, was ein Parser umdeutet."""
+    assert yp._is_discord_image_url(url) is False
+    activity = yp.build_discord_activity({"id": "dQw4w9WgXcQ", "title": "t", "uploader": "u", "thumbnail": url}, True)
+    assert url not in json.dumps(activity)
+    assert yp._is_discord_image_url("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg") is True
+    assert yp._is_discord_image_url("https://lh3.googleusercontent.com:443/a/x=s96") is True
+
+
+@pytest.mark.parametrize("entry", [
+    {"id": "dQw4w9WgXcQ", "duration": 0.0, "duration_sec": 9223372036854775808},
+    {"id": "dQw4w9WgXcQ", "duration": 0, "duration_sec": 123},
+    {"id": "dQw4w9WgXcQ", "duration": -5, "duration_sec": "359999"},
+    {"id": "dQw4w9WgXcQ", "duration": float("nan"), "duration_sec": 61},
+    {"id": "dQw4w9WgXcQ", "duration": 1e300, "duration_sec": 5},
+    {"id": "dQw4w9WgXcQ", "duration": 125.7},
+    {"id": "dQw4w9WgXcQ", "duration": "3:45", "duration_sec": 999},
+    {"id": "dQw4w9WgXcQ", "duration": "kaputt", "duration_sec": 999},
+])
+def test_normalize_track_is_idempotent_for_numeric_durations(yp, entry):
+    """Sonst ändert sich favorites.json bei jedem Laden und Speichern noch einmal ('--:--' -> '2:03')."""
+    track = yp.normalize_track(entry)
+    assert yp.normalize_track(track) == track
+    if not isinstance(entry["duration"], str) and yp._as_seconds(entry["duration"]) == 0 and "duration_sec" in entry:
+        assert track["duration"] == yp.format_duration(track["duration_sec"]) != "--:--"
+    assert yp.normalize_track({"id": "dQw4w9WgXcQ", "duration": 125.7})["duration"] == "2:05"
+    assert yp.normalize_track({"id": "dQw4w9WgXcQ", "duration": "3:45", "duration_sec": 999})["duration"] == "3:45"
+
+
+@pytest.mark.parametrize("tail", [SURROGATE, "\udc00=", "\ud800\udc00;~", "é", "日本", "\u2066x", "\u202ex", "\x85", "\xa0"])
+def test_thumbnail_address_with_non_ascii_text_is_dropped(yp, tmp_path, tail):
+    url = "https://i.ytimg.com/vi/x/hq" + tail + ".jpg"
+    assert yp._normalize_image_url(url) == ""
+    assert yp._normalize_image_url("https://i.ytimg.com/vi/x/hq.jpg?a=" + tail + "&b=1") == ""
+    track = yp.normalize_track({"id": "dQw4w9WgXcQ", "thumbnail": url})
+    assert track["thumbnail"] == ""
+    json.dumps(track, ensure_ascii=False).encode("utf-8")
+    assert yp._normalize_image_url("https://i.ytimg.com/vi/x/hq.jpg?sqp=-oaymwE%C3%A9&rs=AOn4~_x") != ""     # kodiert: bleibt
+
+
+def test_image_redirect_fetches_the_checked_address(yp):
+    import io
+    import urllib.request
+    handler = yp._ImageRedirectHandler()
+    request = urllib.request.Request("https://i.ytimg.com/a.jpg")
+    new = handler.redirect_request(request, io.BytesIO(b""), 302, "Found", {}, "HTTPS://I.YTIMG.COM:443/b.jpg?x=1#frag")
+    assert new.full_url == "https://i.ytimg.com:443/b.jpg?x=1" and new.host == "i.ytimg.com:443"
+
+
+def test_redaction_is_idempotent_when_a_marker_shortens_a_cookie_name(yp):
+    """Erst die Marke machte aus 'cookie;<64 Hex>:v' einen Namen unter 64 Zeichen - und damit eine Cookie-Folge."""
+    for text in ("v=cookiecookie;" + "0f" * 32 + ":v=", "a=bcdefghijk;" + "0f" * 40 + ":x=1; y=2", "k=v;" + "123e4567-e89b-42d3-a456-426614174000" * 2 + "=w"):
+        once = yp.redact_log_text(text)
+        assert yp.redact_log_text(once) == once, text
+        assert "0f0f0f0f" not in once and "426614174000" not in once
+    assert SAPISID not in yp.redact_log_text(f"SID=x; SAPISID={SAPISID}; HSID=y")
+
+
+def test_find_helper_takes_a_bare_file_name_only(yp, tmp_path, monkeypatch):
+    tool = tmp_path / "bin" / "deno"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    (tmp_path / "cwd").mkdir()
+    monkeypatch.chdir(tmp_path / "cwd")
+    monkeypatch.setattr(yp.sysconfig, "get_path", lambda name: None)
+    environ = {"PATH": str(tool.parent)}
+    assert yp.find_helper("deno", environ, platform="linux") == str(tool)
+    for name in (str(tool), "/bin/sh", "../bin/deno", "bin/deno", "", ".", "..", None, 5, b"deno", "de\x00no", SURROGATE):
+        assert yp.find_helper(name, environ, platform="linux") is None, name
+    for path in ("", ".", "..", "../bin", "bin", "\x00", SURROGATE, '"', " "):
+        assert yp.find_helper("deno", {"PATH": path}, platform="linux") is None, path
+    for environ in ({}, {"PATH": None}, {"PATH": 5}, {"PATH": b"/bin"}):
+        assert yp.find_helper("deno", environ, platform="linux") is None
+
+
+@posix_only
+def test_venv_check_reports_unusable_paths_instead_of_raising(yp, tmp_path):
+    for path in (str(tmp_path / "venv" / "bin" / "python\x00"), str(tmp_path / "v\x00" / "bin" / "python"),
+                 str(tmp_path / SURROGATE / "bin" / "python"), str(tmp_path / "fehlt" / "bin" / "python"), "\x00"):
+        problem = yp._venv_trust_problem(path, require_marker=False)
+        assert isinstance(problem, str) and problem, path

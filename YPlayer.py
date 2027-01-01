@@ -169,7 +169,7 @@ def _venv_trust_problem(venv_python, require_marker=None):
     def check(path, follow=True, kind=None):
         try:
             st = os.stat(path) if follow else os.lstat(path)
-        except OSError as e:
+        except (OSError, ValueError) as e:          # ValueError: NUL im Pfad
             return f"{path} ist nicht lesbar ({type(e).__name__})"
         if kind == "dir" and not st_mode.S_ISDIR(st.st_mode):
             return f"{path} ist kein Ordner"
@@ -411,6 +411,8 @@ def _helper_search_dirs(environ=None):
 def find_helper(name, environ=None, platform=None):
     """Absoluter Pfad eines Hilfsprogramms oder None - gesucht wird nie im Arbeitsverzeichnis."""
     platform = sys.platform if platform is None else platform
+    if not isinstance(name, str) or not name or name != os.path.basename(name) or name in (".", ".."):
+        return None                     # nur ein Dateiname: "/bin/sh" oder "../x" würden die Ordnerliste umgehen
     extensions = _HELPER_EXTENSIONS_WINDOWS if platform == "win32" else ("",)
     for directory in _helper_search_dirs(environ):
         for extension in extensions:
@@ -1067,7 +1069,12 @@ def _log_plain_pair(name, value):
 
 def _redact_cookie_run(match):
     parts = []
-    for segment in match.group(0).split(";"):
+    segments = match.group(0).split(";")
+    if any(marker in segment.partition("=")[0] for segment in segments for marker in _LOG_MARKERS[:6]):
+        # Ein "Name" mit Marke ist das Ergebnis einer früheren Schwärzung, keine Cookie-Folge. (Ohne diese
+        # Prüfung träfe das Muster erst im zweiten Durchlauf, wenn die Marke den Namen unter 64 Zeichen kürzt.)
+        return match.group(0)
+    for segment in segments:
         name, eq, value = segment.partition("=")
         if eq and value and not value.startswith((LOG_REDACTED, LOG_MASKED)) and not _log_plain_pair(name, value):
             segment = f"{name}={LOG_REDACTED}"
@@ -4315,7 +4322,9 @@ def normalize_track(entry):
     seconds = _as_seconds(entry.get("duration_sec"))
     duration = entry.get("duration")
     if isinstance(duration, (int, float)) and not isinstance(duration, bool):
-        duration = format_duration(_as_seconds(duration))
+        # Ohne brauchbare eigene Zahl gilt duration_sec - wie beim Text unten; sonst ergäbe ein
+        # zweiter Durchlauf (Datei laden, speichern, laden) einen anderen Wert als der erste.
+        duration = format_duration(_as_seconds(duration) or seconds)
     else:
         duration = clean_text(duration, TRACK_SHORT_TEXT_MAX)
         if not _DURATION_TEXT_RE.fullmatch(duration):
@@ -4571,8 +4580,10 @@ def _normalize_image_url(url, hosts=IMAGE_HOST_SUFFIXES):
     url = url.strip()
     if url.startswith("//"):
         url = "https:" + url
-    # Steuerzeichen, Leerraum und Backslashes werden von URL-Parsern uneinheitlich behandelt
-    if not url or re.search(r"[\x00-\x20\x7f\\]", url):
+    # Steuerzeichen, Leerraum und Backslashes werden von URL-Parsern uneinheitlich behandelt. Zeichen
+    # außerhalb von ASCII kommen in diesen Adressen nicht vor; http.client könnte sie nicht senden,
+    # und ein einzelnes Surrogat ließe sich nicht einmal speichern.
+    if not url or not url.isascii() or re.search(r"[\x00-\x20\x7f\\]", url):
         return ""
     try:
         parts = urllib.parse.urlsplit(url)
@@ -4597,9 +4608,10 @@ class _ImageRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Die Host-Liste der ursprünglichen Anfrage gilt für die ganze Weiterleitungskette.
         hosts = getattr(req, "yplayer_image_hosts", IMAGE_HOST_SUFFIXES)
-        if not _normalize_image_url(newurl, hosts):
+        checked = _normalize_image_url(newurl, hosts)
+        if not checked:
             raise urllib.error.HTTPError(req.full_url, code, "Weiterleitung auf nicht erlaubte Adresse", headers, fp)
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, checked)
         if new_req is not None:
             new_req.yplayer_image_hosts = hosts
         return new_req
@@ -5452,8 +5464,8 @@ def _is_discord_image_url(url):
         return False
     # Der Hostname muss exakt so in der Adresse stehen (keine Tricks mit "@" o. Ä.)
     netloc = parts.netloc.lower()
-    if netloc not in (host, f"{host}:443"):
-        return False
+    if netloc not in (host, f"{host}:443") or not _is_plain_hostname(host):
+        return False                    # auch kein "%40" oder "*" im Namen: Discord ruft die Adresse selbst ab
     return host in _DISCORD_IMAGE_HOSTS or host.endswith(_DISCORD_IMAGE_HOST_SUFFIXES)
 
 
