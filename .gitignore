@@ -18,15 +18,23 @@ htmlcov/
 thumbs/
 audio/
 *.log
+*.log.[0-9]*
 
-# User session credentials & personal data
-google_session.json
-google_account.json
-discord_session.json
-favorites.json
-history.json
-settings.json
+# Sitzungen und persönliche Daten aus dem Datenverzeichnis - samt ihren Kopien
+# ("<name>.corrupt", "<name>.<zufall>.tmp"). Niemals einchecken.
+# google_session.*: .json (Klartext), .bin (DPAPI), .logout (Markierung)
+google_session.*
+google_account.json*
+discord_session.json*
+favorites.json*
+history.json*
+settings.json*
 *.session
+# Arbeitskopien von Browser-Cookie-Datenbanken während der Google-Anmeldung
+browser-tmp/
+# Cookie-Dateien, wie sie yt-dlp und Browser-Erweiterungen exportieren
+cookies.txt
+*.cookies
 
 # Environments
 .env

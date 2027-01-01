@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # YPlayer fuer den aktuellen Benutzer einrichten (Linux, ohne Root-Rechte).
 #
-#   ./install.sh               Venv + Abhaengigkeiten, Starter, Menueeintrag, Icon
+#   ./install.sh               virtuelle Umgebung (Venv) mit den Abhaengigkeiten,
+#                              Starter "yplayer", Menueeintrag, Icon
 #   ./install.sh --no-venv     nur Starter, Menueeintrag und Icon
 #   ./install.sh --uninstall   Starter, Menueeintrag, Icon und Venv wieder entfernen
+#   ./install.sh --help        diese Hilfe
 #
 # Das Skript kann beliebig oft ausgefuehrt werden (z. B. nach einem Update oder
 # nachdem das Repository verschoben wurde). Das Repository selbst wird nicht
 # kopiert: der Menueeintrag zeigt auf run_yplayer.sh in diesem Ordner.
+#
+# Das Venv liegt in ~/.local/share/yplayer/venv (anderer Ort: YPLAYER_VENV).
+# --uninstall entfernt Starter, Menueeintrag und Icon nur, wenn sie auf diesen
+# Ordner zeigen, und das Venv nur mit der Markierung .yplayer-venv. Persoenliche
+# Daten (~/.local/share/yplayer, ~/.cache/yplayer) bleiben immer erhalten.
 #
 # Sicherheitsregeln (bitte beim Aendern beibehalten):
 #   - Ein Venv wird nur geleert oder geloescht, wenn es die Markierungsdatei
@@ -24,7 +31,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 die() {

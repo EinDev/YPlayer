@@ -2,13 +2,19 @@
 #
 # Baut YPlayer-x86_64.AppImage aus YPlayer.py (PyInstaller + appimagetool).
 #
+# Voraussetzungen: Linux x86_64, Python mit dem Modul venv (am besten 3.13 -
+# dafür ist die Lock-Datei aufgelöst), curl, sha256sum und Internetzugang
+# (PyPI, GitHub). Das AppImage läuft nur auf Systemen mit mindestens der glibc
+# des Build-Rechners; die Releases entstehen unter Ubuntu 22.04 (glibc 2.35).
+#
 # Konfiguration über Umgebungsvariablen (alle optional):
 #   PYTHON                    Python-Interpreter für das Build-Venv (Standard: python3)
 #   YPLAYER_BUILD_CACHE       Ablage für Build-Venv und Werkzeuge
 #                             (Standard: ${XDG_CACHE_HOME:-~/.cache}/yplayer-build)
 #   YPLAYER_BUILD_VENV        Pfad des Build-Venvs (Standard: $YPLAYER_BUILD_CACHE/venv)
-#   YPLAYER_VERSION           Version, die in das AppImage geschrieben wird
-#                             (Standard: __version__ aus YPlayer.py, per `--version`)
+#   YPLAYER_VERSION           nur Gegenprobe: weicht der Wert von __version__ in
+#                             YPlayer.py ab, bricht der Build ab. In das AppImage
+#                             geschrieben wird immer __version__ (per `--version`).
 #   APPIMAGETOOL_URL/_SHA256  appimagetool-Download und erwartete SHA256-Prüfsumme
 #   APPIMAGE_RUNTIME_URL/_SHA256  AppImage-Runtime und erwartete SHA256-Prüfsumme
 #

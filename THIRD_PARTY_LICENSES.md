@@ -4,7 +4,7 @@ YPlayer selbst steht unter der GPL-3.0-or-later ([`LICENSE`](LICENSE)). Die fert
 
 Diese Datei ist eine technische Übersicht, **keine Rechtsberatung**. Maßgeblich sind die Lizenztexte der jeweiligen Projekte.
 
-**Wo die Lizenztexte liegen:** Das AppImage enthält sie unter `usr/share/licenses/yplayer/` (`LICENSE`, diese Datei und in `third-party/` die Lizenzdateien genau der gebündelten Paketversionen; ansehen mit `./YPlayer-x86_64.AppImage --appimage-extract`). Der Windows-Installer legt `LICENSE.txt` und diese Datei in den Installationsordner. Die exakten Versionen eines Releases stehen in `pip-freeze-linux.txt` bzw. `pip-freeze-windows.txt` auf der Release-Seite.
+**Wo die Lizenztexte liegen:** Jeder Build enthält `LICENSE`, diese Datei und die Lizenzdateien genau der gebündelten Paketversionen (je Paket ein Ordner `<paket>-<version>`, dazu die Lizenz des Python-Interpreters). Im AppImage liegen sie unter `usr/share/licenses/yplayer/`, die Pakete darin unter `third-party/` (ansehen mit `./YPlayer-x86_64.AppImage --appimage-extract`). Windows-Installer und Portable-ZIP enthalten `LICENSE`, `THIRD_PARTY_LICENSES.md` und `licenses\<paket>-<version>\` im Programmordner; der Installer legt die GPL zusätzlich als `LICENSE.txt` ab und zeigt sie bei der Installation an. Fehlt beim Bauen eine Lizenzdatei, bricht der Build ab. Die exakten Versionen eines Releases stehen in `pip-freeze-linux.txt` bzw. `pip-freeze-windows.txt` auf der Release-Seite.
 
 ## Python-Pakete
 

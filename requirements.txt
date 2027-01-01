@@ -2,11 +2,18 @@
 #
 # Bewusst nur Untergrenzen: yt-dlp muss jederzeit ohne Eingriff aktualisierbar
 # bleiben (`pip install -U yt-dlp`), weil YouTube ältere Versionen regelmäßig
-# bricht. Release-Builds protokollieren die tatsächlich verwendeten Versionen
-# per `pip freeze` als Build-Artefakt (siehe .github/workflows/release.yml).
+# bricht. Diese Datei gilt für den Start aus dem Quellcode (install.sh,
+# YPlayer.bat).
+#
+# Die Release-Builds installieren NICHT hieraus, sondern aus den Lock-Dateien
+# requirements/build-linux-x86_64.txt und requirements/build-windows-x64.txt
+# (exakte Versionen mit SHA256-Prüfsummen, erzeugt von requirements/compile.sh
+# aus dieser Datei) und legen die verwendeten Versionen per `pip freeze` dem
+# Release bei (siehe .github/workflows/release.yml).
 #
 # Jede Untergrenze hat einen Grund (siehe Kommentare); wer eine ändert, lässt
-# danach requirements/compile.sh laufen.
+# danach requirements/compile.sh laufen. Die CI prüft die Untergrenzen selbst
+# (Job "floors" in ci.yml) und täglich auf bekannte Schwachstellen (audit.yml).
 #
 # PyQt6: 6.5 ist die älteste Version, deren API YPlayer nutzt.
 PyQt6>=6.5.0
@@ -24,7 +31,7 @@ keyring>=24.0.0; sys_platform == "linux"
 # Sicherheits-Untergrenzen für indirekte Abhängigkeiten. yt-dlp und ytmusicapi
 # lassen hier verwundbare Versionen zu (brotli ohne Untergrenze, urllib3>=2.0.2,
 # requests>=2.22), und `pip install --upgrade -r requirements.txt` hebt indirekte
-# Pakete in einem vorhandenen Venv nur an, wenn eine Untergrenze es verlangt.
+# Pakete in einer vorhandenen Umgebung nur an, wenn eine Untergrenze es verlangt.
 # Alle drei verarbeiten Antworten fremder Server:
 #   brotli   < 1.2.1   GHSA-9v8h-qqgm-4m35 (Schreibzugriff außerhalb des Puffers im Dekoder)
 #   urllib3  < 2.8.0   GHSA-vxq7-64xx-v4gw, GHSA-8988-9cw3-xx77, GHSA-gh4c-6fx4-qh6g
