@@ -1,0 +1,5 @@
+# Eingabe für audit.txt (siehe compile.sh): das Prüfwerkzeug des Workflows
+# .github/workflows/audit.yml. Es wird dort mit --require-hashes installiert und
+# gleicht die Lock-Dateien mit den bekannten Sicherheitslücken ab. Bewusst eine
+# eigene Datei: pip-audit gehört weder in die Programme noch in das Build-Venv.
+pip-audit>=2.10.0

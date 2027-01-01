@@ -1,0 +1,275 @@
+name: Refresh lock files
+
+# Release builds install from the hash-pinned lock files in requirements/.
+# Pinned versions go stale - and a stale yt-dlp stops working with YouTube - so
+# this workflow recompiles the lock files every week and opens (or updates) a
+# pull request when something changed. The third lock file, audit.txt (pip-audit
+# for audit.yml), is recompiled along with the two of the builds.
+#
+# Why not Dependabot: its pip-compile support resolves on Dependabot's own
+# Linux runner. The Windows lock file needs a cross-platform resolution
+# (uv pip compile --python-platform), otherwise the Windows-only packages
+# (pefile, pywin32-ctypes, colorama) would silently drop out of it.
+#
+# Two jobs on purpose:
+#   compile  runs the resolver (third-party code: uv) and has NO write access.
+#            Its only output is an artifact with the lock files.
+#   propose  holds the write token, runs no third-party code and no script from
+#            the checkout. It accepts nothing but the three lock files,
+#            checks that they contain only "name==version" pins with SHA256 hashes
+#            (no pip options, URLs or includes), and then commits them to the
+#            automation branch and opens the pull request.
+# Whatever happens in "compile" can therefore at most propose different pins,
+# which still go through CI and review like any other pull request.
+#
+# Cooldown: requirements/compile.sh only considers files that have been on PyPI
+# for at least 7 days (uv --exclude-newer), so a freshly hijacked release is not
+# picked up and hash-pinned right away.
+#
+# Repository settings: see README, "Repository-Einstellungen". Required once:
+# Settings > Actions > General > "Allow GitHub Actions to create and approve
+# pull requests" - note that this also lets workflows APPROVE pull requests, so
+# the branch rule for main must require a review by the maintainer (code owner)
+# and not just "one approval".
+#
+# Manual equivalent: requirements/compile.sh --upgrade
+
+on:
+  schedule:
+    # Mondays 04:23 UTC (an odd minute avoids the top-of-the-hour queue).
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-locks
+  cancel-in-progress: false
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  # Resolver used by requirements/compile.sh. Raise deliberately: a new uv
+  # version may format the lock files differently. UV_SHA256 is the SHA256 of
+  # uv-<version>-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl as
+  # listed on https://pypi.org/project/uv/<version>/#files - change both together.
+  UV_VERSION: "0.14.0"
+  UV_SHA256: db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66
+  BRANCH: automation/refresh-locks
+
+jobs:
+  compile:
+    name: Recompile lock files
+    # Never on forks: they would only open pull requests against themselves.
+    if: github.repository_owner == 'LunaByteGirl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Read-only on purpose - see the header. Do not add write permissions here.
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # Exactly one wheel, identified by its SHA256: pip refuses anything else
+      # (--require-hashes), builds nothing (--only-binary) and resolves nothing
+      # (--no-deps; uv has no dependencies).
+      - name: Install uv (hash-pinned)
+        run: |
+          printf 'uv==%s --hash=sha256:%s\n' "$UV_VERSION" "$UV_SHA256" > "$RUNNER_TEMP/uv-requirements.txt"
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r "$RUNNER_TEMP/uv-requirements.txt"
+
+      - name: Recompile lock files with the newest versions
+        run: |
+          requirements/compile.sh --upgrade
+          git diff --stat -- requirements/
+
+      # Only the lock files leave this job. They are stored at the top level of
+      # the artifact (their common directory is stripped).
+      - name: Hand the lock files to the next job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lock-files
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            requirements/build-linux-x86_64.txt
+            requirements/build-windows-x64.txt
+            requirements/audit.txt
+
+  propose:
+    name: Open pull request
+    needs: compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The only job with write access. It must not install or run anything from
+    # PyPI, the artifact or the checkout: only git, gh and coreutils of the
+    # runner image. The artifact is treated as untrusted data.
+    permissions:
+      contents: write # push the automation branch
+      pull-requests: write # open / update the pull request
+      actions: write # start CI and a test build for the branch (see last step)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Credentials are not left in .git/config; the push step passes the
+          # token explicitly.
+          persist-credentials: false
+
+      - name: Fetch the lock files from the compile job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lock-files
+          # Outside the checkout: nothing is taken over unchecked.
+          path: ${{ runner.temp }}/lock-files
+
+      # Accept exactly the three lock files, and only if every line is a comment,
+      # a "name==version" pin or a SHA256 hash. That rules out pip options
+      # (--index-url, --extra-index-url, -r, -e ...), URLs and direct references,
+      # which would let a lock file pull code from somewhere else.
+      - name: Validate and take over the lock files
+        id: locks
+        run: |
+          export LC_ALL=C
+          LOCK_DIR="$RUNNER_TEMP/lock-files"
+          expected=(build-linux-x86_64.txt build-windows-x64.txt audit.txt)
+
+          found="$(find "$LOCK_DIR" -mindepth 1 -printf '%y %P\n' | sort)"
+          wanted="$(printf 'f %s\n' "${expected[@]}" | sort)"
+          if [ "$found" != "$wanted" ]; then
+            echo "::error::Unexpected content of the lock-files artifact (expected exactly three regular files)."
+            printf '%s\n' "$found" | head -n 20 | cat -v
+            exit 1
+          fi
+
+          comment='^ *#[ -~]*$'
+          pin='^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?==[A-Za-z0-9][A-Za-z0-9.!+_-]* \\$'
+          hash='^    --hash=sha256:[0-9a-f]{64}( \\)?$'
+          for name in "${expected[@]}"; do
+            file="$LOCK_DIR/$name"
+            size="$(stat -c %s "$file")"
+            if [ "$size" -lt 1000 ] || [ "$size" -gt 1048576 ]; then
+              echo "::error::$name has an implausible size ($size bytes)."
+              exit 1
+            fi
+            if grep -q $'\r' "$file" || [ -n "$(tail -c 1 "$file")" ]; then
+              echo "::error::$name has CR line endings or no final newline."
+              exit 1
+            fi
+            if grep -nvE -e "$comment" -e "$pin" -e "$hash" "$file" > "$RUNNER_TEMP/bad-lines.txt"; then
+              echo "::error::$name contains lines that are neither a comment, a pin nor a SHA256 hash."
+              head -n 20 "$RUNNER_TEMP/bad-lines.txt" | cut -c 1-200 | cat -v
+              exit 1
+            fi
+            pins="$(grep -cE -e "$pin" "$file" || true)"
+            hashes="$(grep -cE -e "$hash" "$file" || true)"
+            if [ "$pins" -lt 10 ] || [ "$hashes" -lt "$pins" ]; then
+              echo "::error::$name looks incomplete ($pins pins, $hashes hashes)."
+              exit 1
+            fi
+            cp -- "$file" "requirements/$name"
+            echo "$name: $pins pins, $hashes hashes"
+          done
+
+          # Belt and braces: nothing but the three lock files may differ now.
+          changes="$(git status --porcelain --untracked-files=all)"
+          if [ -z "$changes" ]; then
+            echo "Lock files are already up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$changes" | grep -qvE '^ M requirements/(build-linux-x86_64|build-windows-x64|audit)\.txt$'; then
+            echo "::error::Unexpected changes in the working tree."
+            printf '%s\n' "$changes" | head -n 20 | cat -v
+            exit 1
+          else
+            git diff --stat -- requirements/
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # One line per changed package for the pull request description. Only
+      # pin lines are shown, and those were restricted to a harmless character
+      # set above.
+      - name: Summarize changes
+        if: steps.locks.outputs.changed == 'true'
+        run: |
+          {
+            echo "Automatische Aktualisierung der Lock-Dateien für Release-Builds"
+            echo "(\`requirements/compile.sh --upgrade\`, nur Veröffentlichungen, die seit"
+            echo "mindestens 7 Tagen auf PyPI liegen)."
+            echo
+            for file in requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt requirements/audit.txt; do
+              echo "**${file}**"
+              echo
+              echo '```diff'
+              git diff --unified=0 -- "$file" | grep -E '^[+-][A-Za-z0-9]' || true
+              echo '```'
+              echo
+            done
+            echo "Die CI installiert die beiden Build-Dateien mit \`--require-hashes\` und lässt"
+            echo "die Tests damit laufen (Linux und Windows); zusätzlich wurden die Prüfung auf"
+            echo "bekannte Sicherheitslücken (audit.yml) und ein Test-Build gestartet."
+            echo "Bitte vor dem Mergen prüfen, dass alle drei Läufe für diesen Branch grün sind,"
+            echo "und bei unerwarteten Paketen oder Versionssprüngen die Änderungen ansehen."
+          } > "$RUNNER_TEMP/pr-body.md"
+          cat "$RUNNER_TEMP/pr-body.md"
+
+      - name: Push branch
+        if: steps.locks.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add -- requirements/build-linux-x86_64.txt requirements/build-windows-x64.txt requirements/audit.txt
+          git commit -m "Refresh release lock files"
+          # The token only lives in this command's environment (not in the
+          # remote URL or .git/config); the helper is evaluated by git later.
+          # shellcheck disable=SC2016
+          git -c credential.helper= \
+              -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
+              push --force "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+
+      - name: Open or update pull request
+        if: steps.locks.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create \
+              --head "$BRANCH" \
+              --base "$GITHUB_REF_NAME" \
+              --title "Lock-Dateien der Release-Builds aktualisieren" \
+              --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+
+      # Pushes and pull requests made with GITHUB_TOKEN do not trigger other
+      # workflows (GitHub prevents recursion); workflow_dispatch is the
+      # documented exception. So start CI (tests with both build lock files),
+      # the vulnerability audit and a build by hand. That build cannot publish: the release job of
+      # release.yml only runs for pushed tags, never for workflow_dispatch.
+      - name: Start CI, the audit and a test build for the branch
+        if: steps.locks.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run audit.yml --ref "$BRANCH"
+          gh workflow run release.yml --ref "$BRANCH"

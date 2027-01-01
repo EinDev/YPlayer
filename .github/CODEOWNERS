@@ -1,0 +1,10 @@
+# Code owners: the maintainer owns every file.
+#
+# The branch rule for main requires a review by a code owner (README,
+# "Repository-Einstellungen"). That matters because workflows are allowed to
+# create AND approve pull requests here (needed by refresh-locks.yml): with a
+# plain "one approval" rule, an automated approval would be enough to merge.
+#
+# The last matching pattern wins. Do not add more specific patterns below
+# without the maintainer as an owner, or those paths lose the protection.
+* @LunaByteGirl
