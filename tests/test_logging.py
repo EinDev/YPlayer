@@ -574,9 +574,60 @@ def test_qt_message_handler_is_installed_and_removed(yp, log_file, monkeypatch):
     assert len(calls) == 2
 
 
-def test_qt_message_handler_never_raises(yp, monkeypatch):
-    monkeypatch.setattr(sys, "stderr", None)        # pythonw.exe
-    yp._qt_message_to_log(object(), object(), "irgendwas")
+def test_qt_message_handler_never_raises(yp, monkeypatch, caplog):
+    from PyQt6.QtCore import QtMsgType
+
+    class Unprintable:
+        def __str__(self):
+            raise RuntimeError("kein Text")
+
+    class BrokenStream:
+        def __init__(self):
+            self.attempts = 0
+
+        def write(self, text):
+            self.attempts += 1
+            raise OSError("Konsole weg")
+
+    class BrokenContext:
+        @property
+        def category(self):
+            raise RuntimeError("Kontext weg")
+
+    def logged():
+        found = [(r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("Qt")]
+        caplog.clear()
+        return found
+
+    monkeypatch.setitem(yp._log_state, "qt_count", 0)
+    caplog.set_level(logging.DEBUG, logger="yplayer")
+
+    # Ohne stderr (pythonw.exe), mit unbekanntem Typ und Kontext ohne Kategorie: trotzdem protokolliert
+    monkeypatch.setattr(sys, "stderr", None)
+    assert yp._qt_message_to_log(object(), object(), "irgendwas") is None
+    assert logged() == [(logging.WARNING, "Qt [default]: irgendwas")]
+    assert yp._log_state["qt_count"] == 1
+
+    # Eine Konsole, die nicht mehr schreibbar ist, verhindert das Protokollieren nicht
+    stream = BrokenStream()
+    monkeypatch.setattr(sys, "stderr", stream)
+    yp._qt_message_to_log(QtMsgType.QtCriticalMsg, None, "Gerät fehlt")
+    assert stream.attempts == 1
+    assert logged() == [(logging.ERROR, "Qt [default]: Gerät fehlt")]
+    assert yp._log_state["qt_count"] == 2
+
+    # Fehler im Handler selbst bleiben im Handler: Qt ruft ihn aus beliebigen Threads
+    yp._qt_message_to_log(QtMsgType.QtWarningMsg, None, Unprintable())
+    yp._qt_message_to_log(QtMsgType.QtWarningMsg, BrokenContext(), "mit kaputtem Kontext")
+    assert logged() == []
+
+    def broken_log(*args, **kwargs):
+        raise RuntimeError("Protokoll kaputt")
+
+    monkeypatch.setattr(yp.log, "log", broken_log)
+    before = stream.attempts
+    yp._qt_message_to_log(QtMsgType.QtWarningMsg, None, "Protokoll kaputt, Konsole auch")
+    assert stream.attempts == before + 1        # bis zum Protokollieren lief alles wie sonst
 
 
 # -----------------------------------------------------------------------------

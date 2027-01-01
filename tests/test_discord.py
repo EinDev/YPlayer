@@ -44,7 +44,9 @@ def read_frame(sock):
     return op, json.loads(exact(length).decode("utf-8")) if length else {}
 
 
-def wait_for(cond, timeout=4.0):
+def wait_for(cond, timeout=10.0):
+    """Wartet, bis die Bedingung gilt. Die Frist ist nur ein Sicherheitsnetz für einen
+    kaputten Test - auf einem ausgelasteten Rechner darf es dauern."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cond():
@@ -53,11 +55,105 @@ def wait_for(cond, timeout=4.0):
     return cond()
 
 
+# Ein AF_UNIX-Pfad fasst höchstens ~104 Bytes (macOS; Linux 108). Der längste hier benutzte
+# Pfad hängt 53 Zeichen an das Basisverzeichnis an: "/ypXXXXXXXXX" (12) +
+# "/app/com.discordapp.Discord/discord-ipc-0" (41).
+_SOCKET_BASE_MAX = 103 - 53
+
+
+def short_tmpdir(prefix):
+    """Privates Verzeichnis (0700, zufälliger Name) mit einem Pfad, der kurz genug für AF_UNIX ist.
+
+    tempfile.mkdtemp() allein genügt nicht: $TMPDIR ist oft lang (macOS, CI, Sandboxes), und
+    bind() scheitert dann mit "AF_UNIX path too long".
+    """
+    candidates = [tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm"]
+    for base in candidates:
+        if len(os.fsencode(base)) > _SOCKET_BASE_MAX or not os.path.isdir(base):
+            continue
+        try:
+            return tempfile.mkdtemp(prefix=prefix, dir=base)
+        except OSError:
+            continue
+    pytest.skip("kein beschreibbares temporäres Verzeichnis mit ausreichend kurzem Pfad für AF_UNIX")
+
+
+@pytest.fixture
+def socket_dir():
+    """Kurzes, privates Verzeichnis für Sockets; wird auch nach einem fehlgeschlagenen Test entfernt."""
+    path = short_tmpdir("ypt")
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+class CountingEvent(threading.Event):
+    """Weck-Ereignis eines Workers, das mitzählt, wie oft er sich schlafen gelegt hat.
+
+    Damit warten Tests auf "der Worker hat seine Runde beendet", statt eine feste Zeit zu schlafen.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.waits = 0
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        return super().wait(timeout)
+
+
+def observe_rounds(worker):
+    """Tauscht (vor dem Start) das Weck-Ereignis des RPC-Workers gegen ein zählendes."""
+    worker._wake_event = CountingEvent()
+    return worker._wake_event
+
+
+def wait_for_idle(worker, rounds=1):
+    """Wartet, bis der Worker `rounds` weitere Runden vollständig beendet hat und wieder schläft."""
+    event = worker._wake_event
+    target = event.waits + rounds
+
+    def idle():
+        if event.waits >= target:
+            return True
+        event.set()
+        return False
+
+    return wait_for(idle)
+
+
+class Entered:
+    """Meldet, sobald eine Methode einer Klasse betreten wurde (ersetzt "kurz schlafen, dann hängt er")."""
+
+    def __init__(self, monkeypatch, owner, name, when=None):
+        self.event = threading.Event()
+        original = getattr(owner, name)
+
+        def wrapper(obj, *args, **kwargs):
+            if when is None or when(*args, **kwargs):
+                self.event.set()
+            return original(obj, *args, **kwargs)
+
+        monkeypatch.setattr(owner, name, wrapper)
+
+    def wait(self, timeout=10.0):
+        return self.event.wait(timeout)
+
+
+class Results:
+    """Sammelt die Argumente eines Signals (Slot ist eine gebundene Methode)."""
+
+    def __init__(self):
+        self.calls = []
+
+    def add(self, *args):
+        self.calls.append(args)
+
+
 class FakeDiscord:
     """Minimaler Discord-IPC-Server auf einem temporären Unix-Socket."""
 
     def __init__(self, user=USER, reply=True, error_reply=False):
-        self.dir = tempfile.mkdtemp(prefix="ypd")
+        self.dir = short_tmpdir("ypd")
         self.path = os.path.join(self.dir, "discord-ipc-0")
         self.user = user
         self.reply = reply
@@ -175,19 +271,19 @@ def test_recv_frame_reassembles_partial_reads(yp, pair):
 def test_recv_frame_rejects_oversized_length(yp, pair):
     conn, peer = pair
     peer.sendall(struct.pack("<II", 1, 0xFFFFFFF0))
-    start = time.monotonic()
-    with pytest.raises(yp.DiscordIPCError):
-        conn.recv_frame()
-    assert time.monotonic() - start < 0.5
+    # Abgelehnt wird anhand des Kopfs - nicht, weil das Warten auf die Nutzlast in die Frist läuft
+    with pytest.raises(yp.DiscordIPCError, match=r"^Discord-Frame zu groß \(4294967280 Bytes\)\.$"):
+        conn.recv_frame(timeout=60.0)
 
 
 def test_recv_frame_times_out(yp, pair):
     conn, peer = pair
     peer.sendall(b"\x01\x00")  # unvollständiger Header
     start = time.monotonic()
-    with pytest.raises(yp.DiscordIPCError):
+    with pytest.raises(yp.DiscordIPCError, match="^Zeitüberschreitung beim Warten auf Discord"):
         conn.recv_frame(timeout=0.2)
-    assert 0.15 < time.monotonic() - start < 1.5
+    # nicht vor der Frist; dass der Aufruf überhaupt endet, zeigt die Ausnahme (Verbindungsfrist: 1 s)
+    assert time.monotonic() - start > 0.15
 
 
 def test_recv_frame_detects_closed_peer_and_bad_json(yp, pair):
@@ -206,17 +302,29 @@ def test_recv_frame_detects_closed_peer_and_bad_json(yp, pair):
         conn.recv_frame()
 
 
-def test_cancel_event_interrupts_read(yp):
+def test_cancel_event_interrupts_read(yp, monkeypatch):
     a, b = socket.socketpair()
     cancel = threading.Event()
     conn = yp.DiscordIPCConnection.from_socket(a, timeout=30.0, cancel_event=cancel)
-    threading.Timer(0.1, cancel.set).start()
-    start = time.monotonic()
-    try:
-        with pytest.raises(yp.DiscordIPCError):
+    entered = Entered(monkeypatch, yp.DiscordIPCConnection, "_recv_some")
+    errors = []
+
+    def read():
+        try:
             conn.recv_frame()
-        assert time.monotonic() - start < 2.0
+        except yp.DiscordIPCError as e:
+            errors.append(str(e))
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        reader.start()
+        assert entered.wait()               # der Lesevorgang wartet jetzt auf Daten
+        cancel.set()
+        reader.join(10.0)
+        # beendet durch den Abbruch - die Frist (30 s) ist noch lange nicht erreicht
+        assert not reader.is_alive() and errors == ["Abgebrochen."]
     finally:
+        cancel.set()
         conn.close()
         b.close()
 
@@ -243,14 +351,17 @@ def test_read_response_raises_on_close_frame(yp, pair):
 
 def test_drain_handles_pending_frames_without_blocking(yp, pair):
     conn, peer = pair
-    start = time.monotonic()
-    conn.drain()  # nichts anstehend -> kehrt sofort zurück
-    assert time.monotonic() - start < 0.2
+    reads = []
+    real_recv_frame = conn.recv_frame
+    conn.recv_frame = lambda *a, **k: reads.append(1) or real_recv_frame(*a, **k)
+    conn.drain()  # nichts anstehend -> kehrt zurück, ohne einen (blockierenden) Lesevorgang zu beginnen
+    assert reads == []
     peer.sendall(frame(3, {}))
     assert wait_for(conn.has_data)
     conn.drain()
     peer.settimeout(1.0)
     assert read_frame(peer)[0] == 4
+    assert reads == [1]
     peer.close()
     with pytest.raises(yp.DiscordIPCError):
         conn.drain()
@@ -310,10 +421,11 @@ def test_windows_pipe_partial_io(yp):
 def test_windows_pipe_read_times_out_instead_of_blocking(yp):
     pipe = FakePipe(b"")
     conn = make_pipe_conn(yp, pipe, lambda: 0, timeout=0.2)
-    start = time.monotonic()
-    with pytest.raises(yp.DiscordIPCError):
+    reads = []
+    pipe.read = lambda size: reads.append(size) or b""
+    with pytest.raises(yp.DiscordIPCError, match="^Zeitüberschreitung beim Warten auf Discord"):
         conn.recv_frame()
-    assert time.monotonic() - start < 1.5
+    assert reads == []                  # ohne anliegende Daten wird das blockierende read() nie gerufen
     assert conn.has_data() is False
 
 
@@ -329,7 +441,7 @@ def _bind(path):
 
 @pytest.fixture
 def runtime_dir(monkeypatch):
-    d = tempfile.mkdtemp(prefix="ypr")
+    d = short_tmpdir("ypr")
     monkeypatch.setenv("XDG_RUNTIME_DIR", d)
     for var in ("TMPDIR", "TMP", "TEMP"):
         monkeypatch.delenv(var, raising=False)
@@ -337,8 +449,8 @@ def runtime_dir(monkeypatch):
     shutil.rmtree(d, ignore_errors=True)
 
 
-def test_find_discord_sockets_locations(yp, runtime_dir, monkeypatch):
-    tmpdir = tempfile.mkdtemp(prefix="ypt")
+def test_find_discord_sockets_locations(yp, runtime_dir, socket_dir, monkeypatch):
+    tmpdir = socket_dir
     monkeypatch.setenv("TMPDIR", tmpdir)
     paths = [
         os.path.join(runtime_dir, "discord-ipc-1"),
@@ -346,11 +458,13 @@ def test_find_discord_sockets_locations(yp, runtime_dir, monkeypatch):
         os.path.join(runtime_dir, "snap.discord", "discord-ipc-0"),
         os.path.join(tmpdir, "discord-ipc-9"),
     ]
-    socks = [_bind(p) for p in paths]
-    # Eine normale Datei ist kein Socket und wird ignoriert
-    with open(os.path.join(runtime_dir, "discord-ipc-0"), "w") as f:
-        f.write("x")
+    socks = []
     try:
+        for path in paths:
+            socks.append(_bind(path))
+        # Eine normale Datei ist kein Socket und wird ignoriert
+        with open(os.path.join(runtime_dir, "discord-ipc-0"), "w") as f:
+            f.write("x")
         found = [p for p in yp.find_discord_sockets() if p.startswith((runtime_dir, tmpdir))]
         assert set(found) == set(paths)
         assert found.index(paths[1]) < found.index(paths[0])  # ipc-0 vor ipc-1
@@ -358,7 +472,23 @@ def test_find_discord_sockets_locations(yp, runtime_dir, monkeypatch):
     finally:
         for s in socks:
             s.close()
-        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_short_tmpdir_fits_the_longest_socket_path_even_with_a_long_tmpdir(yp, monkeypatch, tmp_path):
+    # $TMPDIR ab ~55 Zeichen sprengt sonst die Grenze für AF_UNIX-Pfade ("AF_UNIX path too long")
+    long_base = tmp_path / ("x" * 60)
+    long_base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_base))
+    assert tempfile.gettempdir() == str(long_base)
+    d = short_tmpdir("ypt")
+    try:
+        assert not d.startswith(str(long_base))
+        assert os.stat(d).st_mode & 0o777 == 0o700
+        path = os.path.join(d, "app", "com.discordapp.Discord", "discord-ipc-0")
+        assert len(os.fsencode(path)) <= 103
+        _bind(path).close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_find_discord_sockets_ignores_foreign_owner(yp, runtime_dir, monkeypatch):
@@ -387,11 +517,11 @@ def test_connection_rejects_foreign_peer_and_closes_socket(yp, fake_discord, mon
     assert fake_discord.handshakes == 0  # es wurde nichts gesendet
 
 
-def test_find_discord_sockets_ignores_symlinks(yp, runtime_dir, monkeypatch):
+def test_find_discord_sockets_ignores_symlinks(yp, runtime_dir, socket_dir, monkeypatch):
     """Ein Symlink namens discord-ipc-N (in /tmp kann ihn jeder anlegen) zählt nicht."""
     target = os.path.join(runtime_dir, "anderer-dienst.sock")
     s = _bind(target)
-    tmpdir = tempfile.mkdtemp(prefix="ypt")
+    tmpdir = socket_dir
     monkeypatch.setenv("TMPDIR", tmpdir)
     link = os.path.join(tmpdir, "discord-ipc-0")
     os.symlink(target, link)
@@ -403,7 +533,6 @@ def test_find_discord_sockets_ignores_symlinks(yp, runtime_dir, monkeypatch):
         assert not yp._is_own_discord_socket(os.path.join(tmpdir, "discord-ipc-1"))
     finally:
         s.close()
-        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def test_unverifiable_peer_only_accepted_in_private_directory(yp, fake_discord, monkeypatch):
@@ -651,9 +780,10 @@ def rpc(yp, qapp, fake_discord, monkeypatch):
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: [fake_discord.path])
     monkeypatch.setattr(yp, "DISCORD_RECONNECT_MIN", 0.05)
     worker = yp.DiscordRPCWorker(client_id="42")
+    observe_rounds(worker)
     yield worker
     worker.stop()
-    assert worker.wait(3000)
+    assert worker.wait(10000)
 
 
 TRACK = {"id": "abc", "title": "Song", "uploader": "Artist"}
@@ -698,31 +828,37 @@ def test_rpc_worker_disable_clears_and_disconnects(yp, rpc, fake_discord):
 def test_rpc_worker_stop_clears_activity_and_closes_socket(yp, rpc, fake_discord):
     rpc.update_track(TRACK, True)
     rpc.start()
-    assert wait_for(lambda: len(fake_discord.activities()) == 1)
-    start = time.monotonic()
+    # Erst wenn der Worker die Antwort auf seine Aktivität verarbeitet hat und schläft, ist der
+    # Ablauf eindeutig. Vorher (Aktivität beim Server, Antwort noch unterwegs) bräche stop() das
+    # Warten auf die Antwort ab, die Verbindung gälte als verloren - und es gäbe nichts zu löschen.
+    assert wait_for_idle(rpc)
+    assert len(fake_discord.activities()) == 1 and rpc.is_connected
     rpc.stop()
-    assert time.monotonic() - start < 1.5
-    assert rpc.isFinished()
+    assert rpc.isFinished()             # stop() wartet selbst höchstens 2 s
     assert rpc.sock is None and not rpc.is_connected
-    assert wait_for(lambda: fake_discord.activities()[-1] is None)
+    assert wait_for(lambda: len(fake_discord.activities()) == 2)
+    assert fake_discord.activities()[-1] is None
 
 
 def test_rpc_worker_stop_is_prompt_when_discord_hangs(yp, qapp, monkeypatch):
     server = FakeDiscord(reply=False)  # Handshake ok, danach keine Antworten mehr
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: [server.path])
+    waiting = Entered(monkeypatch, yp.DiscordIPCConnection, "read_response",
+                      when=lambda nonce=None, timeout=None: nonce is not None)
     worker = yp.DiscordRPCWorker()
     try:
         worker.update_track(TRACK, True)
         worker.start()
         assert wait_for(lambda: len(server.activities()) == 1)
-        time.sleep(0.05)  # Worker wartet jetzt auf die Antwort
+        assert waiting.wait()               # Worker wartet jetzt auf die Antwort, die nie kommt
         start = time.monotonic()
         worker.stop()
-        assert time.monotonic() - start < 1.5
+        # stop() bricht das Warten ab, statt die Frist für die Antwort auszusitzen
+        assert time.monotonic() - start < yp.DISCORD_IPC_TIMEOUT
         assert worker.isFinished()
     finally:
         worker.stop()
-        worker.wait(3000)
+        worker.wait(10000)
         server.close()
 
 
@@ -735,7 +871,7 @@ class HungDiscord:
     """
 
     def __init__(self, handshake=False):
-        self.dir = tempfile.mkdtemp(prefix="yph")
+        self.dir = short_tmpdir("yph")
         self.path = os.path.join(self.dir, "discord-ipc-0")
         self.handshake = handshake
         self.conns = []
@@ -782,28 +918,40 @@ def test_sendall_times_out_when_peer_never_reads(yp, pair):
     conn.timeout = 0.2
     fill_send_buffer(conn.sock)
     start = time.monotonic()
-    with pytest.raises(yp.DiscordIPCError):
+    with pytest.raises(yp.DiscordIPCError, match="^Zeitüberschreitung beim Schreiben an Discord"):
         conn.send_frame(1, {"x": "y"})
-    assert 0.15 < time.monotonic() - start < 1.0
+    assert time.monotonic() - start > 0.15      # nicht vor der Frist
 
 
-def test_cancel_event_interrupts_blocked_send(yp):
+def test_cancel_event_interrupts_blocked_send(yp, monkeypatch):
     a, b = socket.socketpair()
     cancel = threading.Event()
     conn = yp.DiscordIPCConnection.from_socket(a, timeout=30.0, cancel_event=cancel)
+    errors = []
+
+    def send():
+        try:
+            conn.send_frame(1, {"x": "y"})
+        except yp.DiscordIPCError as e:
+            errors.append(str(e))
+
     try:
         fill_send_buffer(a)
-        threading.Timer(0.1, cancel.set).start()
+        entered = Entered(monkeypatch, yp.DiscordIPCConnection, "sendall")
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        assert entered.wait()               # der Schreibvorgang hängt jetzt am vollen Puffer
+        cancel.set()
+        sender.join(10.0)
+        # beendet durch den Abbruch - die Frist (30 s) ist noch lange nicht erreicht
+        assert not sender.is_alive() and errors == ["Abgebrochen."]
+        # Ohne Abbruchmöglichkeit zählt allein die (kurze) Frist - trotz gesetztem Abbruch
         start = time.monotonic()
-        with pytest.raises(yp.DiscordIPCError):
-            conn.send_frame(1, {"x": "y"})
-        assert time.monotonic() - start < 0.6
-        # Ohne Abbruchmöglichkeit zählt allein die (kurze) Frist
-        start = time.monotonic()
-        with pytest.raises(yp.DiscordIPCError):
+        with pytest.raises(yp.DiscordIPCError, match="^Zeitüberschreitung beim Schreiben an Discord"):
             conn.send_frame(1, {"x": "y"}, timeout=0.1, cancellable=False)
-        assert 0.08 < time.monotonic() - start < 0.6
+        assert time.monotonic() - start > 0.08
     finally:
+        cancel.set()
         conn.close()
         b.close()
 
@@ -823,6 +971,16 @@ def test_uncancellable_send_still_delivers_after_cancel(yp):
         b.close()
 
 
+def _entered_hung_call(yp, monkeypatch, handshake):
+    """Ereignis: Der Worker hat den Aufruf begonnen, der bei HungDiscord nie fertig wird.
+
+    Ohne Handshake ist das das Warten auf READY, mit Handshake das Senden der (riesigen) Aktivität.
+    """
+    if handshake:
+        return Entered(monkeypatch, yp.DiscordIPCConnection, "sendall", when=lambda data, **k: len(data) > 1_000_000)
+    return Entered(monkeypatch, yp.DiscordIPCConnection, "read_response")
+
+
 @pytest.mark.parametrize("handshake", [False, True])
 def test_rpc_worker_stop_is_prompt_with_hung_peer(yp, qapp, monkeypatch, handshake):
     server = HungDiscord(handshake=handshake)
@@ -830,21 +988,23 @@ def test_rpc_worker_stop_is_prompt_with_hung_peer(yp, qapp, monkeypatch, handsha
     if handshake:
         # Große Nutzlast: der Sendepuffer läuft voll, der Worker hängt mitten im Senden
         monkeypatch.setattr(yp, "build_discord_activity", lambda *a, **k: {"details": "y" * 2_000_000})
+    hung = _entered_hung_call(yp, monkeypatch, handshake)
     worker = yp.DiscordRPCWorker()
     try:
         worker.update_track(TRACK, True)
         worker.start()
         assert wait_for(lambda: len(server.conns) == 1 and (server.ready or not handshake))
-        time.sleep(0.15)  # Worker wartet jetzt auf READY bzw. hängt in send()
+        assert hung.wait()                  # Worker wartet jetzt auf READY bzw. hängt in send()
         assert worker.isRunning()
         start = time.monotonic()
         worker.stop()
-        assert time.monotonic() - start < 0.5
+        # stop() bricht den hängenden Aufruf ab, statt dessen Frist auszusitzen
+        assert time.monotonic() - start < yp.DISCORD_IPC_TIMEOUT
         assert worker.isFinished()
         assert worker.sock is None and not worker.is_connected
     finally:
         worker.stop()
-        worker.wait(3000)
+        worker.wait(10000)
         server.close()
 
 
@@ -854,19 +1014,32 @@ def test_rpc_worker_skips_exit_clear_when_discord_does_not_take_it(yp, qapp, mon
     server = HungDiscord(handshake=True)
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: [server.path])
     worker = yp.DiscordRPCWorker()
+    rounds = observe_rounds(worker)
+    farewell = []
+    real_set_activity = worker._set_activity
+
+    def set_activity(activity, **kwargs):
+        started = time.monotonic()
+        result = real_set_activity(activity, **kwargs)
+        farewell.append((activity, kwargs, result, time.monotonic() - started))
+        return result
+
+    worker._set_activity = set_activity
     try:
         worker.start()
-        assert wait_for(lambda: worker.is_connected and worker.sock is not None)
-        time.sleep(0.1)  # Worker schläft jetzt in seiner Warteschleife
+        assert wait_for(lambda: rounds.waits >= 1)      # verbunden, nichts zu senden: Worker schläft
+        assert worker.is_connected and worker.sock is not None and farewell == []
         fill_send_buffer(worker.sock.sock)
-        start = time.monotonic()
         worker.stop()
-        elapsed = time.monotonic() - start
-        assert elapsed < yp.DISCORD_IPC_EXIT_TIMEOUT + 0.5
         assert worker.isFinished() and worker.sock is None
+        # genau ein Versuch: ohne Warten auf Antwort, nicht abbrechbar, mit der knappen Frist
+        (activity, kwargs, result, elapsed), = farewell
+        assert activity is None and result is False
+        assert kwargs == {"wait_reply": False, "timeout": yp.DISCORD_IPC_EXIT_TIMEOUT, "cancellable": False}
+        assert elapsed >= yp.DISCORD_IPC_EXIT_TIMEOUT * 0.9     # gescheitert an der Frist, nicht sofort
     finally:
         worker.stop()
-        worker.wait(3000)
+        worker.wait(10000)
         server.close()
 
 
@@ -877,6 +1050,7 @@ def test_close_event_is_prompt_when_discord_hangs(yp, qapp, monkeypatch, handsha
     if handshake:
         monkeypatch.setattr(yp, "build_discord_activity", lambda *a, **k: {"details": "y" * 2_000_000})
     assert yp.save_discord_session(dict(USER, logged_in_at=1)) is not False
+    hung = _entered_hung_call(yp, monkeypatch, handshake)
     window = yp.YPlayerWindow()
     worker = window.discord_worker
     orphans_before = set(yp._ORPHANED_THREADS)
@@ -884,11 +1058,12 @@ def test_close_event_is_prompt_when_discord_hangs(yp, qapp, monkeypatch, handsha
         assert worker.isRunning() and worker.enabled
         worker.update_track(TRACK, True)
         assert wait_for(lambda: len(server.conns) == 1 and (server.ready or not handshake))
-        time.sleep(0.15)
+        assert hung.wait()                  # Worker wartet jetzt auf READY bzw. hängt in send()
         start = time.monotonic()
         window.close()
         elapsed = time.monotonic() - start
-        assert elapsed < 1.0, f"closeEvent brauchte {elapsed:.2f}s"
+        # Der hängende Aufruf wird abgebrochen, statt seine Frist auszusitzen
+        assert elapsed < yp.DISCORD_IPC_TIMEOUT, f"closeEvent brauchte {elapsed:.2f}s"
         # Der Thread ist wirklich beendet und nicht nur als "verwaist" abgelegt
         assert worker.isFinished()
         assert set(yp._ORPHANED_THREADS) == orphans_before
@@ -923,17 +1098,19 @@ def test_rpc_worker_rejected_activity_is_not_resent(yp, qapp, monkeypatch):
     server = FakeDiscord(error_reply=True)
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: [server.path])
     worker = yp.DiscordRPCWorker()
+    observe_rounds(worker)
     try:
         worker.update_track(TRACK, True)
         worker.start()
-        assert wait_for(lambda: len(server.activities()) == 1)
-        worker._wake_event.set()
-        time.sleep(0.3)
+        assert wait_for_idle(worker)
+        assert len(server.activities()) == 1
+        # drei weitere vollständige Runden: die abgelehnte Aktivität wird in keiner erneut gesendet
+        assert wait_for_idle(worker, rounds=3)
         assert len(server.activities()) == 1 and server.handshakes == 1
         assert worker.is_connected
     finally:
         worker.stop()
-        worker.wait(3000)
+        worker.wait(10000)
         server.close()
 
 
@@ -941,17 +1118,18 @@ def test_rpc_worker_without_discord_does_not_spin(yp, qapp, monkeypatch):
     calls = []
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: calls.append(1) or [])
     worker = yp.DiscordRPCWorker()
+    rounds = observe_rounds(worker)
     try:
         worker.start()
-        for _ in range(20):
-            worker.update_track(TRACK, True)  # weckt den Worker jedes Mal
-            time.sleep(0.01)
+        assert wait_for(lambda: rounds.waits >= 1)
+        for n in range(20):
+            target = rounds.waits + 1
+            worker.update_track(dict(TRACK, title=f"Song {n}"), True)  # weckt den Worker jedes Mal
+            assert wait_for(lambda target=target: rounds.waits >= target)   # ... und er dreht eine volle Runde
         assert len(calls) == 1  # Verbindungsversuche sind gedrosselt
     finally:
-        start = time.monotonic()
         worker.stop()
-        assert time.monotonic() - start < 1.5
-        assert worker.isFinished()
+        assert worker.isFinished()      # stop() wartet selbst höchstens 2 s
 
 
 def test_rpc_worker_ignores_malicious_user(yp, qapp, monkeypatch):
@@ -1042,15 +1220,17 @@ def test_login_worker_reports_connection_error(yp, qapp, runtime_dir, monkeypatc
 def test_login_worker_cancel_interrupts_launch_wait(yp, qapp, monkeypatch):
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: [])
     monkeypatch.setattr(yp, "launch_discord_app", lambda: True)
+    launched = threading.Event()
+    monkeypatch.setattr(yp, "launch_discord_app", lambda: launched.set() or True)
     worker = yp.DiscordLoginWorker()
-    results = []
-    worker.finished.connect(lambda *a: results.append(a), type=yp.Qt.ConnectionType.DirectConnection)
+    results = Results()
+    worker.finished.connect(results.add, type=yp.Qt.ConnectionType.DirectConnection)
     worker.start()
-    time.sleep(0.1)
-    start = time.monotonic()
+    assert launched.wait(10.0)          # der Worker wartet jetzt darauf, dass Discord erscheint
+    # Abbruch beendet das Warten weit vor dessen Ende (LAUNCH_WAIT_SECONDS)
+    assert worker.LAUNCH_WAIT_SECONDS > 3 * 3.0
     assert worker.stop(3000)
-    assert time.monotonic() - start < 1.5
-    assert results == [(False, {}, "Anmeldung abgebrochen.")]
+    assert results.calls == [(False, {}, "Anmeldung abgebrochen.")]
 
 
 # -----------------------------------------------------------------------------
@@ -1113,11 +1293,22 @@ def test_guest_mode_never_contacts_discord(yp, qapp, win, monkeypatch):
 
 def test_guest_mode_worker_does_not_connect(yp, qapp, fake_discord, monkeypatch):
     monkeypatch.setattr(yp, "find_discord_sockets", lambda: [fake_discord.path])
+    attempts = []
+    monkeypatch.setattr(yp, "open_discord_connection", lambda *a, **k: attempts.append(a))
+
+    class ObservedWorker(yp.DiscordRPCWorker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            observe_rounds(self)
+
+    monkeypatch.setattr(yp, "DiscordRPCWorker", ObservedWorker)
     w = yp.YPlayerWindow()
     try:
         assert w.discord_user is None
-        time.sleep(0.4)
-        assert fake_discord.handshakes == 0
+        assert w.discord_worker.isRunning() and w.discord_worker.enabled is False
+        # mehrere vollständige Runden des Workers: in keiner sucht er eine Verbindung
+        assert wait_for_idle(w.discord_worker, rounds=3)
+        assert attempts == [] and fake_discord.handshakes == 0
         assert w.discord_worker.is_connected is False
     finally:
         w.close()

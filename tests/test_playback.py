@@ -673,20 +673,35 @@ def test_single_track_repeat_all_loops(cached_queue):
     assert len(played_files(win)) == 2
 
 
-def test_shuffle_never_repeats_current_and_prev_goes_back(cached_queue):
+def test_shuffle_never_repeats_current_and_prev_goes_back(yp, cached_queue, monkeypatch):
+    # Der Zufall ist hier vorgegeben: geprüft wird, WORAUS gezogen wird (alle Titel außer dem
+    # laufenden) - nicht, ob 30 Würfe zufällig nie den laufenden Titel treffen.
     win = cached_queue(60, 4)
+    offered = []
+    script = iter([3, 1, 2, 0, 3, 1])
+
+    def choose(candidates):
+        offered.append(list(candidates))
+        return next(script)
+
+    monkeypatch.setattr(yp.random, "choice", choose)
     win.toggle_shuffle()
     win.play_index(0)
     visited = [0]
-    for _ in range(30):
+    for _ in range(6):
         before = win.current_index
         win.play_next()
-        assert win.current_index != before
+        assert offered[-1] == [i for i in range(4) if i != before]
         visited.append(win.current_index)
+    assert visited == [0, 3, 1, 2, 0, 3, 1] and len(offered) == 6
+    # Zurück führt durch die tatsächlich gespielte Folge, nicht durch die Reihenfolge der Liste
+    for expected in (3, 0, 2, 1, 3, 0):
+        win.play_prev()
+        assert win.current_index == expected
+    # Verlauf aufgebraucht: wie ohne Zufallswiedergabe eins zurück, am Anfang zum letzten Titel
     win.play_prev()
-    assert win.current_index == visited[-2]
-    win.play_prev()
-    assert win.current_index == visited[-3]
+    assert win.current_index == 3
+    assert len(offered) == 6            # Zurück zieht nie neu
 
 
 def test_shuffle_with_single_track_ends_instead_of_looping(cached_queue):
