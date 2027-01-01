@@ -61,7 +61,6 @@ log.addHandler(_EARLY_LOG)
 # Automatisch in das YPlayer-Venv wechseln (nur wenn nicht als AppImage/Frozen gebaut)
 # -----------------------------------------------------------------------------
 VENV_DIR = os.path.expanduser("~/.local/share/yplayer/venv")
-VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python3")
 # Markiert einen bereits erfolgten Neustart, damit niemals eine Exec-Schleife entsteht.
 _VENV_REEXEC_GUARD = "YPLAYER_VENV_REEXEC"
 _ENTRY_POINT_NAMES = ("YPlayer", "YPlayer.py", "YPlayer.pyw")
@@ -267,6 +266,7 @@ _reexec_in_venv()
 
 import atexit
 import faulthandler
+import functools
 import hashlib
 import json
 import ctypes
@@ -629,12 +629,17 @@ _LOG_IPV4_RE = re.compile(r"(?<![\w.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{
 _LOG_IPV6_RE = re.compile(r"(?<![\w:.])[0-9A-Fa-f:]{3,45}(?![\w:])")
 _LOG_VERSION_CONTEXT_RE = re.compile(r"(?i)(?:version|ver\.?|qt|python|pyqt[0-9]?|yt-dlp|ytmusicapi|windows|kernel)[ :=]{1,3}\Z")
 _LOG_LONG_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])[0-9]{17,20}(?![A-Za-z0-9])")
-_LOG_POSIX_HOME_RE = re.compile(r"(?<![\w.-])(/home/|/Users/)(?!\[Benutzer\])[^/\s'\":]{1,64}")
+# Der Name wird ganz ersetzt, auch ein sehr langer: bis zur Länge eines "Worts" (LOG_TOKEN_MAX_LEN, mehr
+# sieht kein Muster) bzw. eines Dateinamens (255, wenn er Leerzeichen enthält und erst am Trenner endet).
+# Die Muster beginnen nur hinter dem festen Präfix, der Name enthält keinen Trenner: lineare Laufzeit.
+_LOG_POSIX_HOME_RE = re.compile(r"(?<![\w.-])(/home/|/Users/)(?!\[Benutzer\])[^/\s'\":]{1,1024}")
 _LOG_WINDOWS_HOME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])([A-Za-z]:[\\/]{1,2}Users[\\/]{1,2})(?!\[Benutzer\])"
-    r"(?:[^\\/\r\n'\":*?<>|]{1,64}(?=[\\/])|[^\\/\s'\":*?<>|]{1,64})")
+    r"(?:[^\\/\r\n'\":*?<>|]{1,255}(?=[\\/])|[^\\/\s'\":*?<>|]{1,1024})")
 _LOG_HANDLE_RE = re.compile(r"(?<![\w@.])@[\w.-]{3,30}")
-_LOG_QUOTED_RE = re.compile(r"(?<![\w\\])(['\"])((?:(?!\1)[^\\\n]|\\.){0,300})\1(?!\w)")
+_LOG_QUOTE_RE = re.compile(r"['\"]")
+_LOG_QUOTE_STOP_RE = re.compile(r"['\"\\\n]")
+_LOG_QUOTED_SAFE_MAX = 300              # längerer Inhalt in Anführungszeichen ist nie ein Bezeichner, eine Zahl oder ein Pfad
 _LOG_SAFE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,59}(?:\.[A-Za-z_][A-Za-z0-9_]{0,59}){0,5}")
 _LOG_SAFE_NUMBER_RE = re.compile(r"[-+]?[0-9]{1,12}(?:\.[0-9]{1,6})?")
 _LOG_BRACKET_TAG_RE = re.compile(r"\[[^\[\]{}'\"\n]{1,24}\]")
@@ -699,6 +704,11 @@ _LOG_PLAIN_VALUES = frozenset({"none", "null", "true", "false", "nil", "undefine
 _LOG_IDENTIFIER_EXCEPTIONS = frozenset({
     "AttributeError", "TypeError", "NameError", "ImportError", "ModuleNotFoundError", "UnboundLocalError",
     "NotImplementedError"})
+# Kennzeichnet in einem selbst erzeugten Traceback jede Zeile, die aus dem Text einer Ausnahme stammt
+# (siehe _format_exception_marked). NUL kommt in keinem Quelltext vor; steht die Marke in einem
+# Ausnahmetext selbst, wird dadurch nur mehr maskiert, nie weniger.
+_LOG_TB_MARK = "\x00yplayer-text\x00"
+_LOG_TRACEBACK_HEADERS = ("Traceback (most recent call last):", "Stack (most recent call last):")
 _LOG_TRACEBACK_FIXED_LINES = (
     "Traceback (most recent call last):", "Stack (most recent call last):",
     "The above exception was the direct cause of the following exception:",
@@ -1522,21 +1532,79 @@ def _log_quoted_is_safe(content, identifiers):
     return False
 
 
+def _log_word_char(ch):
+    return ch.isalnum() or ch == "_"
+
+
+def _log_quoted_end(text, start):
+    """Index des schließenden Anführungszeichens zu dem bei `start`, sonst -1.
+
+    Der Inhalt endet am ersten gleichen Zeichen ohne Rückstrich davor; ein Zeilenende
+    (auch hinter einem Rückstrich) beendet die Suche erfolglos.
+    """
+    quote = text[start]
+    n = len(text)
+    pos = start + 1
+    while True:
+        match = _LOG_QUOTE_STOP_RE.search(text, pos)
+        if match is None:
+            return -1
+        i = match.start()
+        ch = text[i]
+        if ch == quote:
+            return i
+        if ch == "\n":
+            return -1
+        if ch == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                return -1
+            pos = i + 2
+        else:
+            pos = i + 1                 # das andere Anführungszeichen gehört zum Inhalt
+
+
 def _mask_quoted(text, identifiers=False):
     """Ersetzt den Inhalt von Zeichenketten in Fehlertexten durch […] (Titel, Kontonamen).
 
     Stehen bleiben Bezeichner ('videoId'), Zahlen und Pfade. Apostrophe in Wörtern
-    ("you've") sind keine Anführungszeichen.
+    ("you've") sind keine Anführungszeichen. Der Inhalt darf beliebig lang sein (eine
+    Beschreibung, eine lange Suchanfrage) - mehr als _LOG_QUOTED_SAFE_MAX Zeichen werden
+    immer ersetzt.
+
+    Von Hand statt per Muster (siehe die Regeln oben): ein Durchlauf von links nach rechts.
+    Scheitert ein öffnendes Zeichen (kein Abschluss in der Zeile, Buchstabe hinter dem
+    Abschluss), geht es hinter ihm weiter. Die Laufzeit bleibt linear: eine gescheiterte
+    Suche endet am nächsten gleichen Zeichen oder am Zeilenende, und dazwischen kann kein
+    weiteres Zeichen derselben Art eine Suche beginnen - je Stelle des Textes gibt es also
+    höchstens eine gescheiterte Suche je Anführungszeichen-Art.
     """
     if "'" not in text and '"' not in text:
         return text
-
-    def replace(match):
-        if _log_quoted_is_safe(match.group(2), identifiers):
-            return match.group(0)
-        return f"{match.group(1)}{LOG_MASKED}{match.group(1)}"
-
-    return _LOG_QUOTED_RE.sub(replace, text)
+    out = []
+    last = 0
+    pos = 0
+    n = len(text)
+    while True:
+        match = _LOG_QUOTE_RE.search(text, pos)
+        if match is None:
+            break
+        start = match.start()
+        pos = start + 1
+        if start and (text[start - 1] == "\\" or _log_word_char(text[start - 1])):
+            continue
+        end = _log_quoted_end(text, start)
+        if end < 0 or (end + 1 < n and _log_word_char(text[end + 1])):
+            continue
+        pos = end + 1
+        if end - start - 1 <= _LOG_QUOTED_SAFE_MAX and _log_quoted_is_safe(text[start + 1:end], identifiers):
+            continue
+        out.append(text[last:start + 1])
+        out.append(LOG_MASKED)
+        last = end
+    if not out:
+        return text
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _log_excerpt(text, limit=None):
@@ -1566,7 +1634,25 @@ def _log_excerpt(text, limit=None):
 def _log_exception_text(name, text, limit=None):
     """Geschwärzter, einzeiliger Auszug eines Ausnahmetexts (Typname `name` entscheidet über Bezeichner)."""
     text = _LOG_HANDLE_RE.sub("@" + LOG_MASKED, text)
-    return _log_excerpt(_mask_quoted(text, name.rpartition(".")[2] in _LOG_IDENTIFIER_EXCEPTIONS), limit)
+    name = name.rpartition(".")[2]
+    if name == "KeyError":
+        text = _log_unwrap_key_error(text)
+    return _log_excerpt(_mask_quoted(text, name in _LOG_IDENTIFIER_EXCEPTIONS), limit)
+
+
+def _log_unwrap_key_error(text):
+    """Ein KeyError zeigt sein Argument als repr(): ein ganzer Satz steht dann in Anführungszeichen.
+
+    ytmusicapi meldet so "Unable to find 'x' using path [...] on {...}". Ist der gesamte Text eine
+    einzige, überlange Zeichenkette, die selbst Zeichenketten oder Strukturen enthält, ist er ein
+    solcher Satz und kein Schlüssel: dann wird sein Inhalt wie jeder Fehlertext behandelt (innere
+    Zeichenketten maskiert, Ende vor der ersten Struktur). Ein einzelner langer Schlüssel ohne
+    solche Teile bleibt eine Zeichenkette und wird als Ganzes maskiert.
+    """
+    if (len(text) - 2 > _LOG_QUOTED_SAFE_MAX and text[0] in "'\"" and _log_quoted_end(text, 0) == len(text) - 1
+            and any(ch in text[1:-1] for ch in "'\"{[")):
+        return text[1:-1]
+    return text
 
 
 def _log_hide_pattern(private):
@@ -1646,37 +1732,107 @@ def log_exc_type(exc, patterns):
     return f"{name} (HTTP {status.group(1)})" if status else f"{name} (ohne Einordnung)"
 
 
+def _marked_exception_only(original, *args, **kwargs):
+    for chunk in original(*args, **kwargs):
+        body = chunk[:-1] if chunk.endswith("\n") else chunk
+        yield "".join(f"{_LOG_TB_MARK}{line}\n" for line in body.split("\n"))
+
+
+def _format_exception_marked(exc_type, exc, tb):
+    """Wie traceback.format_exception, aber mit _LOG_TB_MARK vor jeder Zeile aus einem Ausnahmetext.
+
+    Dem fertigen Text ist nicht mehr anzusehen, was Quelltext ist (öffentlich) und was aus Daten
+    stammt: ein mehrzeiliger Ausnahmetext kann Rahmenzeilen ("  File …"), Leerzeilen und ganze
+    Tracebacks nachahmen. Deshalb wird die Unterscheidung hier festgehalten, wo sie noch bekannt
+    ist: Ausnahmezeile, Folgezeilen und Notizen (add_note) jeder Ausnahme der Kette - auch in
+    Ausnahmegruppen - kommen aus format_exception_only und werden markiert.
+    """
+    root = traceback.TracebackException(exc_type, exc, tb, compact=True)
+    pending: list[traceback.TracebackException | None] = [root]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        # Nur dieses eine Objekt: der Eintrag im Instanz-Wörterbuch verdeckt die Methode der Klasse
+        vars(item)["format_exception_only"] = functools.partial(_marked_exception_only, item.format_exception_only)
+        pending.append(item.__cause__)
+        pending.append(item.__context__)
+        pending.extend(getattr(item, "exceptions", None) or ())
+    return "".join(root.format()).rstrip("\n")
+
+
 def _redact_traceback(text):
     """Schwärzt einen Traceback und kürzt die Texte der Ausnahmen darin auf bereinigte Auszüge.
 
     Quelltextzeilen und Dateinamen bleiben (der Quelltext ist öffentlich); der Text
     hinter "KeyError: " dagegen stammt aus Daten. Jede Zeile erhält ein Präfix, damit
     ein mehrzeiliger Ausnahmetext keine vollständige Protokollzeile vortäuschen kann.
+
+    Was Ausnahmetext ist, sagen die Marken aus _format_exception_marked. Fehlen sie (fertig
+    übergebener Text, stack_info), wird der Aufbau gelesen - und zwar streng: Rahmenzeilen gibt
+    es nur direkt unter einer Kopfzeile "Traceback (most recent call last):"; nach der ersten
+    Zeile am Zeilenanfang gilt alles als Ausnahmetext, bis eine Leerzeile oder eine feste Zeile
+    ihn beendet. Eine eingerückte Zeile oder "  File …" mitten im Ausnahmetext bleibt also Text.
     """
-    text = _redact_log_text(text, keep_newlines=True)
-    lines = []
-    in_message = False
-    message_lines = 0
+    if not isinstance(text, str):
+        text = str(text)
+    marked = _LOG_TB_MARK in text
+    blocks: list[tuple[bool, str, list[str]]] = []      # (Ausnahmetext?, Einrückung, Zeilen)
+    state = "idle"
+    size = 0
+    cut = False
     for line in text.split("\n"):
-        if line.startswith(_LOG_TRACEBACK_FIXED_LINES) or not line.strip():
-            in_message = False
-        elif line.startswith("  File ") or (not in_message and line[:1] in (" ", "\t")):
-            in_message = False
-        elif in_message:
-            # Folgezeile eines mehrzeiligen Ausnahmetexts oder Notiz (add_note)
-            message_lines += 1
-            if message_lines > 3:
-                continue
-            line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
+        prefix = ""
+        if marked:
+            prefix, mark, body = line.partition(_LOG_TB_MARK)
+            is_message = bool(mark)
+            if is_message:
+                line = body.replace(_LOG_TB_MARK, "")
+            else:
+                prefix = ""
+        elif line.startswith(_LOG_TRACEBACK_FIXED_LINES):
+            is_message = False
+            state = "frames" if line.startswith(_LOG_TRACEBACK_HEADERS) else "idle"
+        elif not line.strip():
+            is_message, state = False, "idle"
+        elif state == "frames" and line[:1] in (" ", "\t"):
+            is_message = False
         else:
-            match = _LOG_EXC_LINE_RE.fullmatch(line)
-            in_message, message_lines = True, 0
-            if match is not None and match.group(2) is not None:
-                line = f"{match.group(1)}: {_log_exception_text(match.group(1), match.group(2), LOG_EXC_MAX_LEN)}"
-            elif match is None:
+            is_message, state = True, "message"
+        # Insgesamt höchstens LOG_TEXT_MAX_LEN Zeichen ansehen (begrenzt auch die Laufzeit)
+        room = LOG_TEXT_MAX_LEN - size
+        if len(line) > room:
+            line, cut = _log_precut(line, max(0, room))[0], True
+        size += len(line) + 1
+        if blocks and blocks[-1][0] == is_message and blocks[-1][1] == prefix:
+            blocks[-1][2].append(line)
+        else:
+            blocks.append((is_message, prefix, [line]))
+        if cut:
+            break
+    lines = []
+    for is_message, prefix, block in blocks:
+        # Je Block schwärzen: ein über mehrere Zeilen umbrochener Wert wird innerhalb eines
+        # Ausnahmetexts erkannt, greift aber nie vom Quelltext auf den Text über (oder umgekehrt)
+        redacted = _redact_log_text("\n".join(block), keep_newlines=True).split("\n")
+        if not is_message:
+            lines.extend(redacted)
+            continue
+        for index, line in enumerate(redacted[:4]):     # Ausnahmezeile und höchstens drei Folgezeilen/Notizen
+            if index:
                 line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
-        lines.append(LOG_TRACEBACK_PREFIX + line)
-    return "\n".join(lines)
+            else:
+                match = _LOG_EXC_LINE_RE.fullmatch(line)
+                if match is not None and match.group(2) is not None:
+                    line = f"{match.group(1)}: {_log_exception_text(match.group(1), match.group(2), LOG_EXC_MAX_LEN)}"
+                elif match is None:
+                    line = _log_exception_text("", line, LOG_EXC_MAX_LEN)
+            lines.append(prefix + line)
+    if cut:
+        lines.append(LOG_TRUNCATED.strip())
+    return "\n".join(LOG_TRACEBACK_PREFIX + line for line in lines)
 
 
 def log_id(value):
@@ -1726,9 +1882,12 @@ class RedactingFilter(logging.Filter):
             record.threadName = self._safe(self._line, name[:48])
         if record.exc_info and not record.exc_text:
             try:
-                record.exc_text = self._formatter.formatException(record.exc_info)
+                record.exc_text = _format_exception_marked(*record.exc_info)
             except Exception:
-                record.exc_text = "Traceback nicht darstellbar"
+                try:
+                    record.exc_text = self._formatter.formatException(record.exc_info)
+                except Exception:
+                    record.exc_text = "Traceback nicht darstellbar"
         # Das Ausnahmeobjekt selbst (mit womöglich geheimen Argumenten) nicht weiterreichen
         record.exc_info = None
         if record.exc_text:
@@ -1760,7 +1919,10 @@ def _eprint_traceback(exc_type, exc, tb, header=""):
     if stream is None:
         return
     try:
-        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            text = _format_exception_marked(exc_type, exc, tb)
+        except Exception:
+            text = "".join(traceback.format_exception(exc_type, exc, tb))
         stream.write(header + RedactingFilter._safe(_redact_traceback, text.rstrip("\n")) + "\n")
     except Exception:
         pass
@@ -3517,8 +3679,9 @@ def _cookie_matches_ytmusic(cookie):
     domain = domain.lower()
     host = YTM_COOKIE_HOST
     if domain.startswith("."):
-        bare = domain.lstrip(".")
-        if not _is_youtube_domain(bare) or not (host == bare or host.endswith("." + bare)):
+        # Genau ein führender Punkt, keine leeren Abschnitte: "..youtube.com" ist keine Domain
+        bare = domain[1:]
+        if "" in bare.split(".") or not _is_youtube_domain(bare) or not (host == bare or host.endswith("." + bare)):
             return False
     elif domain != host:
         return False
@@ -3811,8 +3974,6 @@ TRACK_ID_RE = re.compile(r'[A-Za-z0-9_-]{11}')
 # aufzeichnen, bis die Festplatte voll ist (auch unbemerkt über das Vorladen).
 AUDIO_MAX_DURATION_SECONDS = 4 * 60 * 60
 AUDIO_MAX_FILE_BYTES = 500 * 1024 * 1024
-# Mindestgröße, ab der eine Cache-Datei als vollständig gilt
-MIN_CACHED_AUDIO_BYTES = 100 * 1024
 # Endungen unfertiger/temporärer yt-dlp-Dateien (z.B. <id>.webm.part, <id>.webm.ytdl)
 TEMP_AUDIO_EXTENSIONS = {"part", "ytdl", "tmp", "temp"}
 # Nur Dateien mit diesen Endungen gelten als abspielbare Cache-Einträge. YouTube liefert
@@ -3854,6 +4015,19 @@ PLAYER_ERROR_GRACE_MS = 1000
 # höchstens noch leben (hängende Threads, Verklemmung im Multimedia-Backend).
 EXIT_WATCHDOG_SECONDS = 10
 _EXIT_WATCHDOG_FILES: list[Any] = []
+# Rückgabewert, wenn der Prozess mit hängenden Threads sofort beendet werden muss, main() aber
+# keinen verwertbaren eigenen Rückgabewert hat: nie 0, ein Notausstieg sieht nie wie ein Erfolg aus.
+EXIT_CODE_EMERGENCY = 70
+# Gehört der Prozess YPlayer selbst? Nur main() setzt das, und nur als echter Einstiegspunkt
+# (_is_app_entry_point). Ohne diese Marke gibt es weder einen Beenden-Wächter noch ein hartes
+# os._exit: wer YPlayer nur importiert (pytest, ein einbettendes Programm), dessen Prozess darf
+# die Anwendung nie beenden.
+_PROCESS_OWNER = {"owned": False}
+
+
+def process_is_owned():
+    """True nur, solange main() als echter Einstiegspunkt läuft."""
+    return _PROCESS_OWNER["owned"] is True
 
 
 def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
@@ -3861,8 +4035,13 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
 
     faulthandler arbeitet ohne die GIL, greift also auch dann, wenn der UI-Thread sie in
     einer Verklemmung festhält. Die Aufrufstapel aller Threads landen im Protokoll.
+    Der Wächter endet mit Status 1 (faulthandler), nie mit 0. Er wird nur scharf, wenn der
+    Prozess YPlayer gehört - sonst liefert die Funktion False und tut nichts.
     """
+    if not process_is_owned():
+        return False
     stream: Any = None
+    owns_stream = True
     try:
         stream = open(LOG_FILE, "a", encoding="utf-8")  # noqa: SIM115 - bleibt bis zum Prozessende offen
         _restrict_permissions(LOG_FILE, 0o600)
@@ -3871,6 +4050,7 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
             if sys.stderr is not None:
                 sys.stderr.fileno()
                 stream = sys.stderr
+                owns_stream = False
         except (OSError, ValueError, AttributeError):
             stream = None
     if stream is None:
@@ -3881,9 +4061,30 @@ def arm_exit_watchdog(seconds=EXIT_WATCHDOG_SECONDS):
     try:
         faulthandler.dump_traceback_later(seconds, exit=True, file=stream)
     except (OSError, ValueError, RuntimeError):
+        if owns_stream:
+            _close_quietly(stream)
         return False
-    _EXIT_WATCHDOG_FILES.append(stream)
+    _EXIT_WATCHDOG_FILES.append((stream, owns_stream))
     return True
+
+
+def _close_quietly(stream):
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
+def disarm_exit_watchdog():
+    """Nimmt den Beenden-Wächter zurück und schließt seine Dateien. Gefahrlos mehrfach aufrufbar."""
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    while _EXIT_WATCHDOG_FILES:
+        stream, owns_stream = _EXIT_WATCHDOG_FILES.pop()
+        if owns_stream:
+            _close_quietly(stream)
 
 # Titel-IDs, die gerade heruntergeladen werden (id -> Event, das beim Ende gesetzt wird)
 _INFLIGHT_LOCK = threading.Lock()
@@ -4574,7 +4775,15 @@ def _build_message_box(icon, parent, title, text, buttons, default):
 
 def _message_box(icon, parent, title, text, buttons=QMessageBox.StandardButton.Ok,
                  default=QMessageBox.StandardButton.NoButton):
-    """Zeigt einen modalen Dialog mit reinem Text und liefert die gewählte Schaltfläche."""
+    """Zeigt einen modalen Dialog mit reinem Text und liefert die gewählte Schaltfläche.
+
+    Gehört der Dialog zu einem Fenster, das gerade geschlossen wird, erscheint er nicht mehr
+    (Rückgabe: die Vorgabe `default`): ein modaler Dialog nach dem Schließen hielte den Prozess
+    am Leben, ohne dass ihn jemand sieht.
+    """
+    if parent is not None and getattr(parent, "_closing", False) is True:
+        log.debug("Dialog entfällt, das Fenster wird geschlossen")
+        return QMessageBox.StandardButton(default)
     box = _build_message_box(icon, parent, title, text, buttons, default)
     try:
         return QMessageBox.StandardButton(box.exec())
@@ -6550,6 +6759,9 @@ class DiscordRPCWorker(QThread):
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._reset_backoff = False
+        # True, solange eine eigene Nachricht nur teilweise geschrieben sein kann: dann lässt sich auf
+        # dieser Verbindung nichts mehr senden (auch kein Abschied), ohne den Rahmen zu zerstören
+        self._mid_frame = False
 
     def set_enabled(self, enabled):
         with self._lock:
@@ -6647,6 +6859,10 @@ class DiscordRPCWorker(QThread):
                         if success:
                             last_sent_activity = target_activity
                     if not success:
+                        if self._stop_event.is_set() and not self._mid_frame:
+                            # stop() hat nur das Warten (auf die Antwort, auf Daten) abgebrochen: die
+                            # Verbindung steht noch, der Abschied unten löscht die Aktivität ausdrücklich
+                            break
                         self._disconnect()
                         last_sent_activity = None
                         next_connect_at = time.monotonic() + DISCORD_RECONNECT_MIN
@@ -6658,7 +6874,7 @@ class DiscordRPCWorker(QThread):
             # ein Versuch mit knapper Frist und ohne Warten auf die Antwort; nimmt ein
             # hängendes Discord sie nicht sofort an, entfällt sie (das Schließen der
             # Verbindung entfernt die Aktivität ebenfalls).
-            if self.is_connected:
+            if self.is_connected and not self._mid_frame:
                 self._set_activity(None, wait_reply=False, timeout=DISCORD_IPC_EXIT_TIMEOUT, cancellable=False)
             self._disconnect()
 
@@ -6689,6 +6905,7 @@ class DiscordRPCWorker(QThread):
     def _on_ready(self, conn, raw_user):
         self.sock = conn
         self.is_connected = True
+        self._mid_frame = False
         log.info("Discord-IPC verbunden (%s)", os.path.basename(str(getattr(conn, "path", None) or "Socket")))
         user = sanitize_discord_user(raw_user)
         if user:
@@ -6718,7 +6935,9 @@ class DiscordRPCWorker(QThread):
                 },
                 "nonce": nonce
             }
+            self._mid_frame = True
             self.sock.send_frame(DISCORD_OP_FRAME, req, timeout=timeout, cancellable=cancellable)
+            self._mid_frame = False
             if wait_reply:
                 resp = self.sock.read_response(nonce=nonce)
                 if resp.get("evt") == "ERROR":
@@ -8503,8 +8722,8 @@ class YPlayerWindow(QMainWindow):
         (GoogleSessionCheckWorker) ebenfalls ein 401 liefert, wird sie gelöscht.
         """
         yt = self.yt_instance
-        if not yt:
-            return
+        if not yt or self._is_closing():
+            return                      # beim Schließen: keine Gegenprobe mehr starten, kein Dialog
         log.warning("Google hat die Sitzung abgelehnt (HTTP 401); neue Anmeldung nötig, gespeicherte Sitzung bleibt")
         self._drop_google_session()
         # Die nächste Anmeldung soll frische Cookies aus dem Browser holen, statt
@@ -8565,6 +8784,8 @@ class YPlayerWindow(QMainWindow):
         self.btn_google_auth.setEnabled(False)
 
     def on_google_login_finished(self, success, message):
+        if self._is_closing():
+            return                      # das Fenster wird geschlossen: nichts mehr laden, kein Dialog
         saved_yt = build_ytmusic_from_saved() if success else None
         if success and not saved_yt:
             message = "Die gespeicherte Sitzung konnte nicht geladen werden."
@@ -10696,6 +10917,27 @@ class YPlayerWindow(QMainWindow):
 # Main Entry Point
 # -----------------------------------------------------------------------------
 def main():
+    # Nur als echter Einstiegspunkt (YPlayer.py oder ein Starter ist das Hauptskript) gehört der
+    # Prozess der Anwendung. Ruft ein fremder Prozess main() auf, endet sie wie jede Funktion mit
+    # SystemExit - ohne Beenden-Wächter und ohne os._exit.
+    own_process = _is_app_entry_point()
+    _PROCESS_OWNER["owned"] = own_process
+    try:
+        _run_app(own_process)
+    except SystemExit:
+        if not own_process:
+            disarm_exit_watchdog()
+        raise
+    except BaseException:
+        # Die Anwendung endet nicht auf dem vorgesehenen Weg: kein Wächter darf weiterlaufen
+        disarm_exit_watchdog()
+        raise
+    finally:
+        if not own_process:
+            _PROCESS_OWNER["owned"] = False
+
+
+def _run_app(own_process):
     _leave_untrusted_cwd()
     # Diagnoseprotokoll zuerst: auch ein Fehler beim Aufbau der Oberfläche soll darin landen
     debug = debug_logging_requested()
@@ -10730,7 +10972,7 @@ def main():
     app.setFont(font)
 
     window = YPlayerWindow()
-    window.exit_watchdog_enabled = True
+    window.exit_watchdog_enabled = own_process
     window.show()
     if STARTUP_WARNINGS:
         message_warning(
@@ -10742,10 +10984,13 @@ def main():
     exit_code = app.exec()
     log.info("YPlayer wird beendet (Rückgabewert %s)", exit_code)
     orphaned = len(_ORPHANED_THREADS)
-    if orphaned:
+    hard_exit = bool(orphaned) and own_process
+    if orphaned and hard_exit:
         log.warning("%d Hintergrund-Threads hängen noch: Prozess wird sofort beendet", orphaned)
+    elif orphaned:
+        log.warning("%d Hintergrund-Threads hängen noch (fremder Prozess: kein hartes Beenden)", orphaned)
     shutdown_logging()
-    if orphaned:
+    if hard_exit:
         # Sonst wartet der Interpreter beim Beenden auf die hängenden Threads (z.B. im Netzwerk)
         for stream in (sys.stdout, sys.stderr):
             try:
@@ -10753,8 +10998,21 @@ def main():
                     stream.flush()
             except (OSError, ValueError):
                 pass
-        os._exit(int(exit_code) if isinstance(exit_code, int) else 0)
+        os._exit(_hard_exit_code(exit_code))
     sys.exit(exit_code)
+
+
+def _hard_exit_code(exit_code):
+    """Rückgabewert für das sofortige Beenden: der der Ereignisschleife, sonst ein Fehlerwert.
+
+    Die Oberfläche ist an dieser Stelle regulär geschlossen und alles gespeichert; hängende
+    Netzwerk-Threads sind dann kein Fehler (Status 0 bleibt 0, sonst meldeten die Starter bei
+    jedem Schließen während eines Downloads einen Absturz). Ein unbrauchbarer Rückgabewert
+    aber wird nie zu 0.
+    """
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and 0 <= exit_code <= 255:
+        return exit_code
+    return EXIT_CODE_EMERGENCY
 
 
 if __name__ == "__main__":

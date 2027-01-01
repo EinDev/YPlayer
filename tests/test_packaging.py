@@ -731,6 +731,43 @@ def test_floor_check_turns_every_requirement_into_an_exact_pin(tmp_path):
     assert produced == expected and len(produced) >= 8
 
 
+def test_ci_verifies_that_every_test_run_was_complete():
+    """Nach jedem Testlauf prüft ein eigener Schritt den Laufbericht (tools/check_test_run.py).
+
+    Ein pytest-Prozess, der mittendrin mit Status 0 endet, ließe den Schritt "Run tests"
+    sonst grün erscheinen, obwohl ein Teil der Tests nie gelaufen ist.
+    """
+    ci = _read(".github/workflows/ci.yml")
+    jobs = _workflow_jobs(ci)
+    run = (
+        "      - name: Run tests\n"
+        "        env:\n"
+        "          YPLAYER_TEST_RUN_FILE: ${{ runner.temp }}/yplayer-test-run.json\n"
+        "        run: python -m pytest -v\n"
+    )
+    check = (
+        "      - name: Check that the test run was complete\n"
+        "        env:\n"
+        "          YPLAYER_TEST_RUN_FILE: ${{ runner.temp }}/yplayer-test-run.json\n"
+        '        run: python tools/check_test_run.py "$YPLAYER_TEST_RUN_FILE"\n'
+    )
+    for name in ("test", "floors"):
+        job = jobs[name]
+        assert job.count(run) == 1 and job.count(check) == 1, name
+        assert job.index(run) < job.index(check), name
+        # Der Prüfschritt ist der letzte des Jobs und läuft nur nach einem grünen Testschritt
+        assert "- name:" not in job[job.index(check) + len(check):], name
+        assert "continue-on-error" not in job and "if: always()" not in job, name
+    # Kein weiterer pytest-Aufruf ohne diese Prüfung
+    assert ci.count("python -m pytest") == 2
+    assert (REPO_ROOT / "tools" / "check_test_run.py").is_file()
+    # Das Werkzeug kommt ohne zusätzliche Pakete aus
+    imports = set(re.findall(r"^(?:import|from) (\w+)", _read("tools/check_test_run.py"), flags=re.M))
+    assert imports == {"json", "sys"}
+    # Die Test-Infrastruktur schreibt den Bericht, den der Schritt liest
+    assert 'os.environ.pop("YPLAYER_TEST_RUN_FILE", None)' in _read("tests/conftest.py")
+
+
 def test_ci_takes_the_ruff_version_from_requirements_dev():
     ci = _read(".github/workflows/ci.yml")
     assert not re.search(r"pip install [\"']?ruff", ci)

@@ -990,11 +990,19 @@ def test_exit_watchdog_is_armed_only_by_the_real_application(yp, window, monkeyp
     armed = []
     monkeypatch.setattr(yp.faulthandler, "dump_traceback_later",
                         lambda timeout, exit=False, file=None: armed.append((timeout, exit)))
+    monkeypatch.setattr(yp, "_EXIT_WATCHDOG_FILES", [])
     assert window.exit_watchdog_enabled is False
     window.close()
     assert armed == []                          # Tests schließen viele Fenster
+    # Auch ein direkter Aufruf bleibt wirkungslos, solange der Prozess nicht YPlayer gehört
+    assert yp.arm_exit_watchdog() is False
+    assert armed == []
+    monkeypatch.setitem(yp._PROCESS_OWNER, "owned", True)     # das setzt nur main() als Einstiegspunkt
     assert yp.arm_exit_watchdog() is True
     assert armed == [(yp.EXIT_WATCHDOG_SECONDS, True)]
+    monkeypatch.setattr(yp.faulthandler, "cancel_dump_traceback_later", lambda: armed.append("cancelled"))
+    yp.disarm_exit_watchdog()
+    assert armed[-1] == "cancelled" and yp._EXIT_WATCHDOG_FILES == []
 
 
 def test_close_arms_exit_watchdog_when_enabled(yp, window, monkeypatch):
