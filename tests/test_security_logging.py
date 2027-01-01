@@ -19,6 +19,8 @@ POSIX = os.name == "posix"
 SAPISID = "hJ8_kLmN0pQrStUv/A1b2C3d4E5f6G7h8"      # 16 Zeichen, "/", 17 Zeichen - wie das echte Cookie
 SHORT_SAPISID = "kR3xZ/AbCdEf12"
 VISITOR = "CgtYbDNfQUJDREVGZyiA"
+HSID = "AxKd3mqPLwzsTR-bc"                             # "A" + 16 Zeichen, die kürzeste Form eines Sitzungs-Cookies
+VISITOR_SHORT = "cagushjZAnz"                          # 11 Zeichen ohne Ziffer: nur hinter dem Namen erkennbar
 TITLE = "Mein privater Titel"
 
 
@@ -88,6 +90,48 @@ LEAK_CASES = [
     ("unsichtbare-trennzeichen", "token=aBcD\u200b1234\u200defgh5678", ["aBcD", "1234", "efgh5678"], ["token="]),
     ("anfuehrungszeichen-ohne-ende", "cookie: \"SID=abcDEF123456; weiter geht es ohne Ende",
      ["abcDEF123456", "weiter geht"], ["cookie:"]),
+    # --- Fuzzing-Kampagne: Schlüssel und Wert ohne ":" oder "=" dazwischen (freie Zuordnung) ---
+    ("cookie-objekt", f"Cookie(version=0, name='HSID', value='{HSID}', port=None, domain='.youtube.com')",
+     [HSID], ["name='HSID'", "port=None", ".youtube.com"]),
+    ("cookie-objekt-kurz", f"Cookie(version=0, name='VISITOR_INFO1_LIVE', value='{VISITOR_SHORT}', port=None)",
+     [VISITOR_SHORT], ["VISITOR_INFO1_LIVE", "port=None"]),
+    ("cookies-txt-zeile", f".youtube.com\tTRUE\t/\tTRUE\t1790000000\tHSID\t{HSID}", [HSID], [".youtube.com", "1790000000"]),
+    ("cookies-txt-zeile-in-repr", f"bad line: '.youtube.com\\tTRUE\\t/\\tTRUE\\t1790000000\\tHSID\\t{HSID}'", [HSID], ["bad line"]),
+    ("datenbankzeile", f"row=('.youtube.com', 'HSID', '{HSID}', '/', 13350000000000000)", [HSID], ["row=", ".youtube.com"]),
+    ("json-cookie-export", f'{{"domain": ".youtube.com", "name": "HSID", "value": "{HSID}", "path": "/"}}', [HSID], ['"path"']),
+    ("xml-element", f"<error><HSID>{HSID}</HSID><code>401</code></error>", [HSID], ["<error>"]),
+    ("html-attribut", f'<input type="hidden" name="HSID" value="{HSID}">', [HSID], ["<input"]),
+    ("argv-liste", "['--username', 'me', '--password', 'hunter2Secret!', '-f', 'bestaudio']", ["hunter2Secret"], ["--password", "bestaudio"]),
+    ("argv-zeile", "argv: --password hunter2Secret! --debug", ["hunter2Secret"], ["--password", "--debug"]),
+    ("pfeil", f"SAPISID => {SAPISID}", [SAPISID, "A1b2C3d4"], ["SAPISID"]),
+    ("vollbreiter-doppelpunkt", f"HSID\uff1a{HSID}", [HSID], ["HSID"]),
+    ("senkrechter-strich", f"HSID|{HSID}", [HSID], ["HSID"]),
+    ("wert-in-naechster-zeile", f"HSID:\n    {HSID}\nnext: 1", [HSID], ["next: 1"]),
+    ("yaml-block", f"config:\n  HSID: >-\n    {HSID}\n  debug: true", [HSID], ["debug: true"]),
+    ("yaml-typ", f"password: !!str {HSID}", [HSID], ["password"]),
+    ("umgebungsvariable", f"environ: YPLAYER_AUTHORIZATION={HSID}", [HSID], ["environ"]),
+    ("url-pfad-cookie-name", f"GET https://api.example.org/v1/VISITOR_INFO1_LIVE/{VISITOR_SHORT}/info -> 404",
+     [VISITOR_SHORT], ["api.example.org", "404"]),
+    # --- ... Schlüsselnamen in anderen Schriften und Schreibweisen ---
+    ("kyrillisches-c", f"\u0421ookie: SID={HSID}", [HSID], []),
+    ("vollbreites-t", f"\uff54oken={HSID}", [HSID], []),
+    ("kelvin-k", f"to\u212aen={HSID}", [HSID], []),
+    ("camelcase-schluessel", "refreshToken: abc1 clientSecret=xyz2 sessionId=qrs3", ["abc1", "xyz2", "qrs3"], ["refreshToken"]),
+    ("kurzformen", "pwd=geheim1 jwt=abc2", ["geheim1", "abc2"], ["pwd", "jwt"]),
+    ("oauth-code-ohne-ziffer", '{"cmd": "AUTHORIZE", "data": {"code": "gMckQpAtmiNxWzLk"}}', ["gMckQpAtmiNxWzLk"], ["AUTHORIZE"]),
+    # --- ... umbrochene Werte ---
+    ("umbruch-im-wert", f"SAPISID={SAPISID[:17]}\n{SAPISID[17:]}", [SAPISID[17:]], ["SAPISID="]),
+    ("umbruch-crlf", "access_token=oV8MYLqYcqfam\r\nBWtCPsuh3Uh952cpc", ["BWtCPsuh3Uh952cpc"], ["access_token="]),
+    ("gefaltete-kopfzeile", "Authorization: Basic dXNlcjpodW50ZXIy\n c2VjcmV0cGFzcw==\nHost: music.youtube.com",
+     ["c2VjcmV0cGFzcw", "dXNlcjpodW50"], ["Host: music.youtube.com"]),
+    ("mime-umbruch", "id_token: eyJhbGciOiJSUzI1NiJ9\n eyJzdWIiOiIxMjM0NTY3ODkwIn0\n SflKxwRJSMeKKF2QT4fwpM\nweiter: ja",
+     ["eyJzdWIiOiIx", "SflKxwRJSMeKKF2QT4fwpM"], ["weiter: ja"]),
+    # --- ... Zufallswerte ohne Schlüssel (Sprachmodell) ---
+    ("hsid-ohne-schluessel", f"unexpected: {HSID}.", [HSID], ["unexpected"]),
+    ("hsid-ohne-ziffer", "got value AxKdmqPLwzsTRgbcN from keyring", ["AxKdmqPLwzsTRgbcN"], ["got value", "from keyring"]),
+    ("sapisid-haelfte-wie-ein-wort", "x:Cdu-BTCrnefsicpB/oZBFK60WP8ttpihWb", ["Cdu-BTCrnefsicpB", "oZBFK60WP8ttpihWb"], []),
+    ("uuid-hinter-hex-ziffer", "id3f2504e04-f89b-11d3-9a0c-0305e82c3301", ["2504e04-f89b", "0305e82c3301"], []),
+    ("base64-mit-auffuellung", "==dXNlcjpodW50ZXIyc2VjcmV0cGFzcw====", ["dXNlcjpodW50"], []),
 ]
 
 
@@ -131,12 +175,51 @@ KEEP_CASES = [
     "x-goog-authuser: 0, X-Origin: https://music.youtube.com",
     "ERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in if you've been granted access",
     "Größe 12 MB, Dauer 3:45, Lautstärke 80 %, Ümläute bleiben",
+    # Die freie Zuordnung (Schlüssel ohne ":"/"=") und das Sprachmodell dürfen Prosa und Bezeichner nicht treffen
+    "id=dQw4w9WgXcQ; ext=webm",
+    "www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "Kein SAPISID-Cookie gefunden (SID, HSID und SSID fehlen)",
+    "Token (HTTP 403) abgelehnt; Passwort falsch; password required",
+    "Session-Token wiederhergestellt, Sitzung gültig",
+    'File "/usr/lib/python3.11/site-packages/keyring/credentials.py", line 12, in get_password',
+    "    raise PasswordSetError('nicht gespeichert')",
+    "KeyError: 'access_token'",
+    "QNetworkAccessManager QAbstractItemModel QSortFilterProxyModel NSApplicationDidChangeScreenParametersNotification",
+    "AbortOnBase64DecodingErrors download_audio_to_cache AudioDownloadWorker.run GoogleSessionCheckWorker",
+    "Zertifikatsfehler Verbindungsaufbau Zufallswiedergabe Wiederholungsmodus Arbeitsverzeichnisse",
+    "api-ms-win-crt-runtime-l1-1-0.dll vcruntime140_1.dll libpulse-mainloop-glib.so.0 gstreamer1.0-plugins-bad",
+    "YPLAYER_SESSION_STORE QT_QPA_PLATFORM XDG_RUNTIME_DIR WM_QUERYENDSESSION LOCALAPPDATA",
+    "code=invalid_grant key=Escape auth=required session=restored state=StoppedState",
 ]
 
 
 @pytest.mark.parametrize("text", KEEP_CASES)
 def test_wider_rules_keep_diagnostic_text(yp, text):
     assert yp.redact_log_text(text) == text
+
+
+def test_schemeless_watch_url_keeps_only_the_video_id(yp):
+    result = yp.redact_log_text("siehe www.youtube.com/watch?v=dQw4w9WgXcQ&feature=share&si=AbCdEf123456.")
+    assert "?v=dQw4w9WgXcQ" in result and "feature" not in result and "AbCdEf123456" not in result
+
+
+def test_letter_model_separates_identifiers_from_random_values(yp):
+    """Das Sprachmodell hinter _log_is_opaque: Zufall wird erkannt, Bezeichner bleiben (fester Seed)."""
+    import random
+    import string
+
+    alphabet = string.ascii_letters + string.digits + "_-"
+    rng = random.Random(20261231)
+    for length, allowed_misses in ((16, 12), (17, 8), (24, 1), (33, 0)):
+        values = ["".join(rng.choice(alphabet) for _ in range(length)) for _ in range(1000)]
+        missed = [value for value in values if not yp._log_is_opaque(value)]
+        assert len(missed) <= allowed_misses, (length, missed)
+    names = [name for name in dir(yp) if len(name.strip("_")) >= 12]
+    names += [name for cls in (yp.QThread, yp.QMediaPlayer, yp.YPlayerWindow) for name in dir(cls) if len(name.strip("_")) >= 12]
+    opaque = [name for name in set(names) if yp._log_is_opaque(name)]
+    assert len(names) > 600 and len(opaque) <= len(set(names)) // 200, opaque
+    assert yp._log_naturalness("QThreadPoolThread") > 8 > -8 > yp._log_naturalness("hJ8kLmN0pQrStUvW")
+    assert len(yp._LOG_LM_START) == 26 and len(yp._LOG_LM_CLASS) == 16 and len("".join(yp._LOG_LM_PAIRS)) == 676
 
 
 def test_opaque_rule_thresholds(yp):
